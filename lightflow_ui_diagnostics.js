@@ -37,6 +37,7 @@
     let runtimeApi = null;
     let currentOverlay = null;
     let currentReport = null;
+    let activeNativeCapture = null;
     let selectedTargetId = 'auto';
 
     const state = {
@@ -1509,13 +1510,20 @@
         return canvas;
     }
 
-    function waitForPaint(frames = 2) {
-        return new Promise(resolve => {
+    function waitForPaint(frames = 2, timeoutMs = 3000) {
+        return new Promise((resolve, reject) => {
+            let frame = null;
+            const timeout = setTimeout(() => {
+                if (frame !== null) cancelAnimationFrame(frame);
+                reject(new Error('Blockbench paint timed out. Restore the window and retry the capture.'));
+            }, timeoutMs);
             const step = () => {
-                if (--frames <= 0) resolve();
-                else requestAnimationFrame(step);
+                if (--frames <= 0) {
+                    clearTimeout(timeout);
+                    resolve();
+                } else frame = requestAnimationFrame(step);
             };
-            requestAnimationFrame(step);
+            frame = requestAnimationFrame(step);
         });
     }
 
@@ -1574,6 +1582,7 @@
     }
 
     async function captureExactTarget(report) {
+        if (activeNativeCapture) throw new Error('A native interface capture is already in progress.');
         const root = report.target.element;
         if (!(root instanceof HTMLElement) || !root.isConnected) {
             throw new Error('The analyzed target is no longer attached to the interface.');
@@ -1587,6 +1596,21 @@
         const viewportHeight = Math.max(1, window.innerHeight);
         const restore = [];
         let shield = null;
+        let cancelled = false;
+        let rejectCancellation;
+        const cancellation = new Promise((resolve, reject) => { rejectCancellation = reject; });
+        const release = () => {
+            while (restore.length) {
+                try { restore.pop()(); } catch (error) {}
+            }
+            if (activeNativeCapture === cancel) activeNativeCapture = null;
+        };
+        const cancel = () => {
+            cancelled = true;
+            release();
+            rejectCancellation(new Error('Native interface capture cancelled.'));
+        };
+        activeNativeCapture = cancel;
 
         try {
             if (currentOverlay) setTemporaryVisibility(currentOverlay, 'hidden', restore);
@@ -1606,9 +1630,12 @@
                 document.activeElement.blur?.();
             }
 
-            await waitForPaint(2);
-            const dataUrl = await captureBlockbenchViewportDataUrl();
-            const source = await loadImage(dataUrl);
+            await Promise.race([waitForPaint(2), cancellation]);
+            if (cancelled) throw new Error('Native interface capture cancelled.');
+            const dataUrl = await Promise.race([captureBlockbenchViewportDataUrl(), cancellation]);
+            if (cancelled) throw new Error('Native interface capture cancelled.');
+            const source = await Promise.race([loadImage(dataUrl), cancellation]);
+            if (cancelled) throw new Error('Native interface capture cancelled.');
 
             // capturePage() returns the rendered Blockbench content at its real backing
             // resolution. Derive the scale from the image itself instead of trusting
@@ -1647,9 +1674,7 @@
             canvas.dataset.cssOffsetY = String(clipTop - targetRect.top);
             return canvas;
         } finally {
-            while (restore.length) {
-                try { restore.pop()(); } catch (error) {}
-            }
+            release();
         }
     }
 
@@ -2157,6 +2182,7 @@
     }
 
     function cleanup() {
+        activeNativeCapture?.();
         clearOverlay();
         if (window.LightflowUIDiagnostics === runtimeApi) delete window.LightflowUIDiagnostics;
         runtimeApi = null;

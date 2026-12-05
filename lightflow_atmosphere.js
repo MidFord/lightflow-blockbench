@@ -961,6 +961,15 @@
             }
     `;
 
+    function bindAtmosphereFrameRegion(uniforms, sampler) {
+        const texture = uniforms[sampler]?.value;
+        const region = texture?.userData?.saFrameActiveRegion;
+        const name = 'uFrameRegion_' + sampler;
+        const u = uniforms[name] || (uniforms[name] = { value: new THREE.Vector4(1, 1, 0, 0) });
+        if (region) u.value.set(region.uvScale[0], region.uvScale[1], region.halfTexel[0], region.halfTexel[1]);
+        else u.value.set(1, 1, 0, 0);
+    }
+
     const VOLUME_FRAGMENT_SHADER = `
         precision highp float;
         #define MAX_VOLUMES ${MAX_VOLUMES}
@@ -969,6 +978,9 @@
         #define PI 3.141592653589793
 
         uniform sampler2D tSceneDepth;
+ uniform vec4 uFrameRegion_tSceneDepth;
+ #define SA_FRAME_UV_tSceneDepth(uv) clamp((uv)*uFrameRegion_tSceneDepth.xy,uFrameRegion_tSceneDepth.zw,uFrameRegion_tSceneDepth.xy-uFrameRegion_tSceneDepth.zw)
+
         uniform sampler2D tHelperDepth;
         uniform sampler2D uNoiseTexture;
         uniform sampler2D uShadowMap0;
@@ -1350,7 +1362,7 @@
                     return;
                 }
             }
-            float sceneDepth = texture2D(tSceneDepth, vUv).x;
+            float sceneDepth = texture2D(tSceneDepth, SA_FRAME_UV_tSceneDepth(vUv)).x;
             if (uHelperMask) {
                 float helperDepth = texture2D(tHelperDepth, vUv).x;
                 if (solidDepth(helperDepth)) {
@@ -1579,6 +1591,9 @@
         precision highp float;
         uniform sampler2D tVolume;
         uniform sampler2D tSceneDepth;
+ uniform vec4 uFrameRegion_tSceneDepth;
+ #define SA_FRAME_UV_tSceneDepth(uv) clamp((uv)*uFrameRegion_tSceneDepth.xy,uFrameRegion_tSceneDepth.zw,uFrameRegion_tSceneDepth.xy-uFrameRegion_tSceneDepth.zw)
+
         uniform sampler2D tHelperDepth;
         uniform mat4 uInverseProjection;
         uniform vec2 uVolumeTexel;
@@ -1602,7 +1617,7 @@
             return abs(point.z / max(abs(point.w), 0.000001));
         }
         float bilateralWeight(bool centerSolid, float centerViewDepth, vec2 uv) {
-            float sampleDepth = texture2D(tSceneDepth, uv).x;
+            float sampleDepth = texture2D(tSceneDepth, SA_FRAME_UV_tSceneDepth(uv)).x;
             bool sampleSolid = solidDepth(sampleDepth);
             float sampleZ = sampleSolid ? viewZ(uv, sampleDepth) : 0.0;
             if (uHelperMask) {
@@ -1657,7 +1672,7 @@
                 color.rgb = max(color.rgb + dither * uDitherQuantize.x / 255.0, vec3(0.0));
             }
             if (uRampParams.x > 0.0001) {
-                float rampDepth = texture2D(tSceneDepth, vUv).r;
+                float rampDepth = texture2D(tSceneDepth, SA_FRAME_UV_tSceneDepth(vUv)).r;
                 float rampDistance = solidDepth(rampDepth)
                     ? viewZ(vUv, rampDepth) / max(uCompositeCameraFar, 0.001)
                     : 1.0;
@@ -1691,7 +1706,7 @@
             return color;
         }
         void main() {
-            float sceneDepth = texture2D(tSceneDepth, vUv).x;
+            float sceneDepth = texture2D(tSceneDepth, SA_FRAME_UV_tSceneDepth(vUv)).x;
             bool sceneSolid = solidDepth(sceneDepth);
             float centerViewDepth = sceneSolid ? viewZ(vUv, sceneDepth) : 0.0;
             if (uHelperMask) {
@@ -1732,6 +1747,9 @@
         uniform sampler2D tCurrent;
         uniform sampler2D tHistory;
         uniform sampler2D tCurrentDepth;
+ uniform vec4 uFrameRegion_tCurrentDepth;
+ #define SA_FRAME_UV_tCurrentDepth(uv) clamp((uv)*uFrameRegion_tCurrentDepth.xy,uFrameRegion_tCurrentDepth.zw,uFrameRegion_tCurrentDepth.xy-uFrameRegion_tCurrentDepth.zw)
+
         uniform sampler2D tHistoryDepth;
         uniform vec2 uTexelSize;
         uniform float uHistoryBlend;
@@ -1767,7 +1785,7 @@
                 gl_FragColor = current;
                 return;
             }
-            float currentDepth = texture2D(tCurrentDepth, vUv).r;
+            float currentDepth = texture2D(tCurrentDepth, SA_FRAME_UV_tCurrentDepth(vUv)).r;
             float parity = mod(floor(gl_FragCoord.x) + floor(gl_FragCoord.y) + uCheckerboardPhase, 2.0);
             bool skipped = uCheckerboard && parity > 0.5;
             vec4 lower = current;
@@ -1782,7 +1800,7 @@
                 if (!insideRect(uv)) continue;
                 vec4 neighbor = texture2D(tCurrent, uv);
                 if (skipped) {
-                    float sampleDepth = texture2D(tCurrentDepth, uv).r;
+                    float sampleDepth = texture2D(tCurrentDepth, SA_FRAME_UV_tCurrentDepth(uv)).r;
                     float centerZ = temporalViewZ(uInverseProjection, vUv, currentDepth);
                     float sampleZ = temporalViewZ(uInverseProjection, uv, sampleDepth);
                     float weight = exp(-abs(centerZ - sampleZ) / max(centerZ * uDepthRejectThreshold, 0.02));
@@ -1827,10 +1845,13 @@
     const DEPTH_HISTORY_FRAGMENT_SHADER = `
         precision highp float;
         uniform sampler2D tDepth;
+ uniform vec4 uFrameRegion_tDepth;
+ #define SA_FRAME_UV_tDepth(uv) clamp((uv)*uFrameRegion_tDepth.xy,uFrameRegion_tDepth.zw,uFrameRegion_tDepth.xy-uFrameRegion_tDepth.zw)
+
         #include <packing>
         varying vec2 vUv;
         void main() {
-            float depth = texture2D(tDepth, vUv).r;
+            float depth = texture2D(tDepth, SA_FRAME_UV_tDepth(vUv)).r;
             gl_FragColor = depth >= 1.0 ? vec4(1.0) : packDepthToRGBA(depth);
         }
     `;
@@ -1839,6 +1860,9 @@
         precision highp float;
         #define MAX_SHAFT_SAMPLES 16
         uniform sampler2D tSceneDepth;
+ uniform vec4 uFrameRegion_tSceneDepth;
+ #define SA_FRAME_UV_tSceneDepth(uv) clamp((uv)*uFrameRegion_tSceneDepth.xy,uFrameRegion_tSceneDepth.zw,uFrameRegion_tSceneDepth.xy-uFrameRegion_tSceneDepth.zw)
+
         uniform vec2 uLightUv;
         uniform vec3 uShaftColor;
         uniform vec4 uShaftParams;
@@ -1847,7 +1871,7 @@
         varying vec2 vUv;
 
         float shaftSkyVisibility(vec2 uv) {
-            float depth = texture2D(tSceneDepth, clamp(uv, vec2(0.0), vec2(1.0))).r;
+            float depth = texture2D(tSceneDepth, SA_FRAME_UV_tSceneDepth(clamp(uv, vec2(0.0), vec2(1.0)))).r;
             return smoothstep(0.985, 0.9998, depth);
         }
 
@@ -2100,6 +2124,9 @@
             uniform vec2 uShadowTexel;
             uniform vec3 uPointShadow; // atlas texel Y, camera near, camera far
             uniform sampler2D uSceneDepth;
+ uniform vec4 uFrameRegion_uSceneDepth;
+ #define SA_FRAME_UV_uSceneDepth(uv) clamp((uv)*uFrameRegion_uSceneDepth.xy,uFrameRegion_uSceneDepth.zw,uFrameRegion_uSceneDepth.xy-uFrameRegion_uSceneDepth.zw)
+
             uniform vec4 uSceneViewport;
             uniform mat4 uSceneInverseProjection;
             uniform float uSceneDepthActive, uBloomEncoded;
@@ -2126,7 +2153,7 @@
                 float depthFade = 1.0;
                 if (uSceneDepthActive > 0.5) {
                     vec2 uv = (gl_FragCoord.xy - uSceneViewport.xy) / uSceneViewport.zw;
-                    float sceneDepth = texture2D(uSceneDepth, uv).r;
+                    float sceneDepth = texture2D(uSceneDepth, SA_FRAME_UV_uSceneDepth(uv)).r;
                     if (sceneDepth < 0.999999) {
                         float gap = rayViewZ(uv, sceneDepth) - rayViewZ(uv, gl_FragCoord.z);
                         float beamWidth = mix(uShape.y, uShape.z, pow(vRayUv.y, uShape.w));
@@ -2217,7 +2244,7 @@
                 uDistance: { value: new THREE.Vector4() }, uShadow: { value: new THREE.Vector4() },
                 uShadowTexel: { value: new THREE.Vector2() }, uShadowMatrix: { value: new THREE.Matrix4() },
                 uPointShadow: { value: new THREE.Vector3() },
-                uShadowMap: { value: fallback }, uSceneDepth: { value: fallback },
+                uShadowMap: { value: fallback }, uSceneDepth: { value: fallback }, uFrameRegion_uSceneDepth: { value: new THREE.Vector4(1, 1, 0, 0) },
                 uSceneViewport: { value: new THREE.Vector4(0, 0, 1, 1) },
                 uSceneInverseProjection: { value: new THREE.Matrix4() },
                 uSceneDepthActive: { value: 0 }, uBloomEncoded: { value: 1 }
@@ -2364,6 +2391,7 @@
                 for (const mesh of resources.values()) {
                     const u = mesh.material.uniforms;
                     u.uSceneDepth.value = depthTexture;
+                    bindAtmosphereFrameRegion(u, 'uSceneDepth');
                     u.uSceneViewport.value.set(0, 0, target.width, target.height);
                     u.uSceneDepthActive.value = mesh.material.depthTest ? 1 : 0;
                     u.uBloomEncoded.value = 0;
@@ -2378,6 +2406,7 @@
                     mesh.material.uniforms.uSceneDepthActive.value = 0;
                     mesh.material.uniforms.uBloomEncoded.value = 1;
                     mesh.material.uniforms.uSceneDepth.value = fallback;
+                    bindAtmosphereFrameRegion(mesh.material.uniforms, 'uSceneDepth');
                 }
                 renderer.setRenderTarget(previousTarget);
                 renderer.autoClear = autoClear;
@@ -2416,6 +2445,7 @@
                     active.push(material);
                     const u = material.uniforms;
                     u.uSceneDepth.value = depthTexture;
+                    bindAtmosphereFrameRegion(u, 'uSceneDepth');
                     u.uSceneViewport.value.copy(viewport);
                     u.uSceneDepthActive.value = 1;
                     material.depthTest = false;
@@ -2430,6 +2460,7 @@
                     material.depthTest = true;
                     material.uniforms.uSceneDepthActive.value = 0;
                     material.uniforms.uSceneDepth.value = fallback;
+                    bindAtmosphereFrameRegion(material.uniforms, 'uSceneDepth');
                 }
             }
         }
@@ -2505,7 +2536,6 @@
                 frustum: new THREE.Frustum()
             };
             this.whiteTexture = createWhiteTexture();
-            this.noiseTexture = createNoiseTexture();
             this.geometryShaftGroup = new THREE.Group();
             this.geometryShaftGroup.name = 'Lightflow Atmosphere Geometry Shafts';
             this.geometryShaftGroup.userData.lightflowAtmosphereProxy = true;
@@ -2785,13 +2815,17 @@ float lfAtmosphereFogFactor(float distanceToCamera, float worldHeight) {
     }
     // Endpoint envelope protects the foreground and fully covered silhouettes.
     float envelope = factor * (1.0 - factor) * 4.0;
+    // At low coverage, even a tiny change in opacity is visible as texture
+    // grain on nearby solid surfaces. Introduce creative fog texture only after
+    // the atmosphere is substantial; leave the distant authored look intact.
+    float grainEnvelope = envelope * smoothstep(0.125, 0.25, factor);
     if (lfAtmosphereArtParams.z > 0.0001) {
         factor += (lfAtmosphereNoise(lfAtmosphereWorldPosition / lfAtmosphereArtParams.w) - 0.5)
-            * lfAtmosphereArtParams.z * envelope * 0.35;
+            * lfAtmosphereArtParams.z * grainEnvelope * 0.35;
     }
-    if (lfAtmosphereStyleParams.y > 0.0001 && envelope > 0.0) {
+    if (lfAtmosphereStyleParams.y > 0.0001 && grainEnvelope > 0.0) {
         vec2 framePixel = gl_FragCoord.xy * lfAtmosphereFrameParams.xy + lfAtmosphereFrameParams.zw;
-        float dither = (fract(52.9829189 * fract(dot(framePixel, vec2(0.06711056, 0.00583715)))) - 0.5) * envelope;
+        float dither = (fract(52.9829189 * fract(dot(framePixel, vec2(0.06711056, 0.00583715)))) - 0.5) * grainEnvelope;
         factor += dither * lfAtmosphereStyleParams.y / 255.0;
     }
     return min(clamp(factor, 0.0, 1.0), maximumOpacity);
@@ -3215,9 +3249,16 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             return window.LightflowRenderer?.getCapabilities?.(renderer) || null;
         },
 
+        isRendererStateStale(state, capabilities = this.getRendererCapabilities(state?.renderer)) {
+            if (!state?.renderer) return true;
+            return state.renderer.properties !== state.rendererProperties ||
+                !!state.renderer.getContext?.()?.isContextLost?.() || !!capabilities?.lost ||
+                state.generation !== (Number(capabilities?.generation) || 0);
+        },
+
         disposeState(state, options = {}) {
             if (!state) return;
-            if (options.contextLost === true) return;
+            if (options.contextLost === true || this.isRendererStateStale(state)) return;
             [state.sceneTarget, state.helperDepthTarget].forEach(target => {
                 const depthTexture = target?.depthTexture || null;
                 target?.dispose?.();
@@ -3245,6 +3286,11 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             const state = this.states.get(preview);
             if (!state) return false;
 
+            // setSize() dispatches dispose on r129 targets. Never resize an
+            // owner from a lost/restored generation or a replaced renderer.
+            if (state.renderer !== preview.renderer || this.isRendererStateStale(state)) {
+                return this.releasePreview(preview);
+            }
             state.sceneTarget?.setSize?.(2, 2);
             state.helperDepthTarget?.setSize?.(2, 2);
             state.volumeTarget?.setSize?.(2, 2);
@@ -3286,13 +3332,11 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             const capabilities = this.getRendererCapabilities(preview.renderer);
             const generation = Number(capabilities?.generation) || 0;
             let state = this.states.get(preview);
-            if (state && state.generation === generation && !capabilities?.lost) return state;
+            if (state && state.renderer === preview.renderer && !this.isRendererStateStale(state, capabilities)) return state;
             if (state) {
-                this.releasePreview(preview, {
-                    contextLost: !!capabilities?.lost || state.generation !== generation
-                });
+                this.releasePreview(preview);
             }
-            if (capabilities?.lost) return null;
+            if (capabilities?.lost || preview.renderer.getContext?.()?.isContextLost?.()) return null;
             return this.createState(preview, { generation });
         },
 
@@ -3466,7 +3510,10 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
 
         createState(preview, options = {}) {
             const renderer = preview?.renderer;
-            if (!renderer || !THREE.WebGLRenderTarget || !THREE.DepthTexture) return null;
+            if (this.disposed || !renderer || !THREE.WebGLRenderTarget || !THREE.DepthTexture) return null;
+            // Only the volumetric state samples this shared 3D noise atlas.
+            // Do not generate it during startup when no volume pass is needed.
+            if (!this.noiseTexture) this.noiseTexture = createNoiseTexture();
             const sceneTarget = createDepthTarget();
             const helperDepthTarget = createDepthTarget();
             const volumeTarget = new THREE.WebGLRenderTarget(1, 1, {
@@ -3514,7 +3561,7 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             const lightColorIntensity = Array.from({ length: MAX_LIGHTS }, () => new THREE.Vector4());
             const lightConeShadow = Array.from({ length: MAX_LIGHTS }, () => new THREE.Vector4());
             const volumeUniforms = {
-                tSceneDepth: { value: sceneTarget.depthTexture },
+                tSceneDepth: { value: sceneTarget.depthTexture }, uFrameRegion_tSceneDepth: { value: new THREE.Vector4(1, 1, 0, 0) },
                 tHelperDepth: { value: helperDepthTarget.depthTexture },
                 uNoiseTexture: { value: this.noiseTexture },
                 uShadowMap0: { value: this.whiteTexture },
@@ -3580,7 +3627,7 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             const temporalUniforms = {
                 tCurrent: { value: volumeTarget.texture },
                 tHistory: { value: volumeHistoryTarget.texture },
-                tCurrentDepth: { value: sceneTarget.depthTexture },
+                tCurrentDepth: { value: sceneTarget.depthTexture }, uFrameRegion_tCurrentDepth: { value: new THREE.Vector4(1, 1, 0, 0) },
                 tHistoryDepth: { value: historyDepthTarget.texture },
                 uTexelSize: { value: new THREE.Vector2(1, 1) },
                 uHistoryBlend: { value: 0 },
@@ -3604,7 +3651,7 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
                 toneMapped: false
             });
             const depthHistoryUniforms = {
-                tDepth: { value: sceneTarget.depthTexture }
+                tDepth: { value: sceneTarget.depthTexture }, uFrameRegion_tDepth: { value: new THREE.Vector4(1, 1, 0, 0) }
             };
             const depthHistoryMaterial = new THREE.ShaderMaterial({
                 uniforms: depthHistoryUniforms,
@@ -3617,7 +3664,7 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
                 toneMapped: false
             });
             const shaftUniforms = {
-                tSceneDepth: { value: sceneTarget.depthTexture },
+                tSceneDepth: { value: sceneTarget.depthTexture }, uFrameRegion_tSceneDepth: { value: new THREE.Vector4(1, 1, 0, 0) },
                 uLightUv: { value: new THREE.Vector2(0.5, 0.5) },
                 uShaftColor: { value: new THREE.Vector3(1, 1, 1) },
                 uShaftParams: { value: new THREE.Vector4(0.75, 0.93, 0.75, 1.0) },
@@ -3636,7 +3683,7 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             });
             const compositeUniforms = {
                 tVolume: { value: volumeTarget.texture },
-                tSceneDepth: { value: sceneTarget.depthTexture },
+                tSceneDepth: { value: sceneTarget.depthTexture }, uFrameRegion_tSceneDepth: { value: new THREE.Vector4(1, 1, 0, 0) },
                 tHelperDepth: { value: helperDepthTarget.depthTexture },
                 uInverseProjection: { value: new THREE.Matrix4() },
                 uVolumeTexel: { value: new THREE.Vector2(1, 1) },
@@ -3691,6 +3738,7 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             compositeScene.add(compositeQuad);
             const state = {
                 preview, renderer, sceneTarget, helperDepthTarget, volumeTarget,
+                rendererProperties: renderer.properties,
                 volumeHistoryTarget, volumeResolveTarget, historyDepthTarget,
                 generation: Number(
                     options.generation ?? this.getRendererCapabilities(renderer)?.generation
@@ -4334,6 +4382,7 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
                 state.scratch.boundsProjected.y * 0.5 + 0.5
             );
             uniforms.tSceneDepth.value = depthSources?.sceneDepth || state.sceneTarget.depthTexture;
+            bindAtmosphereFrameRegion(uniforms, 'tSceneDepth');
             colorArrayToVector(volume?.scattering_color, uniforms.uShaftColor.value);
             uniforms.uShaftParams.value.set(
                 clamp(finite(volume?.shaft_length, 0.78), 0.05, 1.5),
@@ -4675,8 +4724,10 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
                 volumeToRenderY * viewScaleY
             );
             state.volumeUniforms.tSceneDepth.value = depthSources.sceneDepth;
+            bindAtmosphereFrameRegion(state.volumeUniforms, 'tSceneDepth');
             state.volumeUniforms.tHelperDepth.value = depthSources.helperDepth || this.whiteTexture;
             state.compositeUniforms.tSceneDepth.value = depthSources.sceneDepth;
+            bindAtmosphereFrameRegion(state.compositeUniforms, 'tSceneDepth');
             state.compositeUniforms.tHelperDepth.value = depthSources.helperDepth || this.whiteTexture;
             state.compositeUniforms.uInverseProjection.value.copy(inverseProjection);
             state.compositeUniforms.uHelperMask.value = !!depthSources.helperDepth;
@@ -4916,6 +4967,7 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
                             state.temporalUniforms.tCurrent.value = state.volumeTarget.texture;
                             state.temporalUniforms.tHistory.value = state.volumeHistoryTarget.texture;
                             state.temporalUniforms.tCurrentDepth.value = depthSources.sceneDepth;
+                            bindAtmosphereFrameRegion(state.temporalUniforms, 'tCurrentDepth');
                             state.temporalUniforms.tHistoryDepth.value = state.historyDepthTarget.texture;
                             state.temporalUniforms.uInverseProjection.value.copy(state.volumeUniforms.uInverseProjection.value);
                             state.temporalUniforms.uCameraWorld.value.copy(preview.camera.matrixWorld);
@@ -4950,6 +5002,7 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
                             else state.stats.temporalHistoryRejections = (state.stats.temporalHistoryRejections || 0) + 1;
 
                             state.depthHistoryUniforms.tDepth.value = depthSources.sceneDepth;
+                            bindAtmosphereFrameRegion(state.depthHistoryUniforms, 'tDepth');
                             renderer.setRenderTarget?.(state.historyDepthTarget);
                             renderer.setScissorTest?.(false);
                             renderer.clear?.(true, false, false);
@@ -6210,17 +6263,20 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
                 materialType: material.uniforms.materialType,
                 uBloom: { value: 0 },
                 uBloomEncoded: { value: 1 },
-                uSceneDepth: { value: material.uniforms.map.value },
+                uSceneDepth: { value: material.uniforms.map.value }, uFrameRegion_uSceneDepth: { value: new THREE.Vector4(1, 1, 0, 0) },
                 uSceneViewport: { value: new THREE.Vector2(1, 1) },
                 uSceneDepthActive: { value: 0 }
             },
             vertexShader: 'attribute vec4 clr; varying vec2 vUv; varying vec4 vColor; void main() { vUv = uv; vColor = clr; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
             fragmentShader: `uniform sampler2D map; uniform int materialType; uniform float uBloom;
-                uniform sampler2D uSceneDepth; uniform vec2 uSceneViewport;
+                uniform sampler2D uSceneDepth;
+ uniform vec4 uFrameRegion_uSceneDepth;
+ #define SA_FRAME_UV_uSceneDepth(uv) clamp((uv)*uFrameRegion_uSceneDepth.xy,uFrameRegion_uSceneDepth.zw,uFrameRegion_uSceneDepth.xy-uFrameRegion_uSceneDepth.zw)
+ uniform vec2 uSceneViewport;
                 uniform float uSceneDepthActive, uBloomEncoded;
                 varying vec2 vUv; varying vec4 vColor;
                 void main() {
-                    if (uSceneDepthActive > 0.5 && gl_FragCoord.z > texture2D(uSceneDepth, gl_FragCoord.xy / uSceneViewport).r + 0.0000002) discard;
+                    if (uSceneDepthActive > 0.5 && gl_FragCoord.z > texture2D(uSceneDepth, SA_FRAME_UV_uSceneDepth(gl_FragCoord.xy / uSceneViewport)).r + 0.0000002) discard;
                     vec4 texel = texture2D(map, vUv);
                     if (materialType == 0 && texel.a < 0.5) discard;
                     float alpha = materialType < 2 ? 1.0 : texel.a * vColor.a;
@@ -6291,6 +6347,7 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
                 if (!bloom || source.visible === false || !(source.userData.lightflowParticleBloom > 0)) { object.visible = false; continue; }
                 const u = bloom.uniforms;
                 u.uSceneDepth.value = depthTexture;
+                bindAtmosphereFrameRegion(u, 'uSceneDepth');
                 u.uSceneViewport.value.set(target.width, target.height);
                 u.uSceneDepthActive.value = source.depthTest === false ? 0 : 1;
                 u.uBloomEncoded.value = 0;
@@ -6309,6 +6366,7 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
                     bloom.uniforms.uSceneDepthActive.value = 0;
                     bloom.uniforms.uBloomEncoded.value = 1;
                     bloom.uniforms.uSceneDepth.value = source.uniforms.map.value;
+                    bindAtmosphereFrameRegion(bloom.uniforms, 'uSceneDepth');
                 }
             }
             scene.background = background; scene.overrideMaterial = overrideMaterial;
@@ -6865,6 +6923,44 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
         const anchor = event?.currentTarget || event?.target?.closest?.('button,.tool') || event?.target || event || document.activeElement;
         new Menu('lightflow_particle_presets', particlePresetItems(element)).open(anchor);
     }
+    async function readSnowstormTexture(source) {
+        const limit = 200000;
+        // Avoid asking Fetch to decode a huge embedded image just to discard it.
+        if (/^data:/i.test(source) && source.length > Math.ceil(limit / 3) * 4 + 128) return null;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 5000);
+        try {
+            const response = await fetch(source, {signal: controller.signal, credentials: 'omit', redirect: 'error'});
+            const type = response.headers?.get('content-type')?.split(';')[0].trim().toLowerCase();
+            const declared = Number(response.headers?.get('content-length'));
+            const reader = response.body?.getReader?.();
+            if (!response.ok || type !== 'image/png' || declared >= limit || !reader) {
+                if (reader) {
+                    try { await reader.cancel(); } finally { reader.releaseLock(); }
+                } else await response.body?.cancel?.();
+                return null;
+            }
+            const chunks = [];
+            let size = 0;
+            try {
+                while (true) {
+                    const {done, value} = await reader.read();
+                    if (done) break;
+                    size += value.byteLength;
+                    if (size >= limit) { await reader.cancel(); return null; }
+                    chunks.push(value);
+                }
+                const bytes = new Uint8Array(size);
+                let offset = 0;
+                for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+                return bytes;
+            } catch (error) {
+                try { await reader.cancel(); } catch (_) {}
+                throw error;
+            } finally { reader.releaseLock(); }
+        } finally { clearTimeout(timeout); }
+    }
+
     async function particleSnowstormURL(element) {
         const compress=async bytes=>{
             const stream=new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate'));
@@ -6876,11 +6972,11 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
         const url=new URL('https://snowstorm.app/');
         url.searchParams.set('loadParticle',await compress(new TextEncoder().encode(JSON.stringify(json))));
         const source=window.LightManagerUI.textureSource.url(element.particle_texture) || particleEffectRecords.get(element.uuid)?.config?.texture?.image?.src;
-        if(source){
+        if(source && url.href.length < 28000){
             try{
-                const blob=await (await fetch(source)).blob();
-                if(blob.type==='image/png'&&blob.size<200000){
-                    const texture=await compress(new Uint8Array(await blob.arrayBuffer()));
+                const bytes=await readSnowstormTexture(source);
+                if(bytes){
+                    const texture=await compress(bytes);
                     if(url.href.length+texture.length<28000)url.searchParams.set('loadParticleTexture',texture);
                 }
             }catch(error){/* An unresolved optional texture does not prevent editing the JSON. */}
@@ -9421,6 +9517,11 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
         lastPreviewPatchCheck = 0;
         const tick = (time = performance.now()) => {
             if (AtmosphereManager.disposed) return;
+            if (window.document?.hidden) {
+                animationHandleType = 'frame';
+                animationFrame = requestAnimationFrame(tick);
+                return;
+            }
             if (time - lastPreviewPatchCheck >= 1000) {
                 lastPreviewPatchCheck = time;
                 AtmosphereManager.patchAllPreviews();

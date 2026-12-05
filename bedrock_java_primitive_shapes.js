@@ -470,7 +470,10 @@ class PrimitiveLibrary {
                 }
                 return 'campfire_log';
             };
-            quads.push(...modelQuads(model, {...target, campfireLit, pinkPetals:originalName === 'pink_petals',
+            // Bed blockstate rotations face from foot to head in Java's
+            // clockwise convention. The vertex transform uses right-hand Y.
+            const rotation = originalName === 'bed' ? {y: -Number(target.y || 0)} : {};
+            quads.push(...modelQuads(model, {...target, ...rotation, campfireLit, pinkPetals:originalName === 'pink_petals',
                 lanternHandle: /lantern$/.test(originalName)}, selector));
         }
         // Bell supports are block models; the bell itself is a separately

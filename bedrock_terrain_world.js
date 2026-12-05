@@ -45,19 +45,26 @@ const BedrockTerrainWorld = (() => {
         if (result.length !== 3 || !result.every(Number.isSafeInteger)) throw new TypeError('Expected three integer coordinates.');
         return result;
     };
+    const endOf = (origin, size) => {
+        const end = origin.map((n, axis) => n + size[axis]);
+        if (!end.every(Number.isSafeInteger)) throw new RangeError('World coordinate bounds exceed safe integers.');
+        return end;
+    };
     class TerrainWorld {
         constructor(options = {}, sources = new Map()) {
             this.seed = Number(options.seed ?? 327) | 0;
             this.size = vec(options.size, [1024, 128, 1024]);
             if (this.size.some(n => n < 1 || n > 16384) || this.size[1] > 512) throw new RangeError('World bounds exceed 16384 x 512 x 16384.');
             this.origin = vec(options.origin, [-Math.floor(this.size[0] / 2), 0, -Math.floor(this.size[2] / 2)]);
-            this.maximum = this.origin.map((n, i) => n + this.size[i]);
-            this.waterLevel = Math.max(1, Math.min(this.size[1] - 1, Math.round(options.waterLevel ?? this.size[1] * .28))) + this.origin[1];
+            this.maximum = endOf(this.origin, this.size);
+            const water = Number(options.waterLevel ?? this.size[1] * .28);
+            this.waterLevel = Math.max(0, Math.min(this.size[1] - 1, Math.max(1, Math.round(Number.isFinite(water) ? water : this.size[1] * .28)))) + this.origin[1];
             this.noise = createPerlin(this.seed);
             this.palette = [];
             this.paletteKeys = new Map();
             this.columns = new Map();
-            this.maxColumnTiles = Math.max(1, Math.min(128, Math.round(options.columnCacheTiles || 32)));
+            const cacheTiles = Number(options.columnCacheTiles || 32);
+            this.maxColumnTiles = Math.max(1, Math.min(128, Math.round(Number.isFinite(cacheTiles) ? cacheTiles : 32)));
             this.stats = {columnTilesBuilt: 0, regionsRead: 0, cellsRead: 0};
             this.ids = Object.fromEntries(['bedrock', 'stone', 'dirt', 'grass_block', 'sand', 'water', 'snow', 'oak_log', 'oak_leaves', 'short_grass', 'dandelion'].map(name => [name, this.addPalette({name: 'minecraft:' + name, states: {}})]));
             this.sources = sources instanceof Map ? sources : new Map(Object.entries(sources));
@@ -139,36 +146,62 @@ const BedrockTerrainWorld = (() => {
             const source = this.sources.get(value.source);
             if (!source) throw new Error('Missing structure source: ' + value.source);
             const position = vec(value.position, [0, 0, 0]);
+            const size = vec([source.size.x, source.size.y, source.size.z], [1, 1, 1]);
+            if (size.some(n => n < 1)) throw new RangeError('Invalid structure source bounds.');
+            const maximum = endOf(position, size);
             const placement = {source: value.source, position, pasteAir: value.pasteAir === true};
             const index = this.placements.length; this.placements.push(placement);
-            for (let x = Math.floor(position[0] / 32); x <= Math.floor((position[0] + source.size.x - 1) / 32); x++)
-                for (let z = Math.floor(position[2] / 32); z <= Math.floor((position[2] + source.size.z - 1) / 32); z++) {
+            const lo = position.map((n, axis) => Math.max(n, this.origin[axis]));
+            const hi = maximum.map((n, axis) => Math.min(n, this.maximum[axis]));
+            if (lo.some((n, axis) => n >= hi[axis])) return placement;
+            for (let x = Math.floor(lo[0] / 32); x <= Math.floor((hi[0] - 1) / 32); x++)
+                for (let z = Math.floor(lo[2] / 32); z <= Math.floor((hi[2] - 1) / 32); z++) {
                     const key = x + ',' + z;
                     if (!this.placementTiles.has(key)) this.placementTiles.set(key, []);
                     this.placementTiles.get(key).push(index);
                 }
             return placement;
         }
+        placementCandidates(minimum, maximum) {
+            const lo = minimum.map((n, axis) => Math.max(n, this.origin[axis]));
+            const hi = maximum.map((n, axis) => Math.min(n, this.maximum[axis]));
+            if (lo.some((n, axis) => n >= hi[axis])) return [];
+            const candidates = new Set();
+            for (let x = Math.floor(lo[0] / 32); x <= Math.floor((hi[0] - 1) / 32); x++)
+                for (let z = Math.floor(lo[2] / 32); z <= Math.floor((hi[2] - 1) / 32); z++)
+                    for (const index of this.placementTiles.get(x + ',' + z) || []) candidates.add(index);
+            return Array.from(candidates).sort((a, b) => a - b);
+        }
         readRegion(minimum, size) {
             minimum = vec(minimum, this.origin); size = vec(size, [16, 16, 16]);
             const volume = size[0] * size[1] * size[2];
             if (size.some(n => n < 1) || volume > 16777216) throw new RangeError('Read regions in tiles of at most 16 million cells.');
+            const maximum = endOf(minimum, size);
             const layers = [new Int32Array(volume).fill(-1), new Int32Array(volume).fill(-1)];
-            for (let x = 0; x < size[0]; x++) for (let z = 0; z < size[2]; z++) {
-                const wx = minimum[0] + x, wz = minimum[2] + z;
-                if (wx < this.origin[0] || wx >= this.maximum[0] || wz < this.origin[2] || wz >= this.maximum[2]) continue;
-                const c = this.column(wx, wz), base = z + size[2] * size[1] * x;
-                for (let y = 0; y < size[1]; y++) {
-                    const wy = minimum[1] + y;
-                    if (wy >= this.origin[1] && wy < this.maximum[1]) layers[0][base + size[2] * y] = this.baseBlock(c, wy);
+            const start = minimum.map((n, axis) => Math.max(0, this.origin[axis] - n));
+            const end = maximum.map((n, axis) => Math.min(n, this.maximum[axis]) - minimum[axis]);
+            if (start.every((n, axis) => n < end[axis])) {
+                // Finish each column-cache tile before advancing. Traversing
+                // whole X/Z rows can evict and rebuild every Z tile for each
+                // X coordinate when the region is wider than the LRU budget.
+                for (let bx = start[0]; bx < end[0];) {
+                    const xEnd = Math.min(end[0], bx + 32 - ((minimum[0] + bx) % 32 + 32) % 32);
+                    for (let bz = start[2]; bz < end[2];) {
+                        const zEnd = Math.min(end[2], bz + 32 - ((minimum[2] + bz) % 32 + 32) % 32);
+                        for (let x = bx; x < xEnd; x++) for (let z = bz; z < zEnd; z++) {
+                            const c = this.column(minimum[0] + x, minimum[2] + z);
+                            const base = z + size[2] * size[1] * x;
+                            for (let y = start[1]; y < end[1]; y++) {
+                                layers[0][base + size[2] * y] = this.baseBlock(c, minimum[1] + y);
+                            }
+                        }
+                        bz = zEnd;
+                    }
+                    bx = xEnd;
                 }
             }
-            const candidates = new Set();
-            for (let x = Math.floor(minimum[0] / 32); x <= Math.floor((minimum[0] + size[0] - 1) / 32); x++)
-                for (let z = Math.floor(minimum[2] / 32); z <= Math.floor((minimum[2] + size[2] - 1) / 32); z++)
-                    for (const index of this.placementTiles.get(x + ',' + z) || []) candidates.add(index);
             // Placement order is authoritative even when a read spans several tiles.
-            for (const index of Array.from(candidates).sort((a, b) => a - b)) {
+            for (const index of this.placementCandidates(minimum, maximum)) {
                 const placement = this.placements[index], source = this.sources.get(placement.source), remap = this.sourceRemaps.get(placement.source);
                 const lo = minimum.map((n, axis) => Math.max(n, placement.position[axis], this.origin[axis]));
                 const hi = minimum.map((n, axis) => Math.min(n + size[axis], placement.position[axis] + source.size[['x', 'y', 'z'][axis]], this.maximum[axis]));
@@ -201,7 +234,7 @@ const BedrockTerrainWorld = (() => {
         for (let layer = 0; layer < 2; layer++) for (let i = 0; i < region.layers[layer].length; i++) {
             const value = region.layers[layer][i]; editor.blockIndices[layer][i] = value < 0 ? -1 : remap[value];
         }
-        const inside = p => p.every((n, axis) => n >= minimum[axis] && n < minimum[axis] + size[axis]);
+        const inside = p => p.every((n, axis) => n >= minimum[axis] && n < minimum[axis] + size[axis] && n >= world.origin[axis] && n < world.maximum[axis]);
         // Preserve typed block NBT; later placement writes own their coordinates.
         const metadata = new Map();
         for (let pi = 0; pi < world.placements.length; pi++) {

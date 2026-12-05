@@ -524,9 +524,16 @@ const BedrockWorldBrush = (() => {
         };
     }
     function* offsets(radius, metric) {
-        for (let x = -radius; x <= radius; x++) for (let y = -radius; y <= radius; y++) for (let z = -radius; z <= radius; z++) {
-            if ((!x && !y && !z) || (metric === 'horizontal' && y) || (metric === 'vertical' && (x || z))) continue;
-            if (distance([x, y, z], [0, 0, 0], metric) <= radius) yield [x, y, z];
+        const xzRadius = metric === 'vertical' ? 0 : radius;
+        const yRadius = metric === 'horizontal' ? 0 : radius;
+        const square = radius * radius;
+        for (let x = -xzRadius; x <= xzRadius; x++) for (let y = -yRadius; y <= yRadius; y++) for (let z = -xzRadius; z <= xzRadius; z++) {
+            if (!x && !y && !z) continue;
+            // Integer offsets admit an exact squared-radius comparison. Avoid
+            // allocating/subtracting two vectors and computing hypot per cell.
+            if (metric === 'manhattan' ? Math.abs(x) + Math.abs(y) + Math.abs(z) > radius
+                : metric === 'euclidean' || metric === 'horizontal' ? x*x + y*y + z*z > square : false) continue;
+            yield [x, y, z];
         }
     }
     function queryOffsets(c) {
@@ -716,8 +723,21 @@ const BedrockWorldBrush = (() => {
     // The iterator yields work units, not deltas. Exhaust it for an immutable
     // plan, or abandon it at any yield before a host transaction begins.
     function* plan(recipe, adapter, request = {}) {
-        const stamps = request.stamps ?? [];
         const bounds = request.bounds;
+        const rawStamps = request.stamps ?? [];
+        if(!Array.isArray(rawStamps)||rawStamps.length>4096)throw new RangeError('Brush stroke exceeds 4,096 stamps or has invalid stamp data.');
+        const directionVector=(value,path)=>{
+            if(!Array.isArray(value)||value.length!==3||!Array.from(value).every(Number.isFinite))fail(path,'expected three finite coordinates');
+            return value.slice();
+        };
+        const stamps=Array.from(rawStamps,(stamp,index)=>{
+            if(!stamp||typeof stamp!=='object')fail(`stamp ${index}`,'expected an object');
+            const position=vector(stamp.position,`stamp ${index} position`);
+            if(!Array.from(position).every(Number.isSafeInteger))fail(`stamp ${index} position`,'expected three integer coordinates');
+            const normal=stamp.normal===undefined?DIRECTIONS.above:dominant(directionVector(stamp.normal,`stamp ${index} normal`))||DIRECTIONS.above;
+            const direction=stamp.direction===undefined?DIRECTIONS.east:directionVector(stamp.direction,`stamp ${index} direction`);
+            return {position,normal,direction};
+        });
         const mask = recipe.mask;
         const worldOffset = adapter.worldOffset ?? [0, 0, 0];
         const anchor = recipe.anchor ?? stamps[0]?.position ?? bounds?.minimum ?? [0, 0, 0];
@@ -744,7 +764,7 @@ const BedrockWorldBrush = (() => {
             return changed ? changed.value : base(p);
         };
         const inside = (p, box) => box.minimum.every((n, i) => p[i] >= n && p[i] <= box.maximum[i]);
-        const allowedPosition = p => p.every(n => Math.abs(n) <= 2147483000) && (!mask || inside(p, mask) !== mask.invert)
+        const allowedPosition = p => p.length===3 && p.every(n => Number.isInteger(n) && Math.abs(n) <= 2147483000) && (!mask || inside(p, mask) !== mask.invert)
             && (!bounds || inside(p, bounds)) && (!adapter.bounds || inside(p, adapter.bounds));
         const collect = c => {
             if (++stats.visited > LIMIT * 12) throw new RangeError('Brush footprint exceeds the work budget. Reduce its size or spacing.');

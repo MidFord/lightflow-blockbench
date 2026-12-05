@@ -70,13 +70,18 @@ const BedrockJigsaw = (() => {
             return value;
         }
     }
-    function piece(source,sourceId,position,q,depth,number,usedIndex=-1,parent=-1) {
+    function piece(source,sourceId,position,q,depth,number,parent=-1) {
         const size=[source.size.x,source.size.y,source.size.z];
         const corners=[[0,0,0],[size[0]-1,0,0],[0,0,size[2]-1],[size[0]-1,0,size[2]-1]].map(p=>rotate(p,q));
         const min=position.map((n,i)=>n+Math.min(...corners.map(p=>p[i])));
         const max=min.map((n,i)=>n+(i===1?size[1]:size[q%2?2-i:i]));
-        const ports=connectors(source).filter(c=>c.index!==usedIndex).map(c=>({...c,position:add(rotate(c.position,q),position),front:rotate(c.front,q),top:rotate(c.top,q),key:number+':'+c.index,piece:number,depth}));
-        return {source,sourceId,position,q,depth,number,parent,bounds:{min,max},ports};
+        if(!min.every(Number.isSafeInteger)||!max.every(Number.isSafeInteger))throw RangeError('Jigsaw bounds exceed safe coordinates');
+        return {source,sourceId,position,q,depth,number,parent,bounds:{min,max},ports:[]};
+    }
+    function populatePorts(value,sourcePorts,usedIndex=-1){
+        const {position,q,number,depth}=value;
+        value.ports=sourcePorts.filter(c=>c.index!==usedIndex).map(c=>({...c,position:add(rotate(c.position,q),position),front:rotate(c.front,q),top:rotate(c.top,q),key:number+':'+c.index,piece:number,depth}));
+        return value;
     }
     class Session {
         constructor(library,options={}) {
@@ -90,7 +95,7 @@ const BedrockJigsaw = (() => {
             if(this.pieces.length)throw Error('Session already started');
             if(position.length!==3||!position.every(Number.isSafeInteger))throw Error('Expected three integer coordinates');
             q=integer(q,0,3,'Rotation must be 0–3');
-            const source=await this.library.get(sourceId),root=piece(source,id(sourceId),position.slice(),q,0,0);
+            const source=await this.library.get(sourceId),root=populatePorts(piece(source,id(sourceId),position.slice(),q,0,0),connectors(source));
             this.center=position.slice();this.pieces.push(root);this.enqueue(root);return root;
         }
         async startPool(poolId,position=[0,0,0],q=null){
@@ -140,21 +145,31 @@ const BedrockJigsaw = (() => {
             const ancestors=new Set();let p=parent;while(p){ancestors.add(p.number);p=this.pieces[p.parent];}
             return !this.pieces.some(other=>intersects(candidate.bounds,other.bounds)&&!(inside&&ancestors.has(other.number)&&contains(other.bounds,candidate.bounds)));
         }
-        async step(key=this.pending[0]?.key){
+        async step(key=this.pending[0]?.key,options={}){
             if(this.pieces.length>=this.maxPieces)return {status:'piece_limit'};
             const index=this.pending.findIndex(p=>p.key===key);if(index<0)return {status:'complete'};
             const port=this.pending[index],saved=this.rng.state();
+            const sourcePorts=new Map();let work=0;
+            const checkActive=()=>{if(options.signal?.aborted)throw Error('Jigsaw generation cancelled');options.checkActive?.();};
             try{
+                checkActive();
                 for(const element of this.candidates(port.pool,port.depth)){
+                    if(++work%32===0){await new Promise(resolve=>setTimeout(resolve,0));checkActive();}
                     if(!this.validateElement(element)){this.pending.splice(index,1);return this.record(port,'empty');}
                     const source=await this.library.get(element.location);
+                    checkActive();
+                    if(!sourcePorts.has(source))sourcePorts.set(source,connectors(source));
+                    const ports=sourcePorts.get(source);
                     for(const q of shuffle([0,1,2,3],this.rng)){
-                        for(const target of shuffle(connectors(source),this.rng).sort((a,b)=>b.selectionPriority-a.selectionPriority)){
+                        for(const target of shuffle(ports,this.rng).sort((a,b)=>b.selectionPriority-a.selectionPriority)){
+                            if(++work>2000000)throw RangeError('Jigsaw candidate search exceeds the operation budget. Reduce pool weights or template connectors.');
+                            if(work%1024===0){await new Promise(resolve=>setTimeout(resolve,0));checkActive();}
                             if(target.name!==port.target||!equal(rotate(target.front,q),port.front.map(n=>-n)))continue;
                             if(port.joint!=='rollable'&&!equal(rotate(target.top,q),port.top))continue;
                             const position=add(add(port.position,port.front),rotate(target.position,q).map(n=>-n));
-                            const candidate=piece(source,id(element.location),position,q,port.depth+1,this.pieces.length,target.index,port.piece);
+                            const candidate=piece(source,id(element.location),position,q,port.depth+1,this.pieces.length,port.piece);
                             if(!this.fits(candidate,port))continue;
+                            populatePorts(candidate,ports,target.index);
                             candidate.legacy=element.element_type==='minecraft:legacy_single_pool_element';
                             this.pending.splice(index,1);this.pieces.push(candidate);this.enqueue(candidate);
                             return {...this.record(port,'placed'),piece:candidate};
@@ -165,7 +180,7 @@ const BedrockJigsaw = (() => {
             }catch(error){this.rng.restore(saved);throw error;}
         }
         record(port,status){const event={connector:port.key,pool:port.pool,status};this.events.push(event);return event;}
-        async generate(options={}){let steps=0;while(this.pending.length&&this.pieces.length<this.maxPieces){if(options.signal?.aborted)throw Error('Jigsaw generation cancelled');await this.step();if(++steps%16===0)await new Promise(resolve=>setTimeout(resolve,0));}return this.describe();}
+        async generate(options={}){let steps=0;while(this.pending.length&&this.pieces.length<this.maxPieces){await this.step(undefined,options);if(++steps%16===0)await new Promise(resolve=>setTimeout(resolve,0));}if(options.signal?.aborted)throw Error('Jigsaw generation cancelled');options.checkActive?.();return this.describe();}
         describe(){return {schema:'lightflow-jigsaw-1',seed:this.seed,startPool:this.startPoolId || null,maxDepth:this.maxDepth,maxPieces:this.maxPieces,radius:this.radius,pieces:this.pieces.map(p=>({source:p.sourceId,position:p.position.slice(),rotation:p.q,depth:p.depth})),pending:this.pending.length,events:this.events.slice(),limited:this.pending.length>0&&this.pieces.length>=this.maxPieces};}
     }
     function rotatedStates(states,q,name,transform){

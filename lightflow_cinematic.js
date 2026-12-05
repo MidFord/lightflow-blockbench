@@ -1619,7 +1619,8 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         const unique = [];
         keyframes.forEach(entry => {
             for(let index=unique.length-1;index>=0;index--){
-                const candidate=unique[index];if(candidate.frame!==entry.frame)continue;
+                // Sorted input means earlier frames cannot overlap this key.
+                const candidate=unique[index];if(candidate.frame!==entry.frame)break;
                 const remaining=cameraKeyChannels(candidate).filter(channel=>!cameraKeyChannels(entry).includes(channel));
                 if(!remaining.length)unique.splice(index,1);
                 else if(remaining.length!==cameraKeyChannels(candidate).length)candidate.channels=remaining;
@@ -1906,15 +1907,27 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
     }
 
     function validateSequenceReferences(document) {
+        const byId = new Map();
+        for (const sequence of document.sequences) if (!byId.has(sequence.id)) byId.set(sequence.id, sequence);
+        const heights = new Map();
+        const depthError = () => new Error(cinematicUI("sequence_nesting_exceeds_16_levels"));
         const visit = (sequence, path) => {
             if (path.has(sequence.id)) throw new Error(cinematicUI("sequences_cannot_reference_themselves_directly_or_indirectly"));
-            if (path.size >= 16) throw new Error(cinematicUI("sequence_nesting_exceeds_16_levels"));
+            if (path.size >= 16) throw depthError();
+            if (heights.has(sequence)) {
+                const height = heights.get(sequence);
+                if (path.size + height > 16) throw depthError();
+                return height;
+            }
             const next = new Set(path); next.add(sequence.id);
+            let height = 1;
             for (const clip of sequence.clips || []) {
                 if (clip.type !== 'sequence') continue;
-                const child = document.sequences.find(item => item.id === clip.source_id);
-                if (child) visit(child, next);
+                const child = byId.get(clip.source_id);
+                if (child) height = Math.max(height, 1 + visit(child, next));
             }
+            heights.set(sequence, height);
+            return height;
         };
         for (const sequence of document.sequences) visit(sequence, new Set());
     }
@@ -2117,15 +2130,18 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         Vue.nextTick(()=>{body.scrollLeft=Math.max(0,(sequence.source_start_seconds+start/rate*sequence.playback_rate)*Timeline.vue.size-12);});
     }
 
-    function buildSequenceComposition(sequence, frame, document = readDocumentView(), ancestors = new Set(), inheritedWeight = 1) {
+    function buildSequenceComposition(sequence, frame, document = readDocumentView(), ancestors = new Set(), inheritedWeight = 1, budget = {sequences:4096, clips:32768}) {
         if (!sequence || ancestors.has(sequence.id) || ancestors.size >= 16) throw new Error('Invalid recursive sequence reference');
+        // Depth alone does not constrain an acyclic graph with repeated children.
+        // Charge every visit, including disabled clips, before allocating plans.
+        const clips = sequence.clips || [];
+        if (--budget.sequences < 0 || (budget.clips -= clips.length) < 0) throw new Error('Cinematic composition exceeds its evaluation budget');
         const path = new Set(ancestors); path.add(sequence.id);
         const plan = {animations: [], linkedAnimations: new Map(), cameras: []}, rate = frameRateValue(sequence.frame_rate), relative = frame - sequence.start_frame;
         if (sequence.camera_id) {
             const camera = document.cameras.find(item => item.id === sequence.camera_id);
             if (camera) plan.cameras.push({cameraId: camera.id, state: sampleCamera(camera, frame), weight: inheritedWeight});
         }
-        const clips = sequence.clips || [];
         for (const clip of clips) {
             if (clip.type === 'linked_animation') plan.linkedAnimations.set(clip.source_instance_id, []);
         }
@@ -2145,7 +2161,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                 if (!child) throw new Error('Missing sequence: ' + clip.name);
                 const duration = sequenceDurationSeconds(child);
                 time = clip.loop ? time % duration : Math.min(time, Math.max(0, duration - 1e-8));
-                const nested = buildSequenceComposition(child, child.start_frame + time * frameRateValue(child.frame_rate), document, path, weight);
+                const nested = buildSequenceComposition(child, child.start_frame + time * frameRateValue(child.frame_rate), document, path, weight, budget);
                 plan.animations.push(...nested.animations); plan.cameras.push(...nested.cameras);
                 for (const [instanceId, entries] of nested.linkedAnimations) {
                     if (!plan.linkedAnimations.has(instanceId)) plan.linkedAnimations.set(instanceId, []);
@@ -2287,6 +2303,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
 
     function readDocumentView(project = getActiveProject()) {
         if (!project) return createEmptyDocument();
+        let rawText;
         try {
             const raw = project[PROJECT_PROPERTY];
             if (!raw || !String(raw).trim()) {
@@ -2295,7 +2312,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                 }
                 return emptyProjectDocuments.get(project);
             }
-            const rawText = typeof raw === 'string' ? raw : JSON.stringify(raw);
+            rawText = typeof raw === 'string' ? raw : JSON.stringify(raw);
             const cached = projectDocumentCache.get(project);
             if (cached?.raw === rawText) return cached.document;
             const document = normalizeDocument(typeof raw === 'string' ? JSON.parse(raw) : raw);
@@ -2306,7 +2323,11 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             if (!emptyProjectDocuments.has(project)) {
                 emptyProjectDocuments.set(project, createEmptyDocument());
             }
-            return emptyProjectDocuments.get(project);
+            const document = emptyProjectDocuments.get(project);
+            // An unchanged corrupt document must not be parsed and logged again
+            // by each viewport/UI consumer. A new raw value is still retried.
+            if (typeof rawText === 'string') projectDocumentCache.set(project, { raw: rawText, document });
+            return document;
         }
     }
 
@@ -3367,8 +3388,13 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
     }
 
     function syncCinematicCameraPath() {
-        const element=getSelectedCameraElement(),doc=readDocumentView(),camera=doc.cameras.find(item=>item.id===element?.cinematic_camera_id),sequence=resolveCameraSequence(doc,camera?.id);
-        const visible=Project?.mode==='animate'&&!!camera&&!!sequence&&cinematicCameraPathVisible&&Canvas.show_gizmos!==false&&!activeRenderJob;
+        const element=getSelectedCameraElement();
+        if(Project?.mode!=='animate'||!element||!cinematicCameraPathVisible||Canvas.show_gizmos===false||activeRenderJob){
+            if(cinematicCameraPath)cinematicCameraPath.visible=false;
+            return;
+        }
+        const doc=readDocumentView(),camera=doc.cameras.find(item=>item.id===element.cinematic_camera_id),sequence=camera&&resolveCameraSequence(doc,camera.id);
+        const visible=!!camera&&!!sequence;
         if(cinematicCameraPath)cinematicCameraPath.visible=visible;
         if(!visible)return;
         const color=getComputedStyle(window.document.body).getPropertyValue('--lf-cinematic-camera').trim()||'#E8A8B5';
@@ -4408,7 +4434,11 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             beforeDestroy(){if(cinematicSequencerVue===this){cinematicSequencerVue=null;cinematicSequencerNode=null;}},
             methods:{
                 sync(){
-                    const document=readDocumentView(),seq=getSequence(document);if(!seq)return;
+                    const document=readDocumentView(),seq=getSequence(document);
+                    if(!seq){
+                        if(this.sequenceId||this.tracks.length){this.sequenceId='';this.name='';this.tracks=[];this.selectedIds=[];this.selected='';this.snapFrame=null;}
+                        return;
+                    }
                     const animations=new Map(getCinematicAnimations().map(animation=>[animation.uuid,animation]));
                     const sequences=new Map(document.sequences.map(sequence=>[sequence.id,sequence]));
                     const keyMarkers=new Map();
@@ -4965,7 +4995,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             };
         mountCinematicAnimationLibrary();
         cinematicUXTimer=setInterval(()=>{
-            if(unloading||!getActiveProject())return;
+            if(unloading||window.document?.hidden||!getActiveProject())return;
             mountCinematicAnimationLibrary();
             if(Project.mode==='animate'&&!Panels.animations?.folded)cinematicLibraryVue?.sync?.();
             cinematicLibraryRenderPatch?.sync?.();
@@ -5766,8 +5796,10 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
     }
 
     function syncCinematicCameraMonitor() {
-        const element=getSelectedCameraElement(),doc=readDocumentView(),sequence=resolveCameraSequence(doc,element?.cinematic_camera_id),camera=getCamera(doc,element?.cinematic_camera_id,sequence),main=getPreview();
-        if(unloading||activeRenderJob||cinematicFlySession||!element||!camera||!sequence||!main||!['edit','animate','render'].includes(Project.mode)){deleteCinematicCameraMonitor();return;}
+        const element=getSelectedCameraElement();
+        if(unloading||activeRenderJob||cinematicFlySession||!element||!['edit','animate','render'].includes(Project?.mode)){deleteCinematicCameraMonitor();return;}
+        const doc=readDocumentView(),sequence=resolveCameraSequence(doc,element.cinematic_camera_id),camera=getCamera(doc,element.cinematic_camera_id,sequence),main=getPreview();
+        if(!camera||!sequence||!main){deleteCinematicCameraMonitor();return;}
         const state=Project.mode==='animate'&&Animation.selected&&!cinematicSequencePreview?cameraElementWorldState(element,sampleCamera(camera,currentCinematicFrame(sequence))):sampleCamera(camera,currentCinematicFrame(sequence));
         const looking=main.camera.position.distanceTo(new THREE.Vector3().fromArray(state.position))<.001&&Math.abs(main.camera.quaternion.dot(new THREE.Quaternion().fromArray(state.quaternion)))>.999999;
         if(looking){deleteCinematicCameraMonitor();return;}

@@ -122,20 +122,105 @@ function createLightflowPackLibrary({fs, path, root, Zip, hash, fetchBytes, fetc
     const readJson=file=>{try{return parseJson(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));}catch{return null;}};
     let registry={version:1,packs:[],defaults:[]};
     if(fs.existsSync(indexPath)){const stored=readJson(indexPath)||readJson(indexPath+'.bak');if(!stored||stored.version!==1||!Array.isArray(stored.packs)||!Array.isArray(stored.defaults))throw Error('Resource-pack library index is invalid; existing files were preserved.');registry=stored;}
-    if(fs.existsSync(packsRoot))for(const item of fs.readdirSync(packsRoot,{withFileTypes:true})){if(!item.isDirectory()||item.name.includes('_staging'))continue;const entry=readJson(path.join(packsRoot,item.name,'.lightflow-pack.json'));if(entry?.id===item.name&&!registry.packs.some(pack=>pack.id===entry.id))registry.packs.push(entry);}
+    const storageId = pack => pack.storageId || pack.id;
+    const filterRemoved = ids => ids.filter(id => !registry.removed?.includes(id));
+    if(fs.existsSync(packsRoot))for(const item of fs.readdirSync(packsRoot,{withFileTypes:true})){if(!item.isDirectory()||item.name.includes('_staging'))continue;const entry=readJson(path.join(packsRoot,item.name,'.lightflow-pack.json'));if(entry&&storageId(entry)===item.name&&filterRemoved([entry.id]).length&&!registry.packs.some(pack=>pack.id===entry.id))registry.packs.push(entry);}
     const persist=()=>{fs.mkdirSync(libraryRoot,{recursive:true});const temp=indexPath+'.tmp';fs.writeFileSync(temp,JSON.stringify(registry,null,2),'utf8');if(fs.existsSync(indexPath))fs.copyFileSync(indexPath,indexPath+'.bak');fs.renameSync(temp,indexPath);};
     const projectKey=file=>{if(!file)return '';const normalized=path.resolve(String(file));return path.sep==='\\'?normalized.toLowerCase():normalized;};
-    const packPath=pack=>{const target=path.resolve(packsRoot,pack.id);if(!/^[a-z0-9_-]+$/i.test(pack.id)||!inside(packsRoot,target))throw Error('Invalid pack ID');return target;};
+    const packPath=pack=>{const key=storageId(pack),target=path.resolve(packsRoot,key);if(!/^[a-z0-9_-]+$/i.test(key)||!inside(packsRoot,target))throw Error('Invalid pack ID');return target;};
     const resourcePath=pack=>{const target=path.resolve(packPath(pack),pack.resourceRoot||'.');if(!inside(packPath(pack),target))throw Error('Invalid pack resource path');return target;};
     const findRoots=base=>{const found=[],pending=[[base,0]];while(pending.length){const [dir,depth]=pending.shift();const manifest=readJson(path.join(dir,'manifest.json'));if(manifest?.modules?.some(module=>module.type==='resources')||fs.existsSync(path.join(dir,'textures','terrain_texture.json'))||(!manifest&&fs.existsSync(path.join(dir,'textures')))){found.push(dir);continue;}if(depth>=4)continue;for(const item of fs.readdirSync(dir,{withFileTypes:true})){if(item.isSymbolicLink?.())throw Error('Symbolic links are not supported in managed packs');if(item.isDirectory()&&!['.git','node_modules','__MACOSX'].includes(item.name))pending.push([path.join(dir,item.name),depth+1]);}}return found;};
-    const staged=async(name,writer,metadata={})=>{fs.mkdirSync(packsRoot,{recursive:true});const id='pack_'+hash(String(Date.now())+'_'+Math.random()+'_'+name).slice(0,24),stage=path.join(packsRoot,id+'_staging'),destination=path.join(packsRoot,id);fs.mkdirSync(stage);try{await writer(stage);const roots=findRoots(stage);if(roots.length!==1)throw Error(roots.length?'The archive contains multiple resource packs. Import each pack folder separately.':'No Bedrock resource pack was found.');const relative=path.relative(stage,roots[0]),manifest=readJson(path.join(roots[0],'manifest.json'))||{},entry={id,name:String(manifest.header?.name||name),description:String(manifest.header?.description||''),uuid:String(manifest.header?.uuid||''),version:Array.isArray(manifest.header?.version)?manifest.header.version:[],resourceRoot:relative||'.',installedAt:new Date().toISOString(),...metadata};fs.writeFileSync(path.join(stage,'.lightflow-pack.json'),JSON.stringify(entry,null,2),'utf8');fs.renameSync(stage,destination);registry.packs.push(entry);if(entry.source==='mojang'&&!registry.defaults.some(key=>registry.packs.find(p=>p.id===key)?.source==='mojang'))registry.defaults.unshift(id);if(entry.source==='mojang'&&registry.defaults.includes(id))registry.defaultsConfigured=true;try{persist();}catch(error){registry.packs.pop();registry.defaults=registry.defaults.filter(key=>key!==id);throw error;}return {...entry};}catch(error){if(fs.existsSync(stage)&&inside(packsRoot,stage)&&path.basename(stage).endsWith('_staging'))fs.rmSync(stage,{recursive:true,force:true});throw error;}};
-    const importFolder=async(folder,metadata={},options={})=>{const sourceFs=options.fs||fs,source=path.resolve(folder);if(inside(source,libraryRoot))throw Error('Choose a pack folder outside the managed library');return staged(path.basename(source),async stage=>{let files=0,total=0;const visit=(dir,dest,depth)=>{if(depth>32)throw Error('Pack folder nesting limit exceeded');for(const item of sourceFs.readdirSync(dir,{withFileTypes:true})){if(['.git','node_modules','__MACOSX'].includes(item.name))continue;if(item.isSymbolicLink?.())throw Error('Symbolic links are not supported in managed packs');const from=path.join(dir,item.name),to=path.join(dest,safeName(item.name));if(item.isDirectory()){fs.mkdirSync(to);visit(from,to,depth+1);}else if(item.isFile()){const size=sourceFs.statSync(from).size;total+=size;if(++files>limits.files||size>limits.file||total>limits.total)throw Error('Resource-pack size limit exceeded');fs.writeFileSync(to,sourceFs.readFileSync(from));}}};visit(source,stage,0);},metadata);};
+    const commitRegistry = next => {
+        const previous = registry;
+        registry = next;
+        try { persist(); } catch (error) { registry = previous; throw error; }
+    };
+    const discardManagedDirectory = (parent, target) => {
+        if (path.dirname(target) !== parent || !inside(libraryRoot, target)) return;
+        // Blockbench 5.2.2's scoped rmSync invokes the asynchronous Node API.
+        // Use its synchronous directory and file operations for managed cleanup.
+        const removeEntry = (folder, entry) => {
+            const child = path.join(folder, entry.name);
+            if (entry.isDirectory() && !entry.isSymbolicLink?.()) {
+                for (const item of fs.readdirSync(child, {withFileTypes:true})) removeEntry(child, item);
+                fs.rmdirSync(child);
+            } else {
+                fs.unlinkSync(child);
+            }
+        };
+        try {
+            const entry = fs.readdirSync(parent, {withFileTypes:true}).find(item => item.name === path.basename(target));
+            if (entry) removeEntry(parent, entry);
+        } catch (error) {
+            console.warn('Could not clean up managed resource-pack files', error);
+        }
+    };
+    const staged = async (name, writer, metadata = {}, options = {}) => {
+        const previous = options.replaceId && registry.packs.find(pack => pack.id === options.replaceId);
+        if (options.replaceId && !previous) throw Error('Installed pack is missing');
+        fs.mkdirSync(packsRoot, {recursive:true});
+        const previousSnapshot = previous ? packPath(previous) : null;
+        const snapshot = 'pack_'+hash(String(Date.now())+'_'+Math.random()+'_'+name).slice(0,24);
+        const stage = path.join(packsRoot, snapshot+'_staging'), destination = path.join(packsRoot, snapshot);
+        fs.mkdirSync(stage);
+        let promoted = false;
+        try {
+            await writer(stage);
+            if (options.signal?.aborted) throw Error('Pack installation cancelled');
+            if (previous && !registry.packs.includes(previous)) throw Error('The installed pack changed during replacement');
+            const roots = findRoots(stage);
+            if (roots.length !== 1) throw Error(roots.length?'The archive contains multiple resource packs. Import each pack folder separately.':'No Bedrock resource pack was found.');
+            const manifest = readJson(path.join(roots[0], 'manifest.json')) || {};
+            const entry = {
+                name:String(manifest.header?.name||name), description:String(manifest.header?.description||''),
+                uuid:String(manifest.header?.uuid||''), version:Array.isArray(manifest.header?.version)?manifest.header.version:[],
+                installedAt:new Date().toISOString(), ...metadata, id:previous?.id || snapshot,
+                storageId:snapshot, resourceRoot:path.relative(stage, roots[0]) || '.'
+            };
+            const packs = previous ? registry.packs.map(pack => pack === previous ? entry : pack) : [...registry.packs, entry];
+            const defaults = registry.defaults.slice();
+            if (!previous && entry.source === 'mojang' && !defaults.some(id => packs.find(pack => pack.id === id)?.source === 'mojang')) defaults.unshift(entry.id);
+            fs.writeFileSync(path.join(stage, '.lightflow-pack.json'), JSON.stringify(entry,null,2), 'utf8');
+            fs.renameSync(stage, destination);
+            promoted = true;
+            commitRegistry({...registry, packs, defaults, defaultsConfigured:registry.defaultsConfigured || (entry.source === 'mojang' && defaults.includes(entry.id))});
+            if (previousSnapshot) discardManagedDirectory(packsRoot, previousSnapshot);
+            return {...entry};
+        } catch (error) {
+            discardManagedDirectory(packsRoot, promoted ? destination : stage);
+            throw error;
+        }
+    };
+    const remove = id => {
+        const pack = registry.packs.find(entry => entry.id === id);
+        if (!pack) return false;
+        const snapshot = packPath(pack), withoutPack = ids => ids.filter(key => key !== id);
+        const projects = Object.fromEntries(Object.entries(registry.projects || {}).map(([file, ids]) => [file, withoutPack(ids)]));
+        commitRegistry({...registry, packs:registry.packs.filter(entry => entry !== pack), projects,
+            defaults:withoutPack(registry.defaults), defaultsConfigured:registry.defaultsConfigured || registry.defaults.includes(id),
+            removed:[...(registry.removed || []), id]});
+        discardManagedDirectory(packsRoot, snapshot);
+        return true;
+    };
+    const importFolder=async(folder,metadata={},options={})=>{const sourceFs=options.fs||fs,source=path.resolve(folder);if(inside(source,libraryRoot)||inside(libraryRoot,source))throw Error('Choose a pack folder outside the managed library');return staged(path.basename(source),async stage=>{let files=0,total=0;const visit=(dir,dest,depth)=>{if(depth>32)throw Error('Pack folder nesting limit exceeded');for(const item of sourceFs.readdirSync(dir,{withFileTypes:true})){if(['.git','node_modules','__MACOSX'].includes(item.name))continue;if(item.isSymbolicLink?.())throw Error('Symbolic links are not supported in managed packs');const from=path.join(dir,item.name),to=path.join(dest,safeName(item.name));if(item.isDirectory()){fs.mkdirSync(to);visit(from,to,depth+1);}else if(item.isFile()){const size=sourceFs.statSync(from).size;total+=size;if(++files>limits.files||size>limits.file||total>limits.total)throw Error('Resource-pack size limit exceeded');fs.writeFileSync(to,sourceFs.readFileSync(from));}}};visit(source,stage,0);},{...metadata,sourceKind:'folder',sourcePath:source},options);};
     const importArchive = async (bytes, name, metadata = {}, options = {}) => {
         if (!Zip?.loadAsync) throw Error('ZIP support is unavailable');
         if (bytes.byteLength > limits.archive) throw Error('Archive size limit exceeded');
+        if (metadata.sourcePath) {
+            const sourcePath = path.resolve(metadata.sourcePath);
+            if (inside(libraryRoot, sourcePath)) throw Error('Choose a pack archive outside the managed library');
+            metadata = {...metadata, sourceKind:'archive', sourcePath};
+        }
         return staged(name, async stage => {
-            const zip = await Zip.loadAsync(bytes, {checkCRC32:options.verifyCRC===true}), entries = Object.values(zip.files);
+            // JSZip's load-time CRC check expands every entry before our size limits.
+            // Verify CRC incrementally within the bounded extraction instead.
+            const zip = await Zip.loadAsync(bytes), entries = Object.values(zip.files);
             if (entries.length > limits.files) throw Error('Archive file limit exceeded');
+            const crcTable = options.verifyCRC === true ? Uint32Array.from({length:256}, (_,index)=>{
+                let crc=index;
+                for(let bit=0;bit<8;bit++)crc=(crc>>>1)^((crc&1)?0xedb88320:0);
+                return crc;
+            }) : null;
             let total = 0, count = 0;
             const destinations = new Set(), fileCount = entries.filter(entry => !entry.dir).length;
             const directories = new Set([stage]);
@@ -161,7 +246,7 @@ function createLightflowPackLibrary({fs, path, root, Zip, hash, fetchBytes, fetc
                 ensureDirectory(path.dirname(target));
                 // Use Blockbench's scoped write/append API. Group small chunks to avoid
                 // repeated IPC/disk writes; retain at most 256 KiB plus one ZIP chunk.
-                let size = 0;
+                let size = 0, crc = 0xffffffff;
                 await new Promise((resolve, reject) => {
                     const stream = item.internalStream('uint8array');
                     let failed = false, written = false, buffered = 0, chunks = [];
@@ -179,25 +264,106 @@ function createLightflowPackLibrary({fs, path, root, Zip, hash, fetchBytes, fetc
                         if (options.signal?.aborted) { fail(Error('Pack installation cancelled')); return; }
                         size += chunk.byteLength; total += chunk.byteLength;
                         if (size > limits.file || total > limits.total) { fail(Error('Expanded archive size limit exceeded')); return; }
+                        if (crcTable) for(let i=0;i<chunk.length;i++)crc=(crc>>>8)^crcTable[(crc^chunk[i])&255];
                         chunks.push(chunk); buffered += chunk.byteLength;
                         if (buffered >= 256 * 1024) { try { flush(); } catch (error) { fail(error); } }
                     }).on('error', fail).on('end', () => {
                         if (failed) return;
                         if (options.signal?.aborted) { fail(Error('Pack installation cancelled')); return; }
+                        // JSZip normalizes empty files to a data promise (no CRC field).
+                        if (crcTable && (Number.isInteger(item._data?.crc32) ? ((crc^0xffffffff)>>>0)!==(item._data.crc32>>>0) : size!==0)) { fail(Error('Archive entry CRC mismatch: '+relative)); return; }
                         try { flush(); resolve(); } catch (error) { fail(error); }
                     }).resume();
                 });
                 (options.onProgress || progress)({phase: 'extract', completed: ++count, total: fileCount});
             }
-        }, metadata);
+        }, metadata, options);
     };
     const mergeObjects=(base,overlay)=>{const result=Object.assign(Object.create(null),base||{});for(const [key,value] of Object.entries(overlay||{}))if(!['__proto__','constructor','prototype'].includes(key))result[key]=value;return result;};
     const mergeSpecial=(relative,base,next)=>{if(relative==='textures/terrain_texture.json')return {...base,...next,texture_data:mergeObjects(base?.texture_data,next?.texture_data)};if(relative==='blocks.json')return mergeObjects(base,next);if(relative==='biomes_client.json')return {...base,...next,biomes:mergeObjects(base?.biomes,next?.biomes)};if(relative==='textures/flipbook_textures.json'){if(!Array.isArray(next))throw Error('Invalid flipbook texture list');const rows=new Map((Array.isArray(base)?base:[]).map(row=>[row.atlas_tile||row.flipbook_texture,row]));for(const row of next)rows.set(row.atlas_tile||row.flipbook_texture,row);return [...rows.values()];}return next;};
-    const compose=ids=>{if(!Array.isArray(ids)||ids.length>24||new Set(ids).size!==ids.length)throw Error('Invalid resource-pack stack');if(!ids.length)return null;const entries=ids.map(id=>{const entry=registry.packs.find(p=>p.id===id);if(!entry||!fs.existsSync(resourcePath(entry)))throw Error('Installed pack is missing: '+id);return entry;}),key=hash(JSON.stringify({version:2,ids})),destination=path.join(stacksRoot,key),ready=path.join(destination,'.lightflow-stack.json');if(fs.existsSync(ready))return path.join(destination,'resource_pack');fs.mkdirSync(stacksRoot,{recursive:true});const stage=path.join(stacksRoot,key+'_staging_'+Date.now()),output=path.join(stage,'resource_pack');fs.mkdirSync(output,{recursive:true});try{const special=new Map(),specialNames=new Set(['textures/terrain_texture.json','blocks.json','biomes_client.json','textures/flipbook_textures.json']);for(const entry of entries){const source=resourcePath(entry);const overlay=(dir,out,relative='')=>{for(const item of fs.readdirSync(dir,{withFileTypes:true})){if(item.isSymbolicLink?.())throw Error('Managed pack contains symbolic links');const rel=relative?relative+'/'+item.name:item.name,from=path.join(dir,item.name),to=path.join(out,item.name);if(item.isDirectory()){if(fs.existsSync(to)&&!fs.statSync(to).isDirectory())throw Error('Pack file/directory collision: '+rel);fs.mkdirSync(to,{recursive:true});overlay(from,to,rel);}else if(item.isFile()){if(rel==='manifest.json'&&fs.existsSync(to))continue;if(specialNames.has(rel)){const next=readJson(from);if(!next)throw Error('Invalid pack JSON: '+rel);special.set(rel,mergeSpecial(rel,special.get(rel),next));continue;}if(fs.existsSync(to)){if(fs.statSync(to).isDirectory())throw Error('Pack directory/file collision: '+rel);fs.unlinkSync(to);}try{fs.linkSync(from,to);}catch{fs.copyFileSync(from,to);}}}};overlay(source,output);
+    const overlayFile = (from, to) => {
+        if (fs.existsSync(to)) {
+            if (fs.statSync(to).isDirectory()) throw Error('Pack file/directory collision: '+to);
+            fs.unlinkSync(to);
+        }
+        try { fs.linkSync(from, to); } catch { fs.copyFileSync(from, to); }
+    };
+    const compose = ids => {
+        if (!Array.isArray(ids) || ids.length > 24 || new Set(ids).size !== ids.length) throw Error('Invalid resource-pack stack');
+        if (!ids.length) return null;
+        const entries = ids.map(id => {
+            const entry = registry.packs.find(pack => pack.id === id);
+            if (!entry || !fs.existsSync(resourcePath(entry))) throw Error('Installed pack is missing: '+id);
+            return entry;
+        });
+        const key = hash(JSON.stringify({version:3,ids:entries.map(storageId)}));
+        const destination = path.join(stacksRoot, key);
+        const outputPath = path.join(destination, 'resource_pack');
+        if (fs.existsSync(path.join(destination, '.lightflow-stack.json'))) return outputPath;
+        fs.mkdirSync(stacksRoot, {recursive:true});
+        const stage = path.join(stacksRoot, key+'_staging_'+Date.now());
+        const output = path.join(stage, 'resource_pack');
+        fs.mkdirSync(output, {recursive:true});
+        try {
+            const special = new Map();
+            const specialNames = new Set(['textures/terrain_texture.json','blocks.json','biomes_client.json','textures/flipbook_textures.json']);
+            const overlay = (dir, out, relative = '') => {
+                for (const item of fs.readdirSync(dir, {withFileTypes:true})) {
+                    if (item.isSymbolicLink?.()) throw Error('Managed pack contains symbolic links');
+                    const rel = relative ? relative+'/'+item.name : item.name;
+                    const from = path.join(dir, item.name), to = path.join(out, item.name);
+                    if (item.isDirectory()) {
+                        if (fs.existsSync(to) && !fs.statSync(to).isDirectory()) throw Error('Pack file/directory collision: '+rel);
+                        fs.mkdirSync(to, {recursive:true});
+                        overlay(from, to, rel);
+                    } else if (item.isFile()) {
+                        if (rel === 'manifest.json' && fs.existsSync(to)) continue;
+                        if (specialNames.has(rel)) {
+                            const next = readJson(from);
+                            if (!next) throw Error('Invalid pack JSON: '+rel);
+                            special.set(rel, mergeSpecial(rel, special.get(rel), next));
+                        } else {
+                            overlayFile(from, to);
+                        }
+                    }
+                }
+            };
+            for (const entry of entries) {
+                const source = resourcePath(entry);
+                overlay(source, output);
+                // Base-pack metadata may name either grass sprite. Apply the
+                // equivalent PNG within each layer, before overlaying the next.
+                const textureFolder = path.join('textures', 'blocks');
+                const modern = path.join(source, textureFolder, 'short_grass.png');
+                const legacy = path.join(source, textureFolder, 'tallgrass.png');
+                const hasModern = fs.existsSync(modern) && fs.statSync(modern).isFile();
+                const hasLegacy = fs.existsSync(legacy) && fs.statSync(legacy).isFile();
+                if (hasModern !== hasLegacy) {
+                    const alias = hasModern ? 'tallgrass.png' : 'short_grass.png';
+                    overlayFile(hasModern ? modern : legacy, path.join(output, textureFolder, alias));
+                }
                 // Keep behavior definitions beside resources for the existing custom-block resolver.
-                const behavior=path.join(path.dirname(source),'behavior_pack');if(fs.existsSync(behavior)){const target=path.join(stage,'behavior_pack');fs.mkdirSync(target,{recursive:true});overlay(behavior,target);}
-            }for(const [relative,json] of special){const file=path.join(output,...relative.split('/'));fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,JSON.stringify(json),'utf8');}fs.writeFileSync(path.join(stage,'.lightflow-stack.json'),JSON.stringify({ids,createdAt:new Date().toISOString()}));fs.renameSync(stage,destination);return path.join(destination,'resource_pack');}catch(error){if(inside(stacksRoot,stage)&&path.basename(stage).includes('_staging_'))fs.rmSync(stage,{recursive:true,force:true});throw error;}};
-    return {projectStack:file=>{const ids=registry.projects?.[projectKey(file)];return Array.isArray(ids)?ids.slice():undefined;},rememberProject:(file,ids)=>{if(!file)return;compose(ids);registry.projects||={};registry.projects[projectKey(file)]=ids.slice();persist();},list:()=>registry.packs.map(p=>({...p,missing:!fs.existsSync(resourcePath(p))})),defaults:()=>registry.defaults.slice(),hasDefaults:()=>registry.defaultsConfigured===true||registry.defaults.length>0,setDefaults:ids=>{compose(ids);registry.defaults=ids.slice();registry.defaultsConfigured=true;persist();},importFolder,importArchive,compose,resourcePath,root:libraryRoot,
+                const behavior = path.join(path.dirname(source), 'behavior_pack');
+                if (fs.existsSync(behavior)) {
+                    const target = path.join(stage, 'behavior_pack');
+                    fs.mkdirSync(target, {recursive:true});
+                    overlay(behavior, target);
+                }
+            }
+            for (const [relative, json] of special) {
+                const file = path.join(output, ...relative.split('/'));
+                fs.mkdirSync(path.dirname(file), {recursive:true});
+                fs.writeFileSync(file, JSON.stringify(json), 'utf8');
+            }
+            fs.writeFileSync(path.join(stage, '.lightflow-stack.json'), JSON.stringify({ids,createdAt:new Date().toISOString()}));
+            fs.renameSync(stage, destination);
+            return outputPath;
+        } catch (error) {
+            discardManagedDirectory(stacksRoot, stage);
+            throw error;
+        }
+    };
+    return {remove,filterRemoved,projectStack:file=>{const ids=registry.projects?.[projectKey(file)];return Array.isArray(ids)?ids.slice():undefined;},rememberProject:(file,ids)=>{if(!file)return;compose(ids);registry.projects||={};registry.projects[projectKey(file)]=ids.slice();persist();},list:()=>registry.packs.map(p=>({...p,missing:!fs.existsSync(resourcePath(p))})),defaults:()=>registry.defaults.slice(),hasDefaults:()=>registry.defaultsConfigured===true||registry.defaults.length>0,setDefaults:ids=>{compose(ids);registry.defaults=ids.slice();registry.defaultsConfigured=true;persist();},importFolder,importArchive,compose,resourcePath,root:libraryRoot,
         async downloadOfficial(release,{accepted=false,signal,variant='render',onProgress}={}) {
             if(!accepted)throw Error('Minecraft EULA acceptance is required before downloading');
             if(!['full','min','render'].includes(variant))throw Error('Unknown Vanilla package variant');
@@ -624,15 +790,20 @@ const BedrockStructureParser = (() => {
                 throw this.error('Only an empty list may use TAG_End as its element type.', path, 'INVALID_END_LIST');
             }
 
+            // Reject truncated declarations before allocating the declared list.
+            // Variable-size payloads still have a minimum wire representation:
+            // array length, string length, nested list header, or compound end.
+            const minimumBytes = [0, 1, 2, 4, 8, 4, 8, 4, 2, 5, 1, 4, 4][elementType];
+            this.ensure(length * minimumBytes, path);
+
             // .mcstructure block_indices are enormous homogeneous TAG_Int lists.
             // Wrapping every integer in {type,typeName,value} can create millions of
             // short-lived objects before the semantic layer copies them to Int32Array.
             // Keep large Int lists compact while preserving their list-level NBT type.
             if (this.options.preserveTypes && this.options.arrayMode === 'typed'
                 && elementType === NBT_TAG.Int && length >= 256) {
-                const items = new Int32Array(length);
                 const byteLength = length * 4;
-                this.ensure(byteLength, path);
+                const items = new Int32Array(length);
                 let cursor = this.offset;
                 for (let i = 0; i < length; i++, cursor += 4) items[i] = this.view.getInt32(cursor, this.littleEndian);
                 this.offset += byteLength;
@@ -681,6 +852,7 @@ const BedrockStructureParser = (() => {
         /** @param {string} path */
         readIntArray(path) {
             const length = this.readLength(`${path}<length>`);
+            this.ensure(length * 4, path);
             const result = this.options.arrayMode === 'typed' ? new Int32Array(length) : new Array(length);
             for (let i = 0; i < length; i++) result[i] = this.readInt32(`${path}[${i}]`);
             return result;
@@ -689,6 +861,7 @@ const BedrockStructureParser = (() => {
         /** @param {string} path */
         readLongArray(path) {
             const length = this.readLength(`${path}<length>`);
+            this.ensure(length * 8, path);
             const result = new Array(length);
             for (let i = 0; i < length; i++) {
                 result[i] = this.convertLong(this.readBigInt64(`${path}[${i}]`), `${path}[${i}]`);
@@ -6171,6 +6344,7 @@ const BedrockStructureParser = (() => {
         parseJavaStructure,
         convertJavaBlockStateToBedrock,
         convertJavaBlockEntityToBedrock,
+        BEDROCK_BED_COLORS,
         convertJavaStructureToBedrock,
         importJavaStructure,
     });
@@ -6248,6 +6422,17 @@ const BedrockStructureStudioPlugin = (() => {
         translucent: Object.freeze({name: 'Translucent blocks', icon: 'blur_on', order: 2}),
         animated: Object.freeze({name: 'Animated blocks', icon: 'animation', order: 3}),
     });
+    const TERRAIN_DETAIL_LABELS = {
+        cross: ['Cross blocks', 'Bloques cruzados'],
+        partial: ['Partial blocks', 'Bloques parciales'],
+        foliage: ['Other vegetation', 'Otra vegetación'],
+        translucent: ['Translucent blocks', 'Bloques translúcidos'],
+        animated: ['Animated blocks', 'Bloques animados'],
+    };
+    const TERRAIN_CHUNK_LAYERS = [
+        ...Object.keys(RENDER_LAYER_DEFINITIONS), 'solid:partial',
+        ...Object.keys(RENDER_LAYER_DEFINITIONS).map(layer => `${layer}:cross`),
+    ];
     const HORIZONTAL_DIRECTIONS = Object.freeze({
         north: Object.freeze([0, 0, -1]),
         south: Object.freeze([0, 0, 1]),
@@ -6554,6 +6739,7 @@ const BedrockStructureStudioPlugin = (() => {
 
     // Plants rendered as two crossed quads instead of solid geometry.
     defineBlockList(BLOCK_BEHAVIORS.CROSS, [
+        'lilac', 'syringa', 'peony', 'paeonia',
         name => /(sapling|flower|tulip|orchid|dandelion|poppy|daisy|azure_bluet|fern|grass|mushroom|roots|sprouts|crop|wheat|carrots|potatoes|beetroot|nether_wart|deadbush|bush|seagrass)/.test(name)
             && !/(block|leaves|grass_block|tallgrass|flower_pot|mushroom_stem|chorus_flower|flowering_azalea|mangrove_roots|dirt_with_roots)/.test(name),
         name => /^(?:web|cobweb|kelp|(?:dead_)?(?:tube|brain|bubble|fire|horn)_coral|(?:crimson|warped)_fungus|(?:weeping|twisting|cave)_vines(?:_head_with_berries|_body_with_berries)?)$/.test(name),
@@ -6951,6 +7137,55 @@ const BedrockStructureStudioPlugin = (() => {
         });
     }
 
+    function entityBoxQuads(box, uv, size, textureSize, materialInstance) {
+        return quadFacesFromBox(box).map(quad => {
+            const uvs = bedrockFaceUvs(quad.face, bedrockBoxUvRect(quad.face, uv, size), ...textureSize);
+            return {...quad, uvs:[uvs[1],uvs[0],uvs[3],uvs[2]], uvTextureSize:textureSize, noTextureRepeat:true, materialInstance};
+        });
+    }
+
+    function bedSurfaceQuads(states, entityTexture = null) {
+        const head = stateBoolean(states, 'head_piece_bit');
+        const materialInstance = entityTexture && `bedrock:entity/bed/${entityTexture}`;
+        const mattress = [0,3,0,16,9,16];
+        const quads = quadFacesFromBox(mattress).filter(quad => quad.face !== (head ? 'south' : 'north'));
+        if (materialInstance) {
+            const row = head ? 6 : 22;
+            const sample = {
+                up: (x,y,z) => [6+x,row+z],
+                down: (x,y,z) => [44-x,row+z],
+                // Both end strips start at the frame. The opposing side
+                // strips have the frame on opposite edges of the sheet.
+                west: (x,y,z) => [y-3,row+z],
+                east: (x,y,z) => [31-y,row+z],
+                north: (x,y) => [6+x,y-3],
+                south: (x,y) => [22+x,y-3],
+            };
+            for (const quad of quads) {
+                quad.uvs = quad.vertices.map(vertex => {
+                    const [u,v] = sample[quad.face](...vertex);
+                    return [u/64,1-v/64];
+                });
+                Object.assign(quad, {materialInstance, uvTextureSize:[64,64], noTextureRepeat:true});
+            }
+        }
+        const end = head ? 0 : 13;
+        for (const x of [0,13]) {
+            const leg = [x,0,end,x+3,3,end+3];
+            quads.push(...(materialInstance
+                ? entityBoxQuads(leg, [x ? 12 : 0,head ? 38 : 44], [3,3,3], [64,64], materialInstance)
+                : quadFacesFromBox(leg)));
+        }
+        const angle = {north:0,east:270,south:180,west:90}[blockDirection(states, 'north', 'bed')] || 0;
+        return rotateQuadsAroundY(quads, angle);
+    }
+
+    defineBlockShape('bed', {
+        names: ['bed'],
+        occludes: false,
+        build: ({states}) => ({quads:bedSurfaceQuads(states), approximate:true}),
+    });
+
     defineBlockShape('item_frame', {
         names: ['frame','glow_frame'],
         occludes: false,
@@ -7125,33 +7360,32 @@ const BedrockStructureStudioPlugin = (() => {
         names: ['redstone_wire','redstone_dust'],
         occludes: false,
         build: ({states}) => {
-            const quadrants = [
-                ['north',[[7,0.06,0],[9,0.06,0],[9,0.06,8],[7,0.06,8]]],
-                ['south',[[7,0.06,8],[9,0.06,8],[9,0.06,16],[7,0.06,16]]],
-                ['west',[[0,0.06,7],[8,0.06,7],[8,0.06,9],[0,0.06,9]]],
-                ['east',[[8,0.06,7],[16,0.06,7],[16,0.06,9],[8,0.06,9]]],
-            ];
-            const wallStrips = {
-                north: ['south', [[7,0,0.06],[9,0,0.06],[9,16,0.06],[7,16,0.06]]],
-                south: ['north', [[9,0,15.94],[7,0,15.94],[7,16,15.94],[9,16,15.94]]],
-                west: ['east', [[0.06,0,9],[0.06,0,7],[0.06,16,7],[0.06,16,9]]],
-                east: ['west', [[15.94,0,7],[15.94,0,9],[15.94,16,9],[15.94,16,7]]],
+            const height = 0.25;
+            const arms = {north:[5,0,11,5], south:[5,11,11,16], west:[0,5,5,11], east:[11,5,16,11]};
+            const connections = Object.keys(arms).filter(direction => dustConnectionState(states, direction) !== 'none');
+            const tile = (face, vertices, uvs, texture) => ({face, vertices, uvs, doubleSided:true,
+                noTextureRepeat:true, materialInstance:`bedrock:redstone/${texture}`});
+            const surface = ([x,z,X,Z], texture = 'cross', rotate = false) => {
+                const corners = [[x,z],[x,Z],[X,Z],[X,z]];
+                return tile('up', corners.map(([u,v]) => [u,height,v]),
+                    corners.map(([u,v]) => rotate ? [v/16,u/16] : [u/16,1-v/16]), texture);
             };
             const quads = [];
-            for (const [direction, vertices] of quadrants) {
-                const connection = stateValue(states, `redstone_${direction}`, direction);
-                if (connection === 'side' || connection === 'up'
-                    || stateBoolean(states, `connection_${direction}`, direction)) {
-                    quads.push({face:'up', doubleSided:true, vertices});
-                }
-                if (connection === 'up') {
-                    const [face, strip] = wallStrips[direction];
-                    quads.push({face, doubleSided:true, vertices:strip});
-                }
+            const northSouth = connections.length === 2 && connections.includes('north') && connections.includes('south');
+            const eastWest = connections.length === 2 && connections.includes('east') && connections.includes('west');
+            if (northSouth || eastWest) {
+                quads.push(surface(northSouth ? [5,0,11,16] : [0,5,16,11], 'line', northSouth));
+            } else {
+                quads.push(...connections.map(direction => surface(arms[direction])), surface([5,5,11,11]));
             }
-            return {quads: quads.length
-                ? quads
-                : [{face:'up',doubleSided:true,vertices:[[5,0.06,5],[11,0.06,5],[11,0.06,11],[5,0.06,11]]}]};
+            for (const direction of connections) {
+                if (dustConnectionState(states, direction) !== 'up') continue;
+                const angle = {north:0, east:270, south:180, west:90}[direction];
+                const strip = [[5,height,height],[11,height,height],[11,16,height],[5,16,height]]
+                    .map(vertex => rotatePointAroundY(vertex, angle));
+                quads.push(tile(oppositeStructureDirection(direction), strip, [[0,5/16],[0,11/16],[1,11/16],[1,5/16]], 'line'));
+            }
+            return {quads};
         },
     });
 
@@ -7226,15 +7460,28 @@ const BedrockStructureStudioPlugin = (() => {
         ]}),
     });
 
-    defineBlockShape('standing_sign', {
-        when: name => (name === 'standing_sign' || /(?:^|_)sign$/.test(name))
-            && !name.endsWith('_hanging_sign'),
+    function signSurfaceQuads(name, states, wall) {
+        const wood = name.replace(/(?:^|_)(?:(?:standing|wall)_)?sign$/, '').replace(/^darkoak$/, 'dark_oak') || 'oak';
+        const pieces = wall ? [{box:[0,4.5,14.5,16,12.5,16], uv:[0,0], size:[24,12,2]}] : [
+            {box:[0,8,7.33,16,16,8.67], uv:[0,0], size:[24,12,2]},
+            {box:[7.33,0,7.33,8.67,8,8.67], uv:[0,14], size:[2,14,2]},
+        ];
+        const angle = wall ? {north:0,east:270,south:180,west:90}[blockDirection(states)] || 0
+            : -(Math.floor(stateNumber(states,0,'ground_sign_direction')) & 15) * 22.5;
+        const quads = pieces.flatMap(({box, uv, size}) => entityBoxQuads(box, uv, size, [64,32], `bedrock:sign/${wood}`));
+        return rotateQuadsAroundY(quads, angle);
+    }
+
+    defineBlockShape('wall_sign', {
+        pattern: /(?:^|_)wall_sign$/,
         occludes: false,
-        build: ({states}) => {
-            const rotation = Math.floor(stateNumber(states,0,'ground_sign_direction')) & 15;
-            const pieces = [[2,8,7,14,16,9],[7,0,7,9,8,9]];
-            return {key:'standing_sign',quads:rotateQuadsAroundY(pieces.flatMap(quadFacesFromBox),rotation*22.5)};
-        },
+        build: ({name, states}) => ({quads:signSurfaceQuads(name, states, true)}),
+    });
+
+    defineBlockShape('standing_sign', {
+        when: name => /(?:^|_)sign$/.test(name) && !/(?:^|_)(?:wall|hanging)_sign$/.test(name),
+        occludes: false,
+        build: ({name, states}) => ({quads:signSurfaceQuads(name, states, false)}),
     });
 
     defineBlockShape('hanging_sign', {
@@ -7962,9 +8209,85 @@ const BedrockStructureStudioPlugin = (() => {
         return null;
     }
 
+    function isRedstoneDust(name) {
+        return /^(?:minecraft:)?redstone_(?:wire|dust)$/.test(name || '');
+    }
+
+    function redstoneDustTint(states) {
+        const power = Math.max(0, Math.min(15, stateNumber(states, 0, 'redstone_signal', 'power'))) / 15;
+        const channels = [power === 0 ? 0.3 : 0.4 + power * 0.6, Math.max(0, power * power * 0.7 - 0.5), 0];
+        return '#' + channels.map(value => Math.round(value * 255).toString(16).padStart(2, '0')).join('');
+    }
+
+    function dustConnectionState(states, direction) {
+        const connection = stateValue(states, `redstone_${direction}`, direction, `connection_${direction}`);
+        if (connection === 'up') return 'up';
+        return connection === 'side' || stateBoolean({connection}, 'connection') ? 'side' : 'none';
+    }
+
+    function deriveDustConnections(record, recordMap, states) {
+        if (!recordMap) return states;
+        const nameOf = neighbor => neighbor?.block || neighbor?.mcstructure_block || '';
+        const solid = name => !isRedstoneDust(name) && blockLooksSolidForConnections(name);
+        const headroom = !solid(nameOf(recordAtOffset(recordMap, record, [0,1,0])));
+        for (const [direction, offset] of Object.entries(HORIZONTAL_DIRECTIONS)) {
+            if (stateValue(states, `redstone_${direction}`, direction, `connection_${direction}`) !== undefined) continue;
+            const neighbor = recordAtOffset(recordMap, record, offset);
+            const name = nameOf(neighbor);
+            const component = bareBlockName(name);
+            const facing = blockDirection(neighbor?.sourceStates || {}, 'north', name);
+            let connection = 'none';
+            if (isRedstoneDust(name)
+                || /^(?:redstone_block|(?:unlit_)?redstone_torch|lever|daylight_detector(?:_inverted)?|tripwire_hook)$|_(?:button|pressure_plate)$/.test(component)
+                || (component === 'observer' && direction === facing)
+                || (/(?:repeater|comparator)$/.test(component) && [facing, oppositeStructureDirection(facing)].includes(direction))) {
+                connection = 'side';
+            } else if (solid(name)) {
+                if (headroom && isRedstoneDust(nameOf(recordAtOffset(recordMap, record, offset, 1)))) connection = 'up';
+            } else if (isRedstoneDust(nameOf(recordAtOffset(recordMap, record, offset, -1)))) {
+                connection = 'side';
+            }
+            states[`redstone_${direction}`] = connection;
+        }
+        return states;
+    }
+
+    function bedPositionColor(record, recordMap) {
+        if (!record) return undefined;
+        const raw = record.positionData || recordMap?.bedrockPositionData?.get(logicalPositionKey(record.position)) ||
+            record.element?.mcstructure_position_data_json;
+        try {
+            const data = typeof raw === 'string' ? parseTypedNBT(raw, 'Bed position data') : raw;
+            const value = data?.type === BedrockStructureParser.NBT_TAG.Compound ? BedrockStructureParser.NBT.unwrap(data) : data;
+            const color = (value?.block_entity_data ?? value?.blockEntityData)?.color;
+            if (Number.isInteger(color) && color >= 0 && color <= 15) return color;
+        } catch (error) { warnOnce('bed color data', error); }
+    }
+
+    function bedPositionDirtyHint(runtime, key) {
+        const position = key.split(',').map(Number);
+        if (!isValidGridPosition(position)) return null;
+        const block = runtime.byKey.get(spatialRecordKey(...position, 0))?.mcstructure_block;
+        return bareBlockName(block) === 'bed' ? position : null;
+    }
+
     function deriveConnectedBlockStates(record, recordMap, sourceStates = {}) {
         const states = {...(sourceStates || {})};
         const blockName = String(record?.block || record?.mcstructure_block || '').replace(/^minecraft:/, '').toLowerCase();
+        if (isRedstoneDust(blockName)) return deriveDustConnections(record, recordMap, states);
+        if (blockName === 'bed') {
+            const head = stateBoolean(states, 'head_piece_bit');
+            const facing = blockDirection(states, 'north', blockName);
+            const direction = HORIZONTAL_DIRECTIONS[head ? oppositeStructureDirection(facing) : facing];
+            const pair = direction && recordAtOffset(recordMap, record, direction);
+            const pairStates = pair?.sourceStates;
+            const paired = bareBlockName(pair?.block || '') === 'bed' && stateBoolean(pairStates, 'head_piece_bit') !== head
+                && blockDirection(pairStates, 'north', blockName) === facing;
+            const ownColor = bedPositionColor(record, recordMap), pairColor = paired ? bedPositionColor(pair, recordMap) : undefined;
+            const color = head ? ownColor ?? pairColor : pairColor ?? ownColor;
+            if (color !== undefined) states.bed_color = color;
+            return states;
+        }
         if (blockName === 'grass_block' || blockName === 'grass') {
             const above = recordAtOffset(recordMap, record, [0,1,0]);
             const aboveName = String(above?.block || above?.mcstructure_block || '').replace(/^minecraft:/, '');
@@ -8181,7 +8504,12 @@ const BedrockStructureStudioPlugin = (() => {
             if (registered) return buildRegisteredShape(registered, name, states, blockName);
         }
 
-        const referenceShape = requested === 'auto' && name !== 'pink_petals' && name !== 'wildflowers'
+        // Prefer the active Bedrock bed sheet over reference Java face tiles.
+        if (requested === 'auto' && /^(?:minecraft:)?bed$/.test(blockName) && typeof Project !== 'undefined') {
+            const bed = resourcePackResolvers.get(Project)?.resolveBedShape?.(states);
+            if (bed) return bed;
+        }
+        const referenceShape = requested === 'auto' && name !== 'pink_petals' && name !== 'wildflowers' && !/(?:^|_)(?:wall|standing)_sign$/.test(name)
             ? resolveLocalPrimitiveShape(blockName, states) : null;
         if (referenceShape) return referenceShape;
 
@@ -8985,6 +9313,12 @@ const BedrockStructureStudioPlugin = (() => {
     let optimizedPreview = null;
     let optimizedRebuildTimer = null;
     let optimizedVisibilitySyncTimer = null;
+    const terrainDetailOpaqueMaterials = new WeakMap();
+    const terrainDetailOverrides = new Set();
+    const terrainDetailOriginalMaterials = new WeakMap();
+    let terrainDetailRules = normalizeTerrainDetailRules(typeof window !== 'undefined' ? readStudioPreferences().distanceDetails : null);
+    let terrainDetailRulesActive = Object.values(terrainDetailRules).some(rule => rule.action !== 'keep');
+    let terrainDetailStudioActive = false;
     let optimizedBuildGeneration = 0;
     let optimizedPendingFullRebuild = false;
     const optimizedPendingDirtyPositions = new Map();
@@ -12083,7 +12417,10 @@ const BedrockStructureStudioPlugin = (() => {
                 if (payload.positionDataMode === 'partial' && Array.isArray(payload.positionDataKeys)) {
                     runtime.positionData ||= new Map();
                     for (const key of payload.positionDataKeys) {
-                        if (typeof key === 'string') runtime.positionData.delete(key);
+                        if (typeof key !== 'string') continue;
+                        runtime.positionData.delete(key);
+                        const position = bedPositionDirtyHint(runtime, key);
+                        if (position) dirtyPositions.push({position});
                     }
                     for (const [key, value] of entries) runtime.positionData.set(key, value);
                 } else {
@@ -13039,9 +13376,8 @@ const BedrockStructureStudioPlugin = (() => {
             // Native transform position sliders read `origin[axis]` for every
             // selected Outliner element, even when the element explicitly
             // advertises movable: false. Baked chunks are runtime-only meshes
-            // anchored at their parent layer origin, so expose that stable
-            // origin instead of letting transform.js dereference undefined.
-            get origin() { return [0, 0, 0]; }
+            // anchored at the chunk origin in their parent layer.
+            get origin() { return this.mesh?.position?.toArray() || [0, 0, 0]; }
             extend(object = {}) {
                 for (const key in BedrockBakedChunkElement.properties) BedrockBakedChunkElement.properties[key].merge(this, object);
                 this.sanitizeName?.();
@@ -13114,9 +13450,19 @@ const BedrockStructureStudioPlugin = (() => {
             remove(element) {
                 const ownerProject = element._bedrockProject || Project;
                 const mesh = ownerProject?.nodes_3d?.[element.uuid] || element.mesh;
-                unregisterGeometryFlipbookTargets(mesh);
-                mesh?.geometry?.dispose?.();
-                mesh?.removeFromParent?.();
+                if (!element._bedrockKeepMesh) {
+                    forgetTerrainDistanceDetails(mesh);
+                    unregisterGeometryFlipbookTargets(mesh);
+                    mesh?.geometry?.dispose?.();
+                    mesh?.removeFromParent?.();
+                }
+                if (mesh?.userData?.element === element) {
+                    delete mesh.userData.element;
+                    delete mesh.userData.bedrockBakedChunkElement;
+                    mesh.name = `Bedrock Structure Chunk ${mesh.userData.chunkId}`;
+                    mesh.type = 'Mesh';
+                    delete mesh.isElement;
+                }
                 if (ownerProject?.nodes_3d?.[element.uuid] === mesh) delete ownerProject.nodes_3d[element.uuid];
                 this.dispatchEvent('remove', {element});
             },
@@ -13418,15 +13764,15 @@ const BedrockStructureStudioPlugin = (() => {
     }
 
     class Float32Builder {
-        constructor(initialCapacity = 256) {
-            this.array = new Float32Array(Math.max(16, initialCapacity | 0));
+        constructor(initialCapacity = 256, ArrayType = Float32Array) {
+            this.array = new ArrayType(Math.max(16, initialCapacity | 0));
             this.length = 0;
         }
         ensure(required) {
             if (required <= this.array.length) return;
             let capacity = this.array.length;
             while (capacity < required) capacity = Math.max(capacity * 2, required);
-            const next = new Float32Array(capacity);
+            const next = new this.array.constructor(capacity);
             next.set(this.array.subarray(0, this.length));
             this.array = next;
         }
@@ -13706,15 +14052,34 @@ const BedrockStructureStudioPlugin = (() => {
         return result;
     }
 
-    function faceVerticesFromRect(box, face, rect) {
-        const plane = facePlane(box, face);
-        const [u1,v1,u2,v2] = rect;
-        if (face === 'north') return [[u1,v1,plane],[u2,v1,plane],[u2,v2,plane],[u1,v2,plane]];
-        if (face === 'south') return [[u2,v1,plane],[u1,v1,plane],[u1,v2,plane],[u2,v2,plane]];
-        if (face === 'west') return [[plane,v1,u2],[plane,v1,u1],[plane,v2,u1],[plane,v2,u2]];
-        if (face === 'east') return [[plane,v1,u1],[plane,v1,u2],[plane,v2,u2],[plane,v2,u1]];
-        if (face === 'down') return [[u1,plane,v1],[u1,plane,v2],[u2,plane,v2],[u2,plane,v1]];
-        return [[u1,plane,v2],[u1,plane,v1],[u2,plane,v1],[u2,plane,v2]];
+    function setFaceVertex(out, x, y, z) {
+        out[0] = x;
+        out[1] = y;
+        out[2] = z;
+    }
+
+    function writeFaceRect(vertices, face, plane, u1, v1, u2, v2) {
+        const [a, b, c, d] = vertices;
+        const set = setFaceVertex;
+        switch (face) {
+            case 'north':
+                set(a, u1, v1, plane); set(b, u2, v1, plane); set(c, u2, v2, plane); set(d, u1, v2, plane);
+                break;
+            case 'south':
+                set(a, u2, v1, plane); set(b, u1, v1, plane); set(c, u1, v2, plane); set(d, u2, v2, plane);
+                break;
+            case 'west':
+                set(a, plane, v1, u2); set(b, plane, v1, u1); set(c, plane, v2, u1); set(d, plane, v2, u2);
+                break;
+            case 'east':
+                set(a, plane, v1, u1); set(b, plane, v1, u2); set(c, plane, v2, u2); set(d, plane, v2, u1);
+                break;
+            case 'down':
+                set(a, u1, plane, v1); set(b, u1, plane, v2); set(c, u2, plane, v2); set(d, u2, plane, v1);
+                break;
+            default:
+                set(a, u1, plane, v2); set(b, u1, plane, v1); set(c, u2, plane, v1); set(d, u2, plane, v2);
+        }
     }
 
     function faceVertices(box, face) {
@@ -13727,13 +14092,17 @@ const BedrockStructureStudioPlugin = (() => {
         return [[x1,y2,z2],[x1,y2,z1],[x2,y2,z1],[x2,y2,z2]];
     }
 
-    function faceUV(vertex, face) {
-        if (face === 'north') return [vertex[0] / 16, vertex[1] / 16];
-        if (face === 'south') return [1 - vertex[0] / 16, vertex[1] / 16];
-        if (face === 'west') return [1 - vertex[2] / 16, vertex[1] / 16];
-        if (face === 'east') return [vertex[2] / 16, vertex[1] / 16];
-        if (face === 'down') return [vertex[0] / 16, vertex[2] / 16];
-        return [vertex[0] / 16, 1 - vertex[2] / 16];
+    function faceUV(vertex, face, out = [0, 0]) {
+        const x = vertex[0] / BLOCK_SIZE, y = vertex[1] / BLOCK_SIZE, z = vertex[2] / BLOCK_SIZE;
+        switch (face) {
+            case 'north': out[0] = x; out[1] = y; break;
+            case 'south': out[0] = 1 - x; out[1] = y; break;
+            case 'west': out[0] = 1 - z; out[1] = y; break;
+            case 'east': out[0] = z; out[1] = y; break;
+            case 'down': out[0] = x; out[1] = z; break;
+            default: out[0] = x; out[1] = 1 - z;
+        }
+        return out;
     }
 
     function rotateUVQuarterTurns(uvs, turns) {
@@ -13784,8 +14153,9 @@ const BedrockStructureStudioPlugin = (() => {
         generatedStructureAtlas = null;
     }
 
-    function generatedAtlasMode(blockName, renderOptions = null) {
+    function generatedAtlasMode(blockName, renderOptions = null, face = '') {
         const id = String(blockName || '').replace(/^minecraft:/, '').toLowerCase();
+        if (face === 'cross') return 'alpha_test';
         if (/(water|lava|glass|ice|portal|slime|honey)/.test(id)) return 'blend';
         if (/^mangrove_roots(?:_side|_top)?$/.test(id)) return 'alpha_test_single_sided';
         if (/leaves/.test(id)) {
@@ -13795,6 +14165,10 @@ const BedrockStructureStudioPlugin = (() => {
         }
         if (/(dripleaf|sapling|flower|petals|tulip|orchid|allium|dandelion|poppy|daisy|azure_bluet|cornflower|lily|grass$|fern|vine|mushroom|crop|wheat|roots|bush|torch|rail|door|trapdoor|ladder|cobweb|seagrass|kelp|coral_fan)/.test(id)) return 'alpha_test';
         return 'opaque';
+    }
+
+    function crossFaceRenderMode(mode) {
+        return mode === 'opaque' ? 'alpha_test' : mode;
     }
 
     // Greedy-meshed atlas quads need to repeat one atlas tile without letting
@@ -13858,10 +14232,10 @@ const BedrockStructureStudioPlugin = (() => {
         return material;
     }
 
-    function getGeneratedAtlasDescriptor(blockName, renderOptions = null) {
+    function getGeneratedAtlasDescriptor(blockName, renderOptions = null, face = '') {
         if (typeof THREE === 'undefined' || typeof document === 'undefined') return null;
         if (!generatedStructureAtlas) generatedStructureAtlas = {pages: new Map(), entries: new Map(), size: 1024, tile: 16, padding: 1};
-        const mode = renderOptions?.solidWaterColor ? 'opaque' : generatedAtlasMode(blockName, renderOptions);
+        const mode = renderOptions?.solidWaterColor ? 'opaque' : generatedAtlasMode(blockName, renderOptions, face);
         const key = `${mode}:${blockName}:${renderOptions?.solidWaterColor || ''}`;
         if (generatedStructureAtlas.entries.has(key)) return generatedStructureAtlas.entries.get(key);
 
@@ -13960,51 +14334,103 @@ const BedrockStructureStudioPlugin = (() => {
 
     // Portable, project-owned textures. Data import never grants filesystem access.
     const terrainTexturePalettes = new Map();
+    const terrainTexturePaletteImports = new Map();
+    const MAX_TERRAIN_PALETTE_CHARS = 64 * 1024 * 1024;
+    function releaseTerrainTexturePalette(cache) {
+        if(!cache||cache.disposed)return;
+        cache.disposed=true;cache.cancelLoad?.();
+        for(const page of cache.pages.values()){page.material.dispose();page.map.dispose();}
+        cache.pages.clear();cache.entries.clear();cache.images.clear();
+    }
     function disposeTerrainTexturePalette(project) {
-        const cache=terrainTexturePalettes.get(project);if(!cache)return;
-        cache.disposed=true;for(const page of cache.pages.values()){page.material.dispose();page.map.dispose();}
+        releaseTerrainTexturePalette(terrainTexturePalettes.get(project));
+        releaseTerrainTexturePalette(terrainTexturePaletteImports.get(project));
         terrainTexturePalettes.delete(project);
+        terrainTexturePaletteImports.delete(project);
+    }
+    function createTerrainTexturePaletteCache(source) {
+        const cache={source,pages:new Map(),entries:new Map(),images:new Map(),data:null,disposed:false};
+        cache.ready=(async()=>{
+            if(typeof source!=='string'||source.length>MAX_TERRAIN_PALETTE_CHARS)throw Error('Terrain texture palette exceeds 64 MiB of text.');
+            const data=JSON.parse(source),dictionary=value=>value&&typeof value==='object'&&!Array.isArray(value);
+            if(!dictionary(data?.blocks)||!dictionary(data?.textures)||Object.keys(data.textures).length>1024||Object.keys(data.blocks).length>65536)throw Error('Invalid terrain texture palette.');
+            cache.data=data;
+            const textures=Object.entries(data.textures);
+            // Validate the whole payload before decoding a single image.
+            for(const [id,url] of textures){
+                if(typeof url!=='string'||url.length>8*1024*1024||!/^data:image\/(png|webp|jpeg);base64,[A-Za-z0-9+/]+={0,2}$/.test(url))throw Error(`Invalid embedded palette texture: ${id}`);
+            }
+            // Atlas tiles are only 16px. Decode one image at a time and keep
+            // only its sampled tile, not hundreds of full-resolution images.
+            for(const [id,url] of textures){
+                if(cache.disposed)return null;
+                const tile=await new Promise((resolve,reject)=>{
+                    const image=new Image();
+                    const finish=(error,value)=>{image.onload=image.onerror=null;cache.cancelLoad=null;image.src='';if(error)reject(error);else resolve(value);};
+                    cache.cancelLoad=()=>finish(null,null);
+                    image.onload=()=>{
+                        try{
+                            if(!image.width||!image.height||image.width>4096||image.height>4096)throw Error(`Palette texture dimensions exceed 4096px: ${id}`);
+                            const tile=document.createElement('canvas');tile.width=tile.height=16;
+                            const ctx=tile.getContext('2d');ctx.imageSmoothingEnabled=false;
+                            ctx.drawImage(image,0,0,image.width,Math.min(image.width,image.height),0,0,16,16);
+                            finish(null,tile);
+                        }catch(error){finish(error);}
+                    };
+                    image.onerror=()=>finish(Error(`Cannot read palette texture: ${id}`));image.src=url;
+                });
+                if(cache.disposed)return null;
+                cache.images.set(id,tile);
+            }
+            cache.loaded=true;return cache;
+        })().catch(error=>{releaseTerrainTexturePalette(cache);throw error;});
+        return cache;
     }
     async function prepareTerrainTexturePalette(project=Project) {
         const source=project?.mcstructure_texture_palette_json;
         if(!source)return null;
         const previous=terrainTexturePalettes.get(project);
         if(previous?.source===source)return previous.ready;
-        disposeTerrainTexturePalette(project);
-        const data=JSON.parse(source),cache={source,pages:new Map(),entries:new Map(),images:new Map(),data,disposed:false};
+        releaseTerrainTexturePalette(previous);
+        const cache=createTerrainTexturePaletteCache(source);
         terrainTexturePalettes.set(project,cache);
-        cache.ready=Promise.all(Object.entries(data.textures||{}).map(([id,url])=>new Promise((resolve,reject)=>{
-            if(typeof url!=='string'||!/^data:image\/(png|webp|jpeg);base64,/.test(url))return reject(Error('Texture palette requires embedded images.'));
-            const image=new Image();image.onload=()=>{cache.images.set(id,image);resolve();};image.onerror=()=>reject(Error(`Cannot read palette texture: ${id}`));image.src=url;
-        }))).then(()=>{if(cache.disposed)return null;cache.loaded=true;return cache;});
         return cache.ready;
     }
     async function importTerrainTexturePalette(data) {
         if(!isStructureProject())return;
-        if(!data?.blocks||!data?.textures||Object.keys(data.textures).length>1024)throw Error('Invalid terrain texture palette.');
         const project=Project,previous=project.mcstructure_texture_palette_json;
-        project.mcstructure_texture_palette_json=JSON.stringify(data);
-        try{await prepareTerrainTexturePalette(project);}catch(error){project.mcstructure_texture_palette_json=previous;disposeTerrainTexturePalette(project);throw error;}
-        if(Project===project){project.saved=false;terrainThumbnailGeneration++;structureThumbnailCache.clear();buildOptimizedPreview();refreshStructureHotbar();syncStructurePanel();refreshWorldBrushMaterialViews(project);}
-        return Object.keys(data.blocks).length;
+        const cache=createTerrainTexturePaletteCache(JSON.stringify(data));
+        releaseTerrainTexturePalette(terrainTexturePaletteImports.get(project));
+        terrainTexturePaletteImports.set(project,cache);
+        try{
+            const ready=await cache.ready;
+            if(!ready||terrainTexturePaletteImports.get(project)!==cache||project.mcstructure_texture_palette_json!==previous){releaseTerrainTexturePalette(cache);return;}
+            // Commit only the latest successful import. The former palette
+            // remains usable throughout loading and survives a failed import.
+            releaseTerrainTexturePalette(terrainTexturePalettes.get(project));
+            terrainTexturePalettes.set(project,cache);
+            project.mcstructure_texture_palette_json=cache.source;project.saved=false;
+            if(Project===project){terrainThumbnailGeneration++;structureThumbnailCache.clear();buildOptimizedPreview();refreshStructureHotbar();syncStructurePanel();refreshWorldBrushMaterialViews(project);}
+            return Object.keys(cache.data.blocks).length;
+        }finally{if(terrainTexturePaletteImports.get(project)===cache)terrainTexturePaletteImports.delete(project);}
     }
     function chooseTerrainTexturePalette() {
         Blockbench.import({extensions:['json'],type:tr('bedrock_structure.ui.texture_palette','Embedded texture palette'),readtype:'text'},async files=>{
-            if(!files?.length)return;try{await importTerrainTexturePalette(JSON.parse(files[0].content));}catch(error){showError('texture palette',error);}
+            if(!files?.length)return;try{const source=files[0].content;if(typeof source!=='string'||source.length>MAX_TERRAIN_PALETTE_CHARS)throw Error('Terrain texture palette exceeds 64 MiB of text.');await importTerrainTexturePalette(JSON.parse(source));}catch(error){showError('texture palette',error);}
         });
     }
     function embeddedTerrainFaceDescriptor(element,face,states,renderOptions) {
         if(!Project?.mcstructure_texture_palette_json)return null;
         let cache=terrainTexturePalettes.get(Project);
-        if(!cache){const project=Project;prepareTerrainTexturePalette(project).then(()=>{if(Project===project)buildOptimizedPreview();}).catch(error=>warnOnce('texture palette',error));return null;}
+        if(!cache||cache.source!==Project.mcstructure_texture_palette_json){const project=Project;prepareTerrainTexturePalette(project).then(ready=>{if(ready&&Project===project&&terrainTexturePalettes.get(project)===ready)buildOptimizedPreview();}).catch(error=>warnOnce('texture palette',error));return null;}
         if(!cache.loaded)return null;
-        const block=element.mcstructure_block,entry=cache.data.blocks[block];if(!entry)return null;
+        const block=element.mcstructure_block,entry=Object.prototype.hasOwnProperty.call(cache.data.blocks,block)?cache.data.blocks[block]:null;if(!entry)return null;
         const parsed=states||parseObjectJSON(element.mcstructure_states_json||'{}','Block states');
         const axis=parsed.pillar_axis?.value||parsed.pillar_axis||'y';
         const end=axis==='x'?face==='east'||face==='west':axis==='z'?face==='north'||face==='south':face==='up'||face==='down';
         const id=entry.faces?.[face] || (entry.faces?.end&&end?entry.faces.end:null) || entry.faces?.side || entry.faces?.all;
         const image=cache.images.get(id);if(!image)return null;
-        const mode=generatedAtlasMode(block,renderOptions),key=`${mode}:${id}`;
+        const mode=generatedAtlasMode(block,renderOptions,face),key=`${mode}:${id}`;
         if(cache.entries.has(key))return cache.entries.get(key);
         let page=cache.pages.get(mode);
         if(!page){
@@ -14067,7 +14493,7 @@ const BedrockStructureStudioPlugin = (() => {
             if (material) return {key: `legacy:${texture?.uuid || 'fallback'}`, material};
         }
 
-        const generated = getGeneratedAtlasDescriptor(element.mcstructure_block || 'minecraft:stone', renderOptions);
+        const generated = getGeneratedAtlasDescriptor(element.mcstructure_block || 'minecraft:stone', renderOptions, face);
         return generated || {key: 'generated:fallback', material: fallbackMaterial};
     }
 
@@ -14095,6 +14521,29 @@ const BedrockStructureStudioPlugin = (() => {
         // split into 16-block sections. Tall terrain is therefore frustum-culled
         // and rebuilt in small regions instead of one full-height column mesh.
         return `${chunkCoordinate(position[0], chunkSize)},${chunkCoordinate(position[1], TERRAIN_SECTION_HEIGHT)},${chunkCoordinate(position[2], chunkSize)},${layer},${renderLayer}`;
+    }
+
+    function terrainChunkOrigin(key, chunkSize) {
+        const [x, y, z] = key.split(',', 3).map(Number);
+        return [x * chunkSize, y * TERRAIN_SECTION_HEIGHT, z * chunkSize];
+    }
+
+    function terrainRecordDetail(record, layer = record.renderLayer) {
+        const shape = record.shape;
+        if (shape?.key === 'cross' || (!shape?.boxes?.length && shape?.quads?.length
+            && shape.quads.every(quad => quad.face === 'cross'))) return 'cross';
+        if (layer === 'translucent' || layer === 'animated') return layer;
+        if (layer === 'vegetation') return 'foliage';
+        if (!bakedRecordIsCanonicalFullCube(record)) return 'partial';
+        return '';
+    }
+
+    function terrainRecordChunkLayer(record, layer = record.renderLayer) {
+        const detail = terrainRecordDetail(record, layer);
+        if (detail !== 'cross' && detail !== 'partial') return layer;
+        const parentType = layer === 'vegetation' ? 'foliage' : layer;
+        return terrainDetailRules[detail].action !== 'keep'
+            || (terrainDetailRules[parentType]?.action || 'keep') !== 'keep' ? `${layer}:${detail}` : layer;
     }
 
     function getNeighborRecord(recordMap, record, face) {
@@ -14212,20 +14661,22 @@ const BedrockStructureStudioPlugin = (() => {
                 material: info.material,
                 flipbookRanges: [],
                 positions: new Float32Builder(384),
-                normals: new Float32Builder(384),
+                normals: new Float32Builder(384, map.renderOnly ? Int8Array : Float32Array),
                 uvs: new Float32Builder(256),
-                owners: [],
-                triangleResolvers: [],
+                origin: map.origin,
+                indices: map.renderOnly ? new Float32Builder(192, Uint32Array) : null,
+                owners: map.renderOnly ? null : [],
+                triangleResolvers: map.renderOnly ? null : [],
                 bedrockTileUvs: new Float32Builder(256),
-                bedrockAtlasRects: new Float32Builder(512),
-                bedrockGreedyRepeats: new Float32Builder(128),
-                greedyLocalUvs: new Float32Builder(256),
-                greedyFaceSizes: new Float32Builder(256),
-                greedyUvSizes: new Float32Builder(256),
-                greedyMask: new Float32Builder(128),
+                bedrockAtlasRects: new Float32Builder(512, map.renderOnly ? Uint16Array : Float32Array),
+                bedrockGreedyRepeats: new Uint8Builder(128),
+                greedyLocalUvs: map.renderOnly ? null : new Float32Builder(256),
+                greedyFaceSizes: map.renderOnly ? null : new Float32Builder(256),
+                greedyUvSizes: map.renderOnly ? null : new Float32Builder(256),
+                greedyMask: map.renderOnly ? null : new Float32Builder(128),
                 greedyVertexCount: 0,
                 blockAoValues: blockAoEnabled ? new Uint8Builder(128) : null,
-                logicalFaceRanges: [],
+                logicalFaceRanges: map.renderOnly ? null : [],
             };
             map.set(key, buffer);
         } else if (blockAoEnabled && !buffer.blockAoValues) {
@@ -14282,113 +14733,90 @@ const BedrockStructureStudioPlugin = (() => {
         });
     }
 
-    function pickQuadMeta(meta, indices) {
-        if (!meta) return null;
-        const pick = values => Array.isArray(values) ? indices.map(index => values[index]) : null;
-        return {
-            greedy: meta.greedy === true,
-            aoValues: pick(meta.aoValues),
-            localUvs: pick(meta.localUvs),
-            tileUvs: pick(meta.tileUvs),
-            atlasRect: meta.atlasRect,
-            faceSize: meta.faceSize,
-            uvSize: meta.uvSize,
-            triangleResolver: meta.triangleResolver || null,
-        };
+    function forgetTerrainDistanceDetails(mesh) {
+        terrainDetailOverrides.delete(mesh);
+        terrainDetailOriginalMaterials.delete(mesh);
     }
 
-    function pushTriangle(buffer, vertices, normal, uvs, owner, meta = null) {
-        const atlasRect = Array.isArray(meta?.atlasRect) && meta.atlasRect.length >= 4
-            ? meta.atlasRect
-            : [0, 0, 1, 1];
-        const faceSize = Array.isArray(meta?.faceSize) && meta.faceSize.length >= 2
-            ? meta.faceSize
-            : [1, 1];
-        const uvSize = Array.isArray(meta?.uvSize) && meta.uvSize.length >= 2
-            ? meta.uvSize
-            : [1, 1];
+    const QUAD_INDEX_ORDER = [0, 1, 2, 0, 2, 3];
+    const QUAD_REVERSE_ORDER = [2, 1, 0, 3, 2, 0];
+    const DEFAULT_ATLAS_RECT = [0, 0, 1, 1];
+    const DEFAULT_FACE_SIZE = [1, 1];
+
+    function writeQuadSide(buffer, vertices, normal, uvs, owner, meta, recordPosition, forward, back) {
+        const indexed = !!buffer.indices;
+        const first = buffer.positions.length / 3;
+        const order = back ? QUAD_REVERSE_ORDER : QUAD_INDEX_ORDER;
+        const atlas = meta?.atlasRect || DEFAULT_ATLAS_RECT;
+        const faceSize = meta?.faceSize || DEFAULT_FACE_SIZE;
+        const uvSize = meta?.uvSize || DEFAULT_FACE_SIZE;
         const greedy = meta?.greedy === true;
-        for (let index = 0; index < 3; index++) {
-            buffer.positions.push(vertices[index][0], vertices[index][1], vertices[index][2]);
-            buffer.normals.push(normal[0], normal[1], normal[2]);
-            buffer.uvs.push(uvs[index][0], uvs[index][1]);
-
-            const localUv = meta?.localUvs?.[index] || [0, 0];
-            const tileUv = meta?.tileUvs?.[index] || [0, 0];
-            buffer.bedrockTileUvs.push(tileUv[0], tileUv[1]);
-            buffer.bedrockAtlasRects.push(atlasRect[0], atlasRect[1], atlasRect[2], atlasRect[3]);
+        const origin = buffer.origin;
+        const ox = (recordPosition ? recordPosition[0] * BLOCK_SIZE : 0) - origin[0];
+        const oy = (recordPosition ? recordPosition[1] * BLOCK_SIZE : 0) - origin[1];
+        const oz = (recordPosition ? recordPosition[2] * BLOCK_SIZE : 0) - origin[2];
+        const scale = (back ? -1 : 1) * (indexed ? 127 : 1);
+        const nx = indexed ? Math.round(normal[0] * scale) : normal[0] * scale;
+        const ny = indexed ? Math.round(normal[1] * scale) : normal[1] * scale;
+        const nz = indexed ? Math.round(normal[2] * scale) : normal[2] * scale;
+        const a = indexed ? Math.round(atlas[0] * 65535) : atlas[0];
+        const b = indexed ? Math.round(atlas[1] * 65535) : atlas[1];
+        const c = indexed ? Math.round(atlas[2] * 65535) : atlas[2];
+        const d = indexed ? Math.round(atlas[3] * 65535) : atlas[3];
+        for (let i = 0; i < (indexed ? 4 : 6); i++) {
+            const corner = indexed ? i : order[i];
+            const j = indexed || forward ? corner : (4 - corner) & 3;
+            const vertex = vertices[j];
+            buffer.positions.push(vertex[0] + ox, vertex[1] + oy, vertex[2] + oz);
+            buffer.normals.push(nx, ny, nz);
+            buffer.uvs.push(uvs[j][0], uvs[j][1]);
+            const tileUv = meta?.tileUvs?.[j];
+            buffer.bedrockTileUvs.push(tileUv?.[0] || 0, tileUv?.[1] || 0);
+            buffer.bedrockAtlasRects.push(a, b, c, d);
             buffer.bedrockGreedyRepeats.push(greedy ? 1 : 0);
-            buffer.greedyLocalUvs.push(localUv[0], localUv[1]);
-            buffer.greedyFaceSizes.push(faceSize[0], faceSize[1]);
-            buffer.greedyUvSizes.push(uvSize[0], uvSize[1]);
-            buffer.greedyMask.push(greedy ? 1 : 0);
-            if (buffer.blockAoValues) {
-                const ao = Number(meta?.aoValues?.[index]);
-                buffer.blockAoValues.push(Math.round((Number.isFinite(ao) ? Math.max(0, Math.min(1, ao)) : 1) * 255));
+            if (buffer.greedyMask) {
+                const localUv = meta?.localUvs?.[j];
+                buffer.greedyLocalUvs.push(localUv?.[0] || 0, localUv?.[1] || 0);
+                buffer.greedyFaceSizes.push(faceSize[0], faceSize[1]);
+                buffer.greedyUvSizes.push(uvSize[0], uvSize[1]);
+                buffer.greedyMask.push(greedy ? 1 : 0);
             }
-            if (greedy) buffer.greedyVertexCount++;
+            if (buffer.blockAoValues) {
+                const ao = meta?.aoValues?.[j];
+                buffer.blockAoValues.push(Number.isFinite(ao) ? Math.round(ao * 255) : 255);
+            }
         }
-        buffer.owners.push(owner);
-        buffer.triangleResolvers.push(meta?.triangleResolver || null);
-    }
-
-    function pushQuad(buffer, vertices, normal, uvs, owner, doubleSided = false, meta = null) {
-        // Keep WebGL front-face winding aligned with the outward block normal.
-        // The face vertex helpers primarily encode Bedrock UV orientation, so a
-        // fixed triangle order can point inward even when the supplied normal is
-        // outward. Detect that per quad; this also keeps custom cross quads valid.
-        const geometricNormal = quadNormal(vertices);
-        const dot = geometricNormal[0] * normal[0]
-            + geometricNormal[1] * normal[1]
-            + geometricNormal[2] * normal[2];
-        const order = dot >= 0 ? [0, 1, 2, 3] : [0, 3, 2, 1];
-        const [a, b, c, d] = order;
-        // Match Minecraft's fixed QUADS index layout (0,1,2 / 2,3,0) after
-        // correcting the face winding. AO stays attached to those four vertices.
-        const first = [a, b, c];
-        const second = [a, c, d];
-        const logicalFaceStart = Math.floor(buffer.positions.length / 3);
-        pushTriangle(
-            buffer,
-            first.map(index => vertices[index]),
-            normal,
-            first.map(index => uvs[index]),
-            owner,
-            pickQuadMeta(meta, first)
-        );
-        pushTriangle(
-            buffer,
-            second.map(index => vertices[index]),
-            normal,
-            second.map(index => uvs[index]),
-            owner,
-            pickQuadMeta(meta, second)
-        );
-        buffer.logicalFaceRanges?.push?.({
-            start: logicalFaceStart,
-            count: 6,
-            connectedClip: meta?.rendercraftConnectedClip !== false,
-            ...(meta?.noTextureRepeat === true ? {noTextureRepeat:true} : {}),
-            ...(Array.isArray(meta?.uvTextureSize) && meta.uvTextureSize.length >= 2
-                ? {uvTextureSize: [Number(meta.uvTextureSize[0]) || 16, Number(meta.uvTextureSize[1]) || 16]}
-                : {}),
-        });
-        if (doubleSided) {
-            const reverse = [-normal[0], -normal[1], -normal[2]];
-            const reverseFirst = first.slice().reverse();
-            const reverseSecond = second.slice().reverse();
-            pushTriangle(buffer, reverseFirst.map(index => vertices[index]), reverse, reverseFirst.map(index => uvs[index]), owner, pickQuadMeta(meta, reverseFirst));
-            pushTriangle(buffer, reverseSecond.map(index => vertices[index]), reverse, reverseSecond.map(index => uvs[index]), owner, pickQuadMeta(meta, reverseSecond));
-            buffer.logicalFaceRanges?.push?.({
-                start: logicalFaceStart + 6,
+        if (greedy) buffer.greedyVertexCount += indexed ? 4 : 6;
+        if (indexed) {
+            for (const i of order) buffer.indices.push(first + (forward ? i : (4 - i) & 3));
+        } else {
+            buffer.owners.push(owner, owner);
+            const resolver = meta?.triangleResolver || null;
+            buffer.triangleResolvers.push(resolver, resolver);
+            buffer.logicalFaceRanges.push({
+                start: first,
                 count: 6,
-                connectedClip: false,
-                ...(meta?.noTextureRepeat === true ? {noTextureRepeat:true} : {}),
-                ...(Array.isArray(meta?.uvTextureSize) && meta.uvTextureSize.length >= 2
+                connectedClip: !back && meta?.rendercraftConnectedClip !== false,
+                ...(meta?.noTextureRepeat === true ? {noTextureRepeat: true} : {}),
+                ...(meta?.uvTextureSize?.length >= 2
                     ? {uvTextureSize: [Number(meta.uvTextureSize[0]) || 16, Number(meta.uvTextureSize[1]) || 16]}
                     : {}),
             });
         }
+    }
+
+    function pushQuad(buffer, vertices, normal, uvs, owner, doubleSided = false, meta = null, recordPosition = null) {
+        // Bedrock's UV corner order can point inward. Keep the same diagonal
+        // after correcting the winding so interpolated UVs and AO are stable.
+        const ax = vertices[1][0] - vertices[0][0], bx = vertices[2][0] - vertices[0][0];
+        const ay = vertices[1][1] - vertices[0][1], by = vertices[2][1] - vertices[0][1];
+        const az = vertices[1][2] - vertices[0][2], bz = vertices[2][2] - vertices[0][2];
+        const dot = (ay * bz - az * by) * normal[0] + (az * bx - ax * bz) * normal[1]
+            + (ax * by - ay * bx) * normal[2];
+        const forward = dot >= 0;
+        const logicalFaceStart = buffer.positions.length / 3;
+        writeQuadSide(buffer, vertices, normal, uvs, owner, meta, recordPosition, forward, false);
+        if (doubleSided) writeQuadSide(buffer, vertices, normal, uvs, owner, meta, recordPosition, forward, true);
         // Register animated UVs for the emitted quad only. A material buffer
         // can legally hold other static faces, which must retain their UVs.
         const animation = meta?.flipbookAnimation || null;
@@ -14401,11 +14829,6 @@ const BedrockStructureStudioPlugin = (() => {
                 buffer.flipbookRanges.push({start: logicalFaceStart, count, animation});
             }
         }
-    }
-
-    function translatedVertices(vertices, position) {
-        const offset = position.map(value => value * BLOCK_SIZE);
-        return vertices.map(vertex => [vertex[0] + offset[0], vertex[1] + offset[1], vertex[2] + offset[2]]);
     }
 
     function quadNormal(vertices) {
@@ -14517,15 +14940,21 @@ const BedrockStructureStudioPlugin = (() => {
         ];
     }
 
-    function blockAoValuesForVertices(recordMap, record, box, face, localVertices, cornerValues = null) {
-        const corners = cornerValues || blockAoFaceCornerValues(recordMap, record, box, face);
+    function writeBlockAoValues(out, corners, face, vertices) {
         const [axisU, axisV] = blockAoFaceAxes(face);
-        const mix = (a, b, amount) => a + (b - a) * amount;
-        return localVertices.map(vertex => {
-            const u = Math.max(0, Math.min(1, Number(vertex?.[axisU] || 0) / BLOCK_SIZE));
-            const v = Math.max(0, Math.min(1, Number(vertex?.[axisV] || 0) / BLOCK_SIZE));
-            return mix(mix(corners[0], corners[1], u), mix(corners[3], corners[2], u), v);
-        });
+        for (let i = 0; i < vertices.length; i++) {
+            const u = Math.max(0, Math.min(1, vertices[i][axisU] / BLOCK_SIZE));
+            const v = Math.max(0, Math.min(1, vertices[i][axisV] / BLOCK_SIZE));
+            const low = corners[0] + (corners[1] - corners[0]) * u;
+            const high = corners[3] + (corners[2] - corners[3]) * u;
+            out[i] = low + (high - low) * v;
+        }
+        return out;
+    }
+
+    function blockAoValuesForVertices(recordMap, record, box, face, vertices, corners = null) {
+        return writeBlockAoValues(new Array(vertices.length),
+            corners || blockAoFaceCornerValues(recordMap, record, box, face), face, vertices);
     }
 
     function greedyFaceCoordinates(record, face) {
@@ -14538,20 +14967,6 @@ const BedrockStructureStudioPlugin = (() => {
         return {plane: y + 1, u: x, v: z};
     }
 
-    function greedyFaceWorldVertices(face, plane, u0, v0, u1, v1) {
-        const U0 = u0 * BLOCK_SIZE;
-        const V0 = v0 * BLOCK_SIZE;
-        const U1 = u1 * BLOCK_SIZE;
-        const V1 = v1 * BLOCK_SIZE;
-        const P = plane * BLOCK_SIZE;
-        if (face === 'north' || face === 'south') {
-            return faceVerticesFromRect([U0, V0, P, U1, V1, P], face, [U0, V0, U1, V1]);
-        }
-        if (face === 'west' || face === 'east') {
-            return faceVerticesFromRect([P, V0, U0, P, V1, U1], face, [U0, V0, U1, V1]);
-        }
-        return faceVerticesFromRect([U0, P, V0, U1, P, V1], face, [U0, V0, U1, V1]);
-    }
 
     function greedyTextureSignature(record, face, info, aoValues = null) {
         const rect = Array.isArray(info?.uvRect) ? info.uvRect.map(value => Number(value).toFixed(9)).join(',') : '';
@@ -14586,82 +15001,102 @@ const BedrockStructureStudioPlugin = (() => {
 
     function blockAoIsConstant(aoValues) {
         if (!Array.isArray(aoValues) || aoValues.length < 4) return true;
-        const first = Number(aoValues[0]);
-        return aoValues.slice(1, 4).every(value => Math.abs(Number(value) - first) <= (1 / 255));
+        const first = aoValues[0];
+        return Math.abs(aoValues[1] - first) <= 1 / 255
+            && Math.abs(aoValues[2] - first) <= 1 / 255
+            && Math.abs(aoValues[3] - first) <= 1 / 255;
     }
 
-    function emitRegularFace(buffer, recordMap, record, box, face, visibleRect, info, blockAoEnabled = false, cornerAo = null) {
-        const local = faceVerticesFromRect(box, face, visibleRect);
-        const vertices = translatedVertices(local, record.position);
-        const sourceUvs = rotateUVQuarterTurns(local.map(vertex => faceUV(vertex, face)), info.uvQuarterTurns);
-        let uvs = sourceUvs;
-        if (info.uvRect) uvs = remapUVsToAtlasRect(uvs, info.uvRect);
-        pushQuad(buffer, vertices, SHAPE_FACE_INFO[face].normal, uvs, record.element, false, {
-            flipbookAnimation: info.flipbookAnimation || info.material?.userData?.bedrockFlipbookAnimation || null,
-            localUvs: normalizeQuadUvs(sourceUvs),
-            atlasRect: info.uvRect,
-            aoValues: blockAoEnabled
-                ? blockAoValuesForVertices(recordMap, record, box, face, local, cornerAo)
-                : null,
-        });
+    // A build emits faces synchronously. Material resolution precedes all
+    // writes to these buffers, and no reference to them is retained by a mesh.
+    const quadScratch = {
+        positions: Array.from({length: 4}, () => new Float64Array(3)),
+        uvs: Array.from({length: 4}, () => new Float64Array(2)),
+        normalized: Array.from({length: 4}, () => new Float64Array(2)),
+        tileUvs: Array.from({length: 4}, () => new Float64Array(2)),
+        ao: new Float64Array(4),
+        faceSize: new Float64Array(2),
+        uvSize: new Float64Array(2),
+        meta: {},
+    };
+
+    function writeFaceUvs(scratch, face, info, needsLocal, repeatU = 0, repeatV = 0) {
+        let minU = Infinity, minV = Infinity, maxU = -Infinity, maxV = -Infinity;
+        const turns = (Number(info.uvQuarterTurns) || 0) & 3;
+        const rect = info.uvRect;
+        for (let i = 0; i < 4; i++) {
+            const uv = faceUV(scratch.positions[i], face, scratch.uvs[i]);
+            const u = uv[0], v = uv[1];
+            if (turns === 1) { uv[0] = v; uv[1] = 1 - u; }
+            if (turns === 2) { uv[0] = 1 - u; uv[1] = 1 - v; }
+            if (turns === 3) { uv[0] = 1 - v; uv[1] = u; }
+            const sourceU = uv[0], sourceV = uv[1];
+            if (needsLocal) {
+                minU = Math.min(minU, sourceU); maxU = Math.max(maxU, sourceU);
+                minV = Math.min(minV, sourceV); maxV = Math.max(maxV, sourceV);
+                scratch.normalized[i][0] = sourceU;
+                scratch.normalized[i][1] = sourceV;
+            }
+            if (repeatU) {
+                scratch.tileUvs[i][0] = sourceU * repeatU;
+                scratch.tileUvs[i][1] = sourceV * repeatV;
+            }
+            if (rect) {
+                uv[0] = rect[0] + sourceU * (rect[2] - rect[0]);
+                uv[1] = rect[1] + sourceV * (rect[3] - rect[1]);
+            }
+        }
+        let local = null;
+        if (needsLocal && maxU - minU > 1e-9 && maxV - minV > 1e-9) {
+            local = scratch.normalized;
+            for (let i = 0; i < 4; i++) {
+                local[i][0] = (local[i][0] - minU) / (maxU - minU);
+                local[i][1] = (local[i][1] - minV) / (maxV - minV);
+            }
+        }
+        return local;
+    }
+
+    function emitRegularFace(buffer, record, box, face, visibleRect, info, cornerAo) {
+        const scratch = quadScratch, meta = scratch.meta;
+        writeFaceRect(scratch.positions, face, facePlane(box, face), ...visibleRect);
+        writeFaceUvs(scratch, face, info, false);
+        meta.localUvs = null;
+        meta.atlasRect = info.uvRect;
+        meta.aoValues = cornerAo ? writeBlockAoValues(scratch.ao, cornerAo, face, scratch.positions) : null;
+        meta.flipbookAnimation = info.flipbookAnimation || info.material?.userData?.bedrockFlipbookAnimation;
+        meta.greedy = false;
+        meta.tileUvs = meta.faceSize = meta.uvSize = meta.triangleResolver = null;
+        pushQuad(buffer, scratch.positions, SHAPE_FACE_INFO[face].normal, scratch.uvs, record.element, false, meta, record.position);
     }
 
     function emitGreedyRectangle(buffer, seed, width, height) {
         const {face, info, coords, record} = seed;
-        const u0 = coords.u;
-        const v0 = coords.v;
-        const u1 = u0 + width;
-        const v1 = v0 + height;
-        const vertices = greedyFaceWorldVertices(face, coords.plane, u0, v0, u1, v1);
-
-        // Use one canonical block face to define the atlas orientation. Geometry
-        // spans the complete rectangle while the shader repeats that one tile.
-        const canonicalLocal = faceVerticesFromRect(
-            [0, 0, 0, BLOCK_SIZE, BLOCK_SIZE, BLOCK_SIZE],
-            face,
-            [0, 0, BLOCK_SIZE, BLOCK_SIZE]
-        );
-        const localUvs = rotateUVQuarterTurns(
-            canonicalLocal.map(vertex => faceUV(vertex, face)),
-            info.uvQuarterTurns
-        );
-        const aoValues = seed.aoValues
-            ? blockAoValuesForVertices(null, record, null, face, canonicalLocal, seed.aoValues)
-            : null;
-        const uvs = remapUVsToAtlasRect(localUvs, info.uvRect);
-        const quarterTurns = (Number(info.uvQuarterTurns || 0) & 3);
-        const repeatUv = quarterTurns % 2 ? [height, width] : [width, height];
-        const tileUvs = localUvs.map(uv => [uv[0] * repeatUv[0], uv[1] * repeatUv[1]]);
-        const faceSize = [repeatUv[0] * BLOCK_SIZE, repeatUv[1] * BLOCK_SIZE];
-        const uvSize = [1 / Math.max(1, repeatUv[0]), 1 / Math.max(1, repeatUv[1])];
-        const resolver = {
-            kind: 'bedrock_greedy_face',
-            face,
-            plane: coords.plane,
-            u0,
-            v0,
-            u1,
-            v1,
-            layer: record.layer,
-        };
-        pushQuad(
-            buffer,
-            vertices,
-            SHAPE_FACE_INFO[face].normal,
-            uvs,
-            record.element,
-            false,
-            {
-                greedy: true,
-                localUvs,
-                tileUvs,
-                atlasRect: info.uvRect,
-                faceSize,
-                uvSize,
-                aoValues,
-                triangleResolver: resolver,
-            }
-        );
+        const {u: u0, v: v0, plane} = coords;
+        const u1 = u0 + width, v1 = v0 + height;
+        const scratch = quadScratch, meta = scratch.meta;
+        const swapped = Number(info.uvQuarterTurns) & 1;
+        const repeatU = swapped ? height : width;
+        const repeatV = swapped ? width : height;
+        // UVs describe the canonical one-block tile. The geometry then spans
+        // the whole merged rectangle while the atlas shader repeats the tile.
+        writeFaceRect(scratch.positions, face, 0, 0, 0, BLOCK_SIZE, BLOCK_SIZE);
+        meta.localUvs = writeFaceUvs(scratch, face, info, !!buffer.greedyMask, repeatU, repeatV);
+        meta.aoValues = seed.aoValues ? writeBlockAoValues(scratch.ao, seed.aoValues, face, scratch.positions) : null;
+        writeFaceRect(scratch.positions, face, plane * BLOCK_SIZE, u0 * BLOCK_SIZE, v0 * BLOCK_SIZE,
+            u1 * BLOCK_SIZE, v1 * BLOCK_SIZE);
+        scratch.faceSize[0] = repeatU * BLOCK_SIZE;
+        scratch.faceSize[1] = repeatV * BLOCK_SIZE;
+        scratch.uvSize[0] = 1 / repeatU;
+        scratch.uvSize[1] = 1 / repeatV;
+        meta.greedy = true;
+        meta.atlasRect = info.uvRect;
+        meta.tileUvs = scratch.tileUvs;
+        meta.faceSize = scratch.faceSize;
+        meta.uvSize = scratch.uvSize;
+        meta.flipbookAnimation = null;
+        meta.triangleResolver = buffer.owners && {kind: 'bedrock_greedy_face', face, plane, u0, v0, u1, v1, layer: record.layer};
+        pushQuad(buffer, scratch.positions, SHAPE_FACE_INFO[face].normal, scratch.uvs, record.element, false, meta);
     }
 
     function greedyCellKey(u, v) {
@@ -14673,7 +15108,7 @@ const BedrockStructureStudioPlugin = (() => {
         return `${u},${v}`;
     }
 
-    function emitGreedyGroups(groups, buffers, stats, recordMap, blockAoEnabled = false) {
+    function emitGreedyGroups(groups, buffers, stats, blockAoEnabled = false) {
         for (const group of groups.values()) {
             const cells = group.cells;
             const consumed = new Set();
@@ -14701,7 +15136,7 @@ const BedrockStructureStudioPlugin = (() => {
                 const area = width * height;
                 if (area <= 1) {
                     const buffer = ensureMaterialBuffer(buffers, seed.info, blockAoEnabled);
-                    emitRegularFace(buffer, recordMap, seed.record, seed.box, seed.face, seed.visibleRect, seed.info, blockAoEnabled, seed.aoValues);
+                    emitRegularFace(buffer, seed.record, seed.box, seed.face, seed.visibleRect, seed.info, seed.aoValues);
                     stats.emittedFaces++;
                     stats.greedyOutputFaces++;
                     consumed.add(seedKey);
@@ -14729,10 +15164,19 @@ const BedrockStructureStudioPlugin = (() => {
         if (!position) return false;
         const vertexCount = position.count;
         let restored = false;
+        const unpack = attribute => {
+            const values = new Float32Array(attribute.count * attribute.itemSize);
+            const stride = attribute.isInterleavedBufferAttribute ? attribute.data.stride : attribute.itemSize;
+            const offset = attribute.isInterleavedBufferAttribute ? attribute.offset : 0;
+            for (let v = 0; v < attribute.count; v++) for (let c = 0; c < attribute.itemSize; c++) {
+                values[v * attribute.itemSize + c] = attribute.array[v * stride + offset + c];
+            }
+            return values;
+        };
         const engine = getShaderArchitectEngine();
         const setAttribute = (name, values, itemSize) => {
             // Shader Architect packs these public streams in Rendercraft. Keep
-            // both representations synchronized, retaining existing GPU buffers.
+            // the shared packed backing synchronized, retaining existing GPU buffers.
             if (typeof engine?.setPreparedGeometryAttribute === 'function') {
                 return engine.setPreparedGeometryAttribute(geometry, name, values, itemSize);
             }
@@ -14756,7 +15200,7 @@ const BedrockStructureStudioPlugin = (() => {
             atlasRect?.count === vertexCount
         ) {
             const values = currentUvSize?.count === vertexCount && currentUvSize.itemSize === 2
-                ? new Float32Array(currentUvSize.array)
+                ? unpack(currentUvSize)
                 : new Float32Array(vertexCount * 2);
             const sourceUv = (index, range) => {
                 const u0 = atlasRect.getX(index);
@@ -14829,8 +15273,8 @@ const BedrockStructureStudioPlugin = (() => {
             const tiling = geometry.getAttribute('autoTile');
             const sizing = geometry.getAttribute('uvSize');
             if (tiling?.count !== vertexCount || sizing?.count !== vertexCount) return false;
-            const flags = new Float32Array(tiling.array);
-            const sizes = new Float32Array(sizing.array);
+            const flags = unpack(tiling);
+            const sizes = unpack(sizing);
             for (const range of noRepeatRanges) {
                 const first = Math.max(0, Math.round(Number(range.start) || 0));
                 const last = Math.min(vertexCount, first + Math.max(0, Math.round(Number(range.count) || 0)));
@@ -14853,7 +15297,7 @@ const BedrockStructureStudioPlugin = (() => {
             const current = geometry.getAttribute(name);
             let values;
             if (current && current.count === vertexCount && current.itemSize === itemSize) {
-                values = new Float32Array(current.array);
+                values = unpack(current);
             } else {
                 values = new Float32Array(vertexCount * itemSize);
                 if (fallback !== undefined) {
@@ -14924,6 +15368,8 @@ const BedrockStructureStudioPlugin = (() => {
     function buildOptimizedChunk(records, recordMap, chunkId, fallbackMaterial, stats, options = {}) {
         if (options.neighborhood !== false) recordMap = createChunkRecordWindow(records, recordMap);
         const buffers = new Map();
+        buffers.renderOnly = options.renderOnly === true;
+        buffers.origin = (options.origin || records[0]?.position || [0, 0, 0]).map(value => value * BLOCK_SIZE);
         const greedyGroups = new Map();
         const blockAoEnabled = options.blockAo !== false && fancyLeavesEnabled(options);
         stats.greedyInputFaces ||= 0;
@@ -14932,6 +15378,7 @@ const BedrockStructureStudioPlugin = (() => {
         stats.greedyLargestRegion ||= 0;
 
         for (const record of records) {
+            if (!options.surfaceOnly && optimizedRecordIsBuried(record, recordMap)) continue;
             const shape = record.shape;
             stats.sourceBoxes += shape.boxes.length;
             for (let boxIndex = 0; boxIndex < shape.boxes.length; boxIndex++) {
@@ -15003,7 +15450,7 @@ const BedrockStructureStudioPlugin = (() => {
                     } else {
                         const buffer = ensureMaterialBuffer(buffers, info, blockAoEnabled);
                         for (const visibleRect of visibleRects) {
-                            emitRegularFace(buffer, recordMap, record, box, face, visibleRect, info, blockAoEnabled, cornerAo);
+                            emitRegularFace(buffer, record, box, face, visibleRect, info, cornerAo);
                             stats.emittedFaces++;
                         }
                     }
@@ -15043,8 +15490,7 @@ const BedrockStructureStudioPlugin = (() => {
                 );
                 const buffer = ensureMaterialBuffer(buffers, info, blockAoEnabled);
                 const local = quad.vertices;
-                const vertices = translatedVertices(local, record.position);
-                let normal = quadNormal(vertices);
+                let normal = quadNormal(local);
                 if (quad.face === 'up' && normal[1] < 0) normal = normal.map(value => -value);
                 const sourceUvs = Array.isArray(quad.uvs) && quad.uvs.length === 4
                     ? quad.uvs.map(uv => [Number(uv?.[0]) || 0, Number(uv?.[1]) || 0])
@@ -15056,7 +15502,7 @@ const BedrockStructureStudioPlugin = (() => {
                 // their material is single-sided. Cuboid faces remain one-sided;
                 // material render_method controls whether Three renders their back.
                 const needsReverseGeometry = quad.doubleSided === true && info.material?.side !== THREE.DoubleSide;
-                pushQuad(buffer, vertices, normal, uvs, record.element, needsReverseGeometry, {
+                pushQuad(buffer, local, normal, uvs, record.element, needsReverseGeometry, {
                     rendercraftConnectedClip: shape.source === 'resource_pack_geometry'
                         && quad.face !== 'cross' && quad.noTextureRepeat !== true,
                     noTextureRepeat: quad.face === 'cross' || quad.noTextureRepeat === true,
@@ -15064,31 +15510,33 @@ const BedrockStructureStudioPlugin = (() => {
                     localUvs,
                     atlasRect: info.uvRect,
                     uvTextureSize: quad.uvTextureSize,
-                });
+                }, record.position);
                 stats.emittedFaces += 2;
             }
         }
 
-        emitGreedyGroups(greedyGroups, buffers, stats, recordMap, blockAoEnabled);
+        emitGreedyGroups(greedyGroups, buffers, stats, blockAoEnabled);
         if (!buffers.size) return null;
 
         const geometry = new THREE.BufferGeometry();
         const materialBuffers = Array.from(buffers.values());
-        const total = field => materialBuffers.reduce((sum, buffer) => sum + buffer[field].length, 0);
+        const total = field => materialBuffers.reduce((sum, buffer) => sum + (buffer[field]?.length || 0), 0);
         const positions = new Float32Array(total('positions'));
-        const normals = new Float32Array(total('normals'));
+        const normals = buffers.renderOnly ? new Int8Array(total('normals')) : new Float32Array(total('normals'));
         const uvs = new Float32Array(total('uvs'));
         const bedrockTileUvs = new Float32Array(total('bedrockTileUvs'));
-        const bedrockAtlasRects = new Float32Array(total('bedrockAtlasRects'));
-        const bedrockGreedyRepeats = new Float32Array(total('bedrockGreedyRepeats'));
-        const greedyLocalUvs = new Float32Array(total('greedyLocalUvs'));
-        const greedyFaceSizes = new Float32Array(total('greedyFaceSizes'));
-        const greedyUvSizes = new Float32Array(total('greedyUvSizes'));
-        const greedyMask = new Float32Array(total('greedyMask'));
+        const bedrockAtlasRects = buffers.renderOnly ? new Uint16Array(total('bedrockAtlasRects')) : new Float32Array(total('bedrockAtlasRects'));
+        const bedrockGreedyRepeats = new Uint8Array(total('bedrockGreedyRepeats'));
+        const indices = buffers.renderOnly
+            ? new (positions.length / 3 >= 65536 ? Uint32Array : Uint16Array)(total('indices')) : null;
+        const greedyLocalUvs = buffers.renderOnly ? null : new Float32Array(total('greedyLocalUvs'));
+        const greedyFaceSizes = buffers.renderOnly ? null : new Float32Array(total('greedyFaceSizes'));
+        const greedyUvSizes = buffers.renderOnly ? null : new Float32Array(total('greedyUvSizes'));
+        const greedyMask = buffers.renderOnly ? null : new Float32Array(total('greedyMask'));
         const bedrockBlockAo = blockAoEnabled ? new Uint8Array(positions.length / 3) : null;
-        const triangleCount = materialBuffers.reduce((sum, buffer) => sum + buffer.owners.length, 0);
-        const triangleOwners = new Array(triangleCount);
-        const triangleResolvers = new Array(triangleCount);
+        const triangleCount = total('owners');
+        const triangleOwners = buffers.renderOnly ? null : new Array(triangleCount);
+        const triangleResolvers = buffers.renderOnly ? null : new Array(triangleCount);
         const materials = [];
         const offsets = {
             positions: 0, normals: 0, uvs: 0, bedrockTileUvs: 0,
@@ -15096,7 +15544,7 @@ const BedrockStructureStudioPlugin = (() => {
             greedyFaceSizes: 0, greedyUvSizes: 0, greedyMask: 0, blockAoValues: 0,
         };
         let ownerOffset = 0;
-        let vertexStart = 0;
+        let vertexStart = 0, indexStart = 0;
         let greedyVertexCount = 0;
         const flipbookGroups = [];
         const logicalFaceRanges = [];
@@ -15109,21 +15557,29 @@ const BedrockStructureStudioPlugin = (() => {
             offsets.bedrockTileUvs = buffer.bedrockTileUvs.copyTo(bedrockTileUvs, offsets.bedrockTileUvs);
             offsets.bedrockAtlasRects = buffer.bedrockAtlasRects.copyTo(bedrockAtlasRects, offsets.bedrockAtlasRects);
             offsets.bedrockGreedyRepeats = buffer.bedrockGreedyRepeats.copyTo(bedrockGreedyRepeats, offsets.bedrockGreedyRepeats);
-            offsets.greedyLocalUvs = buffer.greedyLocalUvs.copyTo(greedyLocalUvs, offsets.greedyLocalUvs);
-            offsets.greedyFaceSizes = buffer.greedyFaceSizes.copyTo(greedyFaceSizes, offsets.greedyFaceSizes);
-            offsets.greedyUvSizes = buffer.greedyUvSizes.copyTo(greedyUvSizes, offsets.greedyUvSizes);
-            offsets.greedyMask = buffer.greedyMask.copyTo(greedyMask, offsets.greedyMask);
+            if (buffer.greedyLocalUvs) offsets.greedyLocalUvs = buffer.greedyLocalUvs.copyTo(greedyLocalUvs, offsets.greedyLocalUvs);
+            if (buffer.greedyFaceSizes) offsets.greedyFaceSizes = buffer.greedyFaceSizes.copyTo(greedyFaceSizes, offsets.greedyFaceSizes);
+            if (buffer.greedyUvSizes) offsets.greedyUvSizes = buffer.greedyUvSizes.copyTo(greedyUvSizes, offsets.greedyUvSizes);
+            if (buffer.greedyMask) offsets.greedyMask = buffer.greedyMask.copyTo(greedyMask, offsets.greedyMask);
             if (bedrockBlockAo && buffer.blockAoValues) {
                 offsets.blockAoValues = buffer.blockAoValues.copyTo(bedrockBlockAo, offsets.blockAoValues);
             }
-            for (let index = 0; index < buffer.owners.length; index++) {
-                triangleOwners[ownerOffset + index] = buffer.owners[index];
-                triangleResolvers[ownerOffset + index] = buffer.triangleResolvers[index];
+            if (buffer.owners) {
+                for (let index = 0; index < buffer.owners.length; index++) {
+                    triangleOwners[ownerOffset + index] = buffer.owners[index];
+                    triangleResolvers[ownerOffset + index] = buffer.triangleResolvers[index];
+                }
+                ownerOffset += buffer.owners.length;
             }
-            ownerOffset += buffer.owners.length;
             greedyVertexCount += buffer.greedyVertexCount;
             const vertexCount = buffer.positions.length / 3;
-            geometry.addGroup(vertexStart, vertexCount, materialIndex);
+            if (indices) {
+                for (let i = 0; i < buffer.indices.length; i++) indices[indexStart + i] = vertexStart + buffer.indices.array[i];
+                geometry.addGroup(indexStart, buffer.indices.length, materialIndex);
+                indexStart += buffer.indices.length;
+            } else {
+                geometry.addGroup(vertexStart, vertexCount, materialIndex);
+            }
             for (const range of buffer.logicalFaceRanges || []) {
                 logicalFaceRanges.push({
                     start: vertexStart + Math.max(0, Number(range.start) || 0),
@@ -15144,7 +15600,8 @@ const BedrockStructureStudioPlugin = (() => {
         // Float32BufferAttribute copies even an existing Float32Array in r129.
         // These arrays have just been finalized and have no other mutable owner.
         geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-        geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+        geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3, buffers.renderOnly));
+        if (indices) geometry.setIndex(new THREE.BufferAttribute(indices, 1));
         geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
 
         // Atlas materials are shared by many chunk meshes. Once the material's
@@ -15152,24 +15609,26 @@ const BedrockStructureStudioPlugin = (() => {
         // provide the custom attributes, even if this particular chunk contains
         // no merged rectangle. Non-greedy vertices carry a zero enable flag.
         geometry.setAttribute('bedrockTileUv', new THREE.BufferAttribute(bedrockTileUvs, 2));
-        geometry.setAttribute('bedrockAtlasRect', new THREE.BufferAttribute(bedrockAtlasRects, 4));
+        geometry.setAttribute('bedrockAtlasRect', new THREE.BufferAttribute(bedrockAtlasRects, 4, buffers.renderOnly));
         geometry.setAttribute('bedrockGreedyRepeat', new THREE.BufferAttribute(bedrockGreedyRepeats, 1));
         if (bedrockBlockAo) geometry.setAttribute('bedrockBlockAo', new THREE.BufferAttribute(bedrockBlockAo, 1, true));
         geometry.userData ||= {};
-        geometry.userData.saLogicalFaceRanges = logicalFaceRanges;
+        if (!buffers.renderOnly) geometry.userData.saLogicalFaceRanges = logicalFaceRanges;
         const emittedVertexBytes = positions.byteLength + normals.byteLength + uvs.byteLength
             + bedrockTileUvs.byteLength + bedrockAtlasRects.byteLength + bedrockGreedyRepeats.byteLength
-            + (bedrockBlockAo?.byteLength || 0);
+            + (bedrockBlockAo?.byteLength || 0) + (indices?.byteLength || 0);
         terrainBuildDiagnostics.vertexBytes += emittedVertexBytes;
         stats.vertexBytes = Number(stats.vertexBytes || 0) + emittedVertexBytes;
         if (greedyVertexCount > 0) {
+            for (const material of materials) installGreedyAtlasMaterialSupport(material);
+        }
+        if (greedyVertexCount > 0 && !buffers.renderOnly) {
             geometry.userData.bedrockGreedyLightflow = {
                 mask: greedyMask,
                 localUvs: greedyLocalUvs,
                 faceSizes: greedyFaceSizes,
                 uvSizes: greedyUvSizes,
             };
-            for (const material of materials) installGreedyAtlasMaterialSupport(material);
         }
 
         geometry.computeBoundingBox();
@@ -15180,17 +15639,26 @@ const BedrockStructureStudioPlugin = (() => {
         mesh.userData.bedrockStructurePrebatched = true;
         mesh.userData.chunkId = chunkId;
         mesh.userData.bedrockChunkLayer = Number(records[0]?.layer || 0) === 1 ? 1 : 0;
-        mesh.userData.triangleOwners = triangleOwners;
-        mesh.userData.triangleResolvers = triangleResolvers;
-        mesh.userData.bedrockGreedyFaceCount = Math.floor(greedyVertexCount / 6);
+        if (records[0]) {
+            const record = records[0];
+            const category = terrainRecordDetail(record);
+            mesh.userData.bedrockTerrainDetail = terrainRecordChunkLayer(record) !== record.renderLayer
+                || (category !== 'partial' && category !== 'cross') ? category : '';
+        }
+        if (buffers.renderOnly) {
+            mesh.userData.bedrockTerrainRenderOnly = true;
+        } else {
+            mesh.userData.triangleOwners = triangleOwners;
+            mesh.userData.triangleResolvers = triangleResolvers;
+            mesh.userData.bedrockChunkRecords = records;
+        }
+        mesh.userData.bedrockGreedyFaceCount = Math.floor(greedyVertexCount / (indices ? 4 : 6));
         mesh.userData.bedrockFancyRendering = blockAoEnabled;
-        mesh.userData.bedrockChunkRecords = records;
         mesh.frustumCulled = true;
         mesh.castShadow = true;
         mesh.receiveShadow = true;
-        // Chunk vertices are already emitted in structure coordinates and the
-        // derived Outliner node is not transformable. Avoid recomputing an
-        // identity local matrix for every section on every viewport frame.
+        // The renderer uses the mesh origin as its sort point in Three r129.
+        mesh.position.set(...buffers.origin);
         mesh.matrixAutoUpdate = false;
         mesh.updateMatrix?.();
         if (options.registerFlipbooks !== false) {
@@ -15199,6 +15667,43 @@ const BedrockStructureStudioPlugin = (() => {
             }
         }
         return mesh;
+    }
+
+    // One six-bit exit mask per entering face. Combining separate openings
+    // on the same face deliberately keeps a superset of reachable geometry.
+    function terrainSectionConnectivity(region, size, halo, prototypes) {
+        const [sx, sy, sz] = size, plane = sy * sz;
+        const cells = new Uint8Array(sx * plane);
+        const solid = (layer, index) => prototypes[region.layers[layer][index]]?.opaqueFull === true;
+        const row = region.size[2], slab = region.size[1] * row;
+        for (let x = 0, i = 0; x < sx; x++) for (let y = 0; y < sy; y++) for (let z = 0; z < sz; z++, i++) {
+            const source = (x + halo) * slab + (y + halo) * row + z + halo;
+            cells[i] = solid(0, source) || solid(1, source) ? 1 : 0;
+        }
+        const exits = new Uint8Array(6);
+        const stack = new Uint32Array(cells.length);
+        const enqueue = (index, top) => {
+            if (cells[index]) return top;
+            cells[index] = 1;
+            stack[top] = index;
+            return top + 1;
+        };
+        for (let start = 0; start < cells.length; start++) {
+            let top = enqueue(start, 0), faces = 0;
+            while (top) {
+                const index = stack[--top];
+                const x = Math.floor(index / plane), y = Math.floor(index % plane / sz), z = index % sz;
+                if (x) top = enqueue(index - plane, top); else faces |= 1;
+                if (x + 1 < sx) top = enqueue(index + plane, top); else faces |= 2;
+                if (y) top = enqueue(index - sz, top); else faces |= 4;
+                if (y + 1 < sy) top = enqueue(index + sz, top); else faces |= 8;
+                if (z) top = enqueue(index - 1, top); else faces |= 16;
+                if (z + 1 < sz) top = enqueue(index + 1, top); else faces |= 32;
+            }
+            for (let face = 0; face < 6; face++) if (faces & (1 << face)) exits[face] |= faces;
+            if (faces === 63) return exits;
+        }
+        return exits;
     }
 
     function createTerrainWorldSection(world, minimum, size, fallbackMaterial, options = {}) {
@@ -15211,8 +15716,8 @@ const BedrockStructureStudioPlugin = (() => {
             const record = {block: block.name, shape};
             return {element, shape, sourceStates: block.states || {}, paletteIndex: index,
                 leaves: bakedRecordIsLeaves(record),
-                connected: !!liquidFamily(block.name) || /chest$|(?:^|_)door$/.test(block.name) || ['fence', 'wall', 'pane', 'trip_wire', 'rail'].includes(blockFamily(block.name)),
-                opaqueFull: bakedRecordIsCanonicalFullCube(record) && !(shape.quads?.length) && !bakedRecordIsLeaves(record) && bakedBlockCanOccludeNeighbor(record)};
+                connected: blockDerivesRenderStates(block.name),
+                opaqueFull: isOpaqueTerrainCube(record)};
         });
         const cached = new Array(volume * 2);
         const recordMap = {
@@ -15264,7 +15769,7 @@ const BedrockStructureStudioPlugin = (() => {
                 if (opaque(index) && opaque(index - 1) && opaque(index + 1) && opaque(index - sz) && opaque(index + sz)
                     && opaque(index - sz * sy) && opaque(index + sz * sy)) { buried++; continue; }
                 const record = recordMap.getCoordinates(region.minimum[0] + x, region.minimum[1] + y, region.minimum[2] + z, layer);
-                const key = layer + ',' + record.renderLayer;
+                const key = layer + ',' + terrainRecordChunkLayer(record);
                 if (!groups.has(key)) groups.set(key, []);
                 groups.get(key).push(record);
             }
@@ -15283,7 +15788,7 @@ const BedrockStructureStudioPlugin = (() => {
         try {
             for (const [key, records] of groups) {
                 const chunkStats = blockRenderStats();
-                const mesh = buildOptimizedChunk(records, recordMap, minimum.join(',') + ',' + key, fallbackMaterial, chunkStats, {...options, neighborhood: false});
+                const mesh = buildOptimizedChunk(records, recordMap, minimum.join(',') + ',' + key, fallbackMaterial, chunkStats, {...options, origin: minimum, neighborhood: false});
                 if (!mesh) continue;
                 mesh.userData.bedrockWorldPreview = true;
                 mesh.userData.bedrockRenderLayer = records[0].renderLayer;
@@ -15294,7 +15799,8 @@ const BedrockStructureStudioPlugin = (() => {
             for (const mesh of meshes) { unregisterGeometryFlipbookTargets(mesh); mesh.geometry.dispose(); }
             throw error;
         }
-        return {meshes, stats, prototypes};
+        const connectivity = options.connectivity ? terrainSectionConnectivity(region, size, halo, prototypes) : null;
+        return {meshes, stats, prototypes, connectivity};
     }
 
     function disposeTerrainWorldPreview() {
@@ -15303,18 +15809,333 @@ const BedrockStructureStudioPlugin = (() => {
         terrainWorldPreview = null;
         preview.cancelled = true;
         clearTimeout(preview.timer);
+        clearTimeout(preview.lodTimer);
         const engine = getShaderArchitectEngine();
         for (const mesh of preview.chunkMeshes) {
             restoreLightflowChunkMaterial(mesh, engine);
+            forgetTerrainDistanceDetails(mesh);
             unregisterGeometryFlipbookTargets(mesh);
             mesh.geometry.dispose(); mesh.removeFromParent();
         }
+        for (const roots of preview.renderTree.roots.values()) for (const root of roots.values()) {
+            for (const region of root.regions.values()) {
+                for (const mesh of region.lods.values()) mesh?.geometry.dispose();
+            }
+        }
+        for (const material of preview.lodMaterials.values()) material.dispose();
+        clearTerrainRenderTree(preview.renderTree);
         preview.root.removeFromParent(); preview.fallbackMaterial.dispose();
         preview.chunkMeshes.clear();
         preview.resolve?.({...preview.stats, complete: false, cancelled: true});
         invalidateLightflowChunkIntegrationCaches(engine);
         window.LightManagerMarkShadowsDirty?.({scene: true});
         return true;
+    }
+
+    function createTerrainVisibilityGraph(world, chunkSize) {
+        const step = [chunkSize, TERRAIN_SECTION_HEIGHT, chunkSize];
+        const size = world.size.map((value, axis) => Math.ceil(value / step[axis]));
+        return {step, size, origin: world.origin, sections: new Array(size[0] * size[1] * size[2])};
+    }
+
+    function terrainGraphSection(graph, x, y, z) {
+        const cx = Math.floor((x - graph.origin[0]) / graph.step[0]);
+        const cy = Math.floor((y - graph.origin[1]) / graph.step[1]);
+        const cz = Math.floor((z - graph.origin[2]) / graph.step[2]);
+        const [sx, sy, sz] = graph.size;
+        return cx < 0 || cy < 0 || cz < 0 || cx >= sx || cy >= sy || cz >= sz ? -1 : (cx * sy + cy) * sz + cz;
+    }
+
+    function visibleTerrainGraphSections(graph, seed) {
+        if (seed < 0 && graph.exterior) return graph.exterior;
+        if (graph.seed === seed && graph.visible) return graph.visible;
+        const [sx, sy, sz] = graph.size, plane = sy * sz;
+        const visible = new Uint8Array(graph.sections.length);
+        const visited = new Uint8Array(visible.length);
+        const queue = new Uint32Array(visible.length * 6);
+        let count = 0, outside = false;
+        const enter = (section, face) => {
+            if (visited[section] & (1 << face)) return;
+            visited[section] |= 1 << face;
+            // The adjoining wall can be visible even with no way through it.
+            visible[section] = 1;
+            if (graph.sections[section][face]) queue[count++] = section * 6 + face;
+        };
+        const propagate = (section, exits) => {
+            const x = Math.floor(section / plane), y = Math.floor(section % plane / sz), z = section % sz;
+            if (exits & 1) { if (x > 0) enter(section - plane, 1); else outside = true; }
+            if (exits & 2) { if (x + 1 < sx) enter(section + plane, 0); else outside = true; }
+            if (exits & 4) { if (y > 0) enter(section - sz, 3); else outside = true; }
+            if (exits & 8) { if (y + 1 < sy) enter(section + sz, 2); else outside = true; }
+            if (exits & 16) { if (z > 0) enter(section - 1, 5); else outside = true; }
+            if (exits & 32) { if (z + 1 < sz) enter(section + 1, 4); else outside = true; }
+        };
+        if (seed < 0) {
+            for (let y = 0; y < sy; y++) for (let z = 0; z < sz; z++) {
+                enter(y * sz + z, 0); enter((sx - 1) * plane + y * sz + z, 1);
+            }
+            for (let x = 0; x < sx; x++) for (let z = 0; z < sz; z++) {
+                enter(x * plane + z, 2); enter(x * plane + (sy - 1) * sz + z, 3);
+            }
+            for (let x = 0; x < sx; x++) for (let y = 0; y < sy; y++) {
+                enter(x * plane + y * sz, 4); enter(x * plane + y * sz + sz - 1, 5);
+            }
+        } else {
+            // The actual camera component could meet any of the six faces.
+            visible[seed] = 1;
+            propagate(seed, 63);
+        }
+        for (let head = 0; head < count; head++) {
+            const entry = queue[head], section = Math.floor(entry / 6);
+            propagate(section, graph.sections[section][entry % 6]);
+        }
+        if (seed < 0) graph.exterior = visible;
+        else {
+            // A route out of the world can re-enter along any external face.
+            if (outside) {
+                const exterior = visibleTerrainGraphSections(graph, -1);
+                for (let i = 0; i < visible.length; i++) visible[i] |= exterior[i];
+            }
+            graph.seed = seed;
+            graph.visible = visible;
+        }
+        return visible;
+    }
+
+    function createTerrainRenderTree(step, origin = [0, 0, 0]) {
+        return {step, origin, roots: new Map(), meshRegions: new WeakMap()};
+    }
+
+    function terrainRegionCoordinates(tree, minimum) {
+        return minimum.map((value, axis) => Math.floor((value - tree.origin[axis]) / tree.step[axis]));
+    }
+
+    function terrainRegionNode(parent) {
+        const group = new THREE.Group();
+        group.matrixAutoUpdate = false;
+        group.name = 'Terrain Region';
+        group.userData.bedrockTerrainCullGroup = true;
+        group.updateMatrixWorld = updateTerrainRegionMatrixWorld;
+        parent.add(group);
+        return {group, bounds: new THREE.Box3(), worldBounds: new THREE.Box3()};
+    }
+
+    function updateTerrainRegionMatrixWorld(force) {
+        // Three r129 updates matrices before projectObject checks visibility.
+        // Explicit updateWorldMatrix calls for picking and exports still work.
+        if (this.visible) THREE.Group.prototype.updateMatrixWorld.call(this, force);
+    }
+
+    function attachTerrainRenderRegion(tree, parent, mesh, minimum) {
+        let roots = tree.roots.get(parent);
+        if (!roots) tree.roots.set(parent, roots = new Map());
+        const coords = terrainRegionCoordinates(tree, minimum);
+        const rootKey = coords.map(value => Math.floor(value / 4)).join(',');
+        let root = roots.get(rootKey);
+        if (!root) {
+            root = terrainRegionNode(parent);
+            root.regions = new Map();
+            roots.set(rootKey, root);
+        }
+        const key = coords.join(',');
+        let region = root.regions.get(key);
+        if (!region) {
+            region = terrainRegionNode(root.group);
+            Object.assign(region, {root, parent, key, coords, detailMeshes: new Set(), lods: new Map(), lod: 0});
+            root.regions.set(key, region);
+        }
+        region.detailMeshes.add(mesh);
+        region.visibilityState = null;
+        region.group.add(mesh);
+        tree.meshRegions.set(mesh, region);
+        const bounds = mesh.geometry.boundingBox.clone().applyMatrix4(mesh.matrix);
+        region.bounds.union(bounds);
+        root.bounds.union(bounds);
+        return region;
+    }
+
+    function detachTerrainRenderRegion(tree, mesh) {
+        const region = tree?.meshRegions.get(mesh);
+        if (!region) return;
+        const {root, parent, key} = region;
+        tree.meshRegions.delete(mesh);
+        region.detailMeshes.delete(mesh);
+        region.visibilityState = null;
+        mesh.removeFromParent();
+        if (!region.detailMeshes.size) {
+            region.group.removeFromParent();
+            root.regions.delete(key);
+        } else {
+            const bounds = new THREE.Box3();
+            region.bounds.makeEmpty();
+            for (const child of region.detailMeshes) region.bounds.union(bounds.copy(child.geometry.boundingBox).applyMatrix4(child.matrix));
+        }
+        if (!root.regions.size) {
+            root.group.removeFromParent();
+            const roots = tree.roots.get(parent);
+            for (const [key, entry] of roots) if (entry === root) roots.delete(key);
+            if (!roots.size) tree.roots.delete(parent);
+        } else {
+            root.bounds.makeEmpty();
+            for (const child of root.regions.values()) root.bounds.union(child.bounds);
+        }
+    }
+
+    function clearTerrainRenderTree(tree) {
+        if (!tree) return;
+        for (const roots of tree.roots.values()) for (const root of roots.values()) root.group.removeFromParent();
+        tree.roots.clear();
+    }
+
+    const TERRAIN_LOD_FACES = [
+        ['west', -1, 0, 0, 202], ['east', 1, 0, 0, 202],
+        ['down', 0, -1, 0, 160], ['up', 0, 1, 0, 255],
+        ['north', 0, 0, -1, 221], ['south', 0, 0, 1, 221],
+    ];
+
+    function downsampleTerrainRegion(source, prototypes, step) {
+        const [sx, sy, sz] = source.size;
+        const size = source.size.map(value => Math.ceil(value / step));
+        const cells = new Int32Array(size[0] * size[1] * size[2]).fill(-1);
+        const counts = new Uint32Array(prototypes.length);
+        const touched = new Uint32Array(Math.min(step ** 3 * 2, counts.length));
+        const [primary, secondary] = source.layers;
+        const solid = new Int32Array(primary.length);
+        const slab = sy * sz, surfaceWeight = step ** 3 + 1;
+        for (let index = 0; index < solid.length; index++) {
+            const a = primary[index], b = secondary[index];
+            solid[index] = prototypes[a]?.opaqueFull ? a : prototypes[b]?.opaqueFull ? b : -1;
+        }
+        for (let x = 0, cell = 0; x < sx; x += step) {
+            for (let y = 0; y < sy; y += step) for (let z = 0; z < sz; z += step, cell++) {
+                let count = 0, winner = -1, most = 0;
+                for (let dx = x; dx < Math.min(sx, x + step); dx++) {
+                    for (let dy = y; dy < Math.min(sy, y + step); dy++) {
+                        const base = sz * (dy + sy * dx);
+                        for (let dz = z; dz < Math.min(sz, z + step); dz++) {
+                            const index = base + dz;
+                            const id = solid[index];
+                            if (id < 0) continue;
+                            if (!counts[id]) touched[count++] = id;
+                            // Choose the dominant exposed material when there
+                            // is a surface. Interior cells break ties. Edges of
+                            // this read are unknown, so don't count them as air.
+                            const exposed = (dx > 0 && solid[index - slab] < 0)
+                                || (dx + 1 < sx && solid[index + slab] < 0)
+                                || (dy > 0 && solid[index - sz] < 0)
+                                || (dy + 1 < sy && solid[index + sz] < 0)
+                                || (dz > 0 && solid[index - 1] < 0)
+                                || (dz + 1 < sz && solid[index + 1] < 0);
+                            counts[id] += exposed ? surfaceWeight + 1 : 1;
+                            if (counts[id] > most || (counts[id] === most && id < winner)) {
+                                most = counts[id];
+                                winner = id;
+                            }
+                        }
+                    }
+                }
+                cells[cell] = winner;
+                for (let i = 0; i < count; i++) counts[touched[i]] = 0;
+            }
+        }
+        return {size, cells};
+    }
+
+    function buildTerrainLod(source, prototypes, step, fallbackMaterial, materialCache, byteLimit) {
+        const coarse = downsampleTerrainRegion(source, prototypes, step);
+        const [sx, sy, sz] = coarse.size;
+        const buffers = new Map();
+        const scratch = quadScratch;
+        const tileBox = new Float64Array(6);
+        const samplePosition = [0, 0, 0];
+        const stride = step * BLOCK_SIZE;
+        for (let x = 0, cell = 0; x < sx; x++) for (let y = 0; y < sy; y++) for (let z = 0; z < sz; z++, cell++) {
+            const prototype = prototypes[coarse.cells[cell]];
+            if (!prototype) continue;
+            tileBox[0] = x * stride; tileBox[3] = Math.min(tileBox[0] + stride, source.size[0] * BLOCK_SIZE);
+            tileBox[1] = y * stride; tileBox[4] = Math.min(tileBox[1] + stride, source.size[1] * BLOCK_SIZE);
+            tileBox[2] = z * stride; tileBox[5] = Math.min(tileBox[2] + stride, source.size[2] * BLOCK_SIZE);
+            samplePosition[0] = source.minimum[0] + x * step;
+            samplePosition[1] = source.minimum[1] + y * step;
+            samplePosition[2] = source.minimum[2] + z * step;
+            for (const [face, dx, dy, dz, shade] of TERRAIN_LOD_FACES) {
+                const nx = x + dx, ny = y + dy, nz = z + dz;
+                // Keep the perimeter closed against a neighbor at a different resolution.
+                if (nx >= 0 && nx < sx && ny >= 0 && ny < sy && nz >= 0 && nz < sz
+                    && coarse.cells[nz + sz * (ny + sy * nx)] >= 0) continue;
+                const info = faceTextureMaterial(prototype.element, face, fallbackMaterial, prototype.sourceStates, samplePosition);
+                let buffer = buffers.get(info.material);
+                if (!buffer) {
+                    buffer = {
+                        positions: new Float32Builder(384, Int16Array),
+                        normals: new Float32Builder(384, Int8Array),
+                        uvs: new Float32Builder(256),
+                        colors: new Uint8Builder(384),
+                    };
+                    buffers.set(info.material, buffer);
+                }
+                writeFaceRect(scratch.positions, face, 0, 0, 0, BLOCK_SIZE, BLOCK_SIZE);
+                writeFaceUvs(scratch, face, info, false);
+                const rect = faceRect(tileBox, face);
+                writeFaceRect(scratch.positions, face, facePlane(tileBox, face), ...rect);
+                const normal = SHAPE_FACE_INFO[face].normal;
+                // These axis-aligned Bedrock face layouts all have inward winding.
+                for (let i = 0; i < 4; i++) {
+                    const corner = (4 - i) & 3;
+                    buffer.positions.push(...scratch.positions[corner]);
+                    buffer.normals.push(normal[0] * 127, normal[1] * 127, normal[2] * 127);
+                    buffer.uvs.push(...scratch.uvs[corner]);
+                    buffer.colors.push(shade, shade, shade);
+                }
+            }
+        }
+        let vertexCount = 0;
+        for (const buffer of buffers.values()) vertexCount += buffer.positions.length / 3;
+        if (!vertexCount) return null;
+        const IndexType = vertexCount >= 65536 ? Uint32Array : Uint16Array;
+        const bytes = vertexCount * (20 + 1.5 * IndexType.BYTES_PER_ELEMENT);
+        if (bytes > byteLimit) return null;
+        const geometry = new THREE.BufferGeometry(), materials = [];
+        const indices = new IndexType(vertexCount * 1.5);
+        const positions = new Int16Array(vertexCount * 3), normals = new Int8Array(vertexCount * 3);
+        const uvs = new Float32Array(vertexCount * 2), colors = new Uint8Array(vertexCount * 3);
+        let vertexStart = 0, indexStart = 0;
+        for (const [original, buffer] of buffers) {
+            let material = materialCache.get(original);
+            if (!material) {
+                material = new THREE.MeshBasicMaterial({
+                    color: original.color, map: original.map, alphaTest: original.alphaTest, vertexColors: true, fog: true,
+                });
+                materialCache.set(original, material);
+            }
+            const count = buffer.positions.length / 3;
+            buffer.positions.copyTo(positions, vertexStart * 3);
+            buffer.normals.copyTo(normals, vertexStart * 3);
+            buffer.uvs.copyTo(uvs, vertexStart * 2);
+            buffer.colors.copyTo(colors, vertexStart * 3);
+            geometry.addGroup(indexStart, count * 1.5, materials.length);
+            for (let i = vertexStart; i < vertexStart + count; i += 4) {
+                for (const corner of QUAD_INDEX_ORDER) indices[indexStart++] = i + corner;
+            }
+            vertexStart += count;
+            materials.push(material);
+        }
+        geometry.setIndex(new THREE.BufferAttribute(indices, 1));
+        geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+        geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3, true));
+        geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+        geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3, true));
+        geometry.computeBoundingBox();
+        geometry.computeBoundingSphere();
+        const mesh = new THREE.Mesh(geometry, materials.length === 1 ? materials[0] : materials);
+        mesh.name = `Terrain LOD ${step}`;
+        mesh.position.set(source.minimum[0] * BLOCK_SIZE, source.minimum[1] * BLOCK_SIZE, source.minimum[2] * BLOCK_SIZE);
+        mesh.matrixAutoUpdate = false;
+        mesh.updateMatrix();
+        mesh.visible = false;
+        mesh.userData.bedrockTerrainRenderOnly = true;
+        mesh.userData.bedrockWorldPreview = true;
+        return {mesh, bytes};
     }
 
     function previewTerrainWorld(world, options = {}) {
@@ -15331,6 +16152,12 @@ const BedrockStructureStudioPlugin = (() => {
         Canvas.scene.add(root);
         const preview = {root, fallbackMaterial, project: Project, sourceWorld: world, sourceOptions: {...options},
             description: world.describe(), geometryLimit: geometryMiB * 1048576,
+            renderTree: createTerrainRenderTree([chunkSize * Math.floor(64 / chunkSize), 64, chunkSize * Math.floor(64 / chunkSize)], world.origin),
+            visibilityGraph: options.caveCulling === false ? null : createTerrainVisibilityGraph(world, chunkSize),
+            lodRadius: options.voxelLod === false || (options.voxelLod !== true && sectionCount < 256)
+                ? Infinity : Math.max(16, Number(options.nearDetailRadius) || 96) * BLOCK_SIZE,
+            lodMaterials: new Map(), lodRequests: new Map(), lodTimer: null,
+            shadowDistance: Math.max(0, Number(options.shadowDistance ?? 128)) * BLOCK_SIZE,
             chunkMeshes: new Set(), cancelled: false,
             stats: {complete: false, plannedSections: 0, builtSections: 0, occupied: 0, buried: 0, chunks: 0, vertexBytes: 0}, timer: null};
         terrainWorldPreview = preview;
@@ -15357,31 +16184,32 @@ const BedrockStructureStudioPlugin = (() => {
                     do {
                         const entry = queue.pop();
                         if (!entry) break;
-                        const section = createTerrainWorldSection(world, entry.minimum, entry.size, fallbackMaterial, {...options, prototypes});
+                        const graph = preview.visibilityGraph;
+                        const section = createTerrainWorldSection(world, entry.minimum, entry.size, fallbackMaterial,
+                            {...options, prototypes, renderOnly: true, connectivity: !!graph});
                         prototypes = section.prototypes;
-                        for (const mesh of section.meshes) { preview.chunkMeshes.add(mesh); root.add(mesh); }
+                        const graphIndex = graph ? terrainGraphSection(graph, ...entry.minimum) : -1;
+                        if (graph) graph.sections[graphIndex] = section.connectivity;
+                        const nativeMaterial = terrainNativePreviewMaterial(Project.view_mode);
+                        for (const mesh of section.meshes) {
+                            mesh.userData.bedrockVisibilitySection = graphIndex;
+                            applyTerrainNativePreviewMode(mesh, nativeMaterial);
+                            preview.chunkMeshes.add(mesh);
+                            attachTerrainRenderRegion(preview.renderTree, root, mesh, entry.minimum);
+                        }
                         mergeChunkRenderStats(preview.stats, section.stats);
                         preview.stats.chunks += section.meshes.length;
                         preview.stats.occupied += section.stats.occupied; preview.stats.buried += section.stats.buried;
                         preview.stats.builtSections++;
-                        // Include attributes and retained greedy mappings, not just
-                        // the base position/normal/UV byte counter.
-                        let bytes = 0;
-                        for (const mesh of section.meshes) {
-                            const arrays = new Set(Object.values(mesh.geometry.attributes).map(a => a.array));
-                            for (const a of Object.values(mesh.geometry.userData?.bedrockGreedyLightflow || {})) if (ArrayBuffer.isView(a)) arrays.add(a);
-                            for (const array of arrays) bytes += array.byteLength;
-                            preview.stats.baseVertexCount = (preview.stats.baseVertexCount || 0) + mesh.geometry.attributes.position.count;
-                        }
-                        preview.stats.retainedGeometryBytes = (preview.stats.retainedGeometryBytes || 0) + bytes;
-                        // Prepared Lightflow streams add substantially more data
-                        // than the native atlas mesh. Preflight with a conservative
-                        // allowance before a later view-mode switch allocates them.
-                        preview.stats.estimatedDecoratedBytes = preview.stats.retainedGeometryBytes + preview.stats.baseVertexCount * 256;
+                        preview.stats.baseVertexCount = (preview.stats.baseVertexCount || 0) + section.meshes.reduce(
+                            (count, mesh) => count + mesh.geometry.attributes.position.count, 0);
+                        preview.stats.retainedGeometryBytes = preview.stats.vertexBytes;
                         if (preview.stats.retainedGeometryBytes > limit) throw new RangeError('World preview geometry budget exceeded; use a smaller region or a larger explicit maxGeometryMiB.');
                     } while (queue.length && performance.now() - tick < 6);
                     preview.stats.maxBatchMs = Math.max(preview.stats.maxBatchMs || 0, performance.now() - tick);
                     if (!queue.length || performance.now() - (preview.lastPaint || 0) > 100) {
+                        syncTerrainRenderTrees();
+                        syncTerrainDistanceDetails();
                         preview.lastPaint = performance.now();
                         invalidateLightflowChunkIntegrationCaches(getShaderArchitectEngine(), {connectedClip: false});
                         window.LightManagerMarkShadowsDirty?.({scene: true});
@@ -15390,15 +16218,11 @@ const BedrockStructureStudioPlugin = (() => {
                     if (queue.length) preview.timer = setTimeout(pump, 0);
                     else {
                         preview.stats.complete = true;
-                        syncLightflowRenderBridge();
-                        let decoratedBytes = 0;
-                        for (const mesh of preview.chunkMeshes) {
-                            const arrays = new Set(Object.values(mesh.geometry.attributes).map(a => a.array));
-                            for (const a of Object.values(mesh.geometry.userData?.bedrockGreedyLightflow || {})) if (ArrayBuffer.isView(a)) arrays.add(a);
-                            for (const array of arrays) decoratedBytes += array.byteLength;
-                        }
-                        preview.stats.decoratedGeometryBytes = decoratedBytes;
-                        if (decoratedBytes > limit) throw new RangeError('Decorated world preview exceeds the geometry budget.');
+                        preview.prototypes = prototypes;
+                        preview.stats.bridgeState = 'native_indexed';
+                        preview.stats.estimatedDecoratedBytes = preview.stats.retainedGeometryBytes;
+                        preview.stats.decoratedGeometryBytes = preview.stats.retainedGeometryBytes;
+                        syncTerrainRenderTrees();
                         preview.stats.buildMs = performance.now() - started;
                         preview.stats.source = world.diagnostics();
                         preview.resolve = null; resolve({...preview.stats});
@@ -15411,8 +16235,62 @@ const BedrockStructureStudioPlugin = (() => {
         });
     }
 
+    function blockDerivesRenderStates(block) {
+        const name = bareBlockName(block);
+        return !!liquidFamily(name) || isRedstoneDust(name) || /^(?:bed|grass_block|grass)$/.test(name)
+            || /chest$|(?:^|_)door$/.test(name)
+            || ['fence', 'wall', 'pane', 'trip_wire', 'rail'].includes(blockFamily(block));
+    }
+
+    function isOpaqueTerrainCube(record) {
+        return bakedRecordIsCanonicalFullCube(record) && !record.shape.quads?.length
+            && !bakedRecordIsLeaves(record) && bakedBlockCanOccludeNeighbor(record);
+    }
+
+    function prepareOptimizedRecordPrototype(record, prototypes) {
+        const json = record.element.mcstructure_states_json || '{}';
+        const key = record.block + '\0' + record.shapeOverride + '\0' + json;
+        let prototype = prototypes.get(key);
+        if (!prototype) {
+            const states = cachedParsedBlockStates(record.element);
+            const connected = blockDerivesRenderStates(record.block);
+            const shape = connected ? null : resolveBlockShape(record.block, states, record.shapeOverride);
+            prototype = {states, connected, shape, opaqueFull: !!shape && isOpaqueTerrainCube({block: record.block, shape})};
+            prototypes.set(key, prototype);
+        }
+        delete record._bedrockCanOccludeNeighbor;
+        record.sourceStates = prototype.states;
+        record.renderStates = prototype.states;
+        record.opaqueFull = prototype.opaqueFull;
+        record.shape = prototype.shape;
+        return prototype.connected;
+    }
+
+    function prepareConnectedOptimizedRecord(record, recordMap) {
+        record.renderStates = deriveConnectedBlockStates(record, recordMap, record.sourceStates);
+        const cacheKey = blockShapeCacheKey(record.block, record.renderStates, record.shapeOverride);
+        if (!shapeCache.has(cacheKey)) {
+            shapeCache.set(cacheKey, resolveBlockShape(record.block, record.renderStates, record.shapeOverride));
+        }
+        record.shape = shapeCache.get(cacheKey);
+    }
+
+    function optimizedRecordIsBuried(record, recordMap) {
+        if (!record.opaqueFull) return false;
+        const [x, y, z] = record.position;
+        const layer = record.layer;
+        return spatialRecordGet(recordMap, x - 1, y, z, layer)?.opaqueFull
+            && spatialRecordGet(recordMap, x + 1, y, z, layer)?.opaqueFull
+            && spatialRecordGet(recordMap, x, y - 1, z, layer)?.opaqueFull
+            && spatialRecordGet(recordMap, x, y + 1, z, layer)?.opaqueFull
+            && spatialRecordGet(recordMap, x, y, z - 1, layer)?.opaqueFull
+            && spatialRecordGet(recordMap, x, y, z + 1, layer)?.opaqueFull;
+    }
+
     function collectOptimizedRecords() {
         const records = [];
+        const prototypes = new Map();
+        const connectedRecords = [];
         const recordMap = new Map();
         recordMap.bedrockPackedSpatialKeys = true;
         const stack = ensureTerrainLayers(Project);
@@ -15436,9 +16314,9 @@ const BedrockStructureStudioPlugin = (() => {
                 block: element.mcstructure_block || 'minecraft:stone',
                 layer,
                 position,
-                sourceStates: cachedParsedBlockStates(element),
                 shapeOverride: element.mcstructure_shape_override || 'auto',
             };
+            if (prepareOptimizedRecordPrototype(record, prototypes)) connectedRecords.push(record);
             record.optimizedIndex = records.length;
             records.push(record);
             spatialRecordSet(recordMap, record);
@@ -15447,14 +16325,7 @@ const BedrockStructureStudioPlugin = (() => {
                 gridMaximum[axis] = Math.max(gridMaximum[axis], position[axis] + 1);
             }
         }
-        for (const record of records) {
-            record.renderStates = deriveConnectedBlockStates(record, recordMap, record.sourceStates);
-            const cacheKey = blockShapeCacheKey(record.block, record.renderStates, record.shapeOverride);
-            if (!shapeCache.has(cacheKey)) {
-                shapeCache.set(cacheKey, resolveBlockShape(record.block, record.renderStates, record.shapeOverride));
-            }
-            record.shape = shapeCache.get(cacheKey);
-        }
+        for (const record of connectedRecords) prepareConnectedOptimizedRecord(record, recordMap);
         resolveBakedLeafModes(records, recordMap);
         recordMap.bedrockGridBounds = records.length
             ? {minimum: gridMinimum, maximum: gridMaximum}
@@ -15510,13 +16381,24 @@ const BedrockStructureStudioPlugin = (() => {
             if (hint?.section && stack) {
                 const [cx, cy, cz] = hint.section;
                 const add = (position, layer) => affected.set(spatialRecordKey(...position, layer), {position, layer});
-                for (let layer = 0; layer < 2; layer++) for (const renderLayer of Object.keys(RENDER_LAYER_DEFINITIONS)) {
+                for (let layer = 0; layer < 2; layer++) for (const renderLayer of TERRAIN_CHUNK_LAYERS) {
                     for (const old of preview.sectionRecords.get(`${cx},${cy},${cz},${layer},${renderLayer}`) || []) add(old.position, old.layer);
                 }
                 const minimum = [cx * chunkSize, cy * TERRAIN_SECTION_HEIGHT, cz * chunkSize];
                 const maximum = [minimum[0] + chunkSize - 1, minimum[1] + TERRAIN_SECTION_HEIGHT - 1, minimum[2] + chunkSize - 1];
+                const haloMin = minimum.map(value => value - 1), haloMax = maximum.map(value => value + 1);
+                for (let x = haloMin[0]; x <= haloMax[0]; x++) for (let y = haloMin[1]; y <= haloMax[1]; y++) {
+                    for (let z = haloMin[2]; z <= haloMax[2]; z++) {
+                        if (x >= minimum[0] && x <= maximum[0] && y >= minimum[1] && y <= maximum[1]
+                            && z >= minimum[2] && z <= maximum[2]) continue;
+                        for (let layer = 0; layer < 2; layer++) {
+                            const old = spatialRecordGet(preview.recordMap, x, y, z, layer);
+                            if (old) add(old.position, layer);
+                        }
+                    }
+                }
                 for (const layer of stack.layers) if (layer.visible) {
-                    layer.runtime.byKey.visitBox(minimum, maximum, record => add(record.mcstructure_grid_position, record.mcstructure_layer));
+                    layer.runtime.byKey.visitBox(haloMin, haloMax, record => add(record.mcstructure_grid_position, record.mcstructure_layer));
                 }
                 continue;
             }
@@ -15548,7 +16430,6 @@ const BedrockStructureStudioPlugin = (() => {
                     block: element.mcstructure_block || 'minecraft:stone',
                     layer,
                     position: position.slice(),
-                    sourceStates: cachedParsedBlockStates(element),
                     shapeOverride: element.mcstructure_shape_override || 'auto',
                     optimizedIndex: preview.records.length,
                 };
@@ -15570,21 +16451,20 @@ const BedrockStructureStudioPlugin = (() => {
             } else {
                 if (record.sectionKey) preview.sectionRecords?.get(record.sectionKey)?.delete(record);
                 record.block = element.mcstructure_block || 'minecraft:stone';
-                record.sourceStates = cachedParsedBlockStates(element);
                 record.shapeOverride = element.mcstructure_shape_override || 'auto';
             }
         }
 
         const affectedRecords = [];
+        const staticPrototypes = new Map();
+        const connectedRecords = [];
         for (const {position, layer} of affected.values()) {
             const record = spatialRecordGet(preview.recordMap, position[0], position[1], position[2], layer);
             if (!record) continue;
-            record.renderStates = deriveConnectedBlockStates(record, preview.recordMap, record.sourceStates);
-            const cacheKey = blockShapeCacheKey(record.block, record.renderStates, record.shapeOverride);
-            if (!shapeCache.has(cacheKey)) shapeCache.set(cacheKey, resolveBlockShape(record.block, record.renderStates, record.shapeOverride));
-            record.shape = shapeCache.get(cacheKey);
+            if (prepareOptimizedRecordPrototype(record, staticPrototypes)) connectedRecords.push(record);
             affectedRecords.push(record);
         }
+        for (const record of connectedRecords) prepareConnectedOptimizedRecord(record, preview.recordMap);
 
         // Every affected surviving record was already represented in blockLayers
         // before this local refresh. Remove that previous contribution once, then
@@ -15599,7 +16479,7 @@ const BedrockStructureStudioPlugin = (() => {
 
         const changedLeafModes = resolveBakedLeafModes(affectedRecords, preview.recordMap);
         if (changedLeafModes.length) {
-            const renderLayers = Object.keys(RENDER_LAYER_DEFINITIONS);
+            const renderLayers = TERRAIN_CHUNK_LAYERS;
             for (const changed of changedLeafModes) {
                 for (const face of SHAPE_FACE_NAMES) {
                     const neighbor = getNeighborRecord(preview.recordMap, changed, face);
@@ -15614,7 +16494,7 @@ const BedrockStructureStudioPlugin = (() => {
         for (const record of affectedRecords) {
             record.renderLayer = classifyBakedRenderLayer(record);
             preview.stats.blockLayers[record.renderLayer] = (preview.stats.blockLayers[record.renderLayer] || 0) + 1;
-            record.sectionKey = chunkKey(record.position, record.layer, chunkSize, record.renderLayer);
+            record.sectionKey = chunkKey(record.position, record.layer, chunkSize, terrainRecordChunkLayer(record));
             if (!preview.sectionRecords.has(record.sectionKey)) preview.sectionRecords.set(record.sectionKey, new Set());
             preview.sectionRecords.get(record.sectionKey).add(record);
             dirtyKeys.add(record.sectionKey);
@@ -15668,6 +16548,7 @@ const BedrockStructureStudioPlugin = (() => {
 
     function disposeOptimizedPreview(options = {}) {
         optimizedBuildGeneration++;
+        cancelLightflowChunkBatch();
         if (optimizedRebuildTimer) {
             clearTimeout(optimizedRebuildTimer);
             optimizedRebuildTimer = null;
@@ -15708,6 +16589,7 @@ const BedrockStructureStudioPlugin = (() => {
             ? Array.from(optimizedPreview.chunkMeshes)
             : collectBridgeChunkMeshes();
         const remainingMeshes = new Set(chunkMeshes);
+        for (const mesh of remainingMeshes) forgetTerrainDistanceDetails(mesh);
         for (const element of Array.from(optimizedPreview.chunkElements || [])) {
             const mesh = element?._bedrockProject?.nodes_3d?.[element.uuid] || element?.mesh;
             if (mesh) remainingMeshes.delete(mesh);
@@ -15722,6 +16604,7 @@ const BedrockStructureStudioPlugin = (() => {
         }
         optimizedPreview.chunkMeshes?.clear?.();
         optimizedPreview.chunkMeshByKey?.clear?.();
+        clearTerrainRenderTree(optimizedPreview.renderTree);
         if (optimizedPreview.ownsRoot) optimizedPreview.root?.removeFromParent?.();
         else if (optimizedPreview.root?.userData) delete optimizedPreview.root.userData.bedrockStructureOptimizedRoot;
         if (optimizedPreview.fallbackMaterial?.dispose) optimizedPreview.fallbackMaterial.dispose();
@@ -15736,8 +16619,8 @@ const BedrockStructureStudioPlugin = (() => {
     // Standalone behavior keeps the atlas-backed Basic materials. With Shader
     // Architect present, Textured uses its Classic recipe (with a private
     // Minecraft-style block-AO variant for Fancy structure chunks) and Lightflow uses
-    // the full selected recipe; solid/wireframe/other native modes remain under
-    // Blockbench control. applyToMesh consumes every atlas/diffuse source slot,
+    // the full selected recipe. The other view modes use Blockbench's helper
+    // materials. applyToMesh consumes every atlas/diffuse source slot,
     // including transparency and sidedness, and restoration is symmetric when
     // leaving those managed modes. BedrockBlockElement remains a legacy migration
     // compatibility type. Normal structure rendering flows exclusively through
@@ -15747,7 +16630,33 @@ const BedrockStructureStudioPlugin = (() => {
     let lightflowBridgeActive = false;
     let lightflowBridgeTimer = null;
     const lightflowChunkProxies = new WeakMap();
+    const terrainNativePreviewSources = new WeakMap();
     let structureFancyClassicMaterialCache = null;
+
+    function terrainNativePreviewMaterial(mode) {
+        switch (mode) {
+            case 'solid': return Canvas.monochromaticSolidMaterial;
+            case 'colored_solid': return Canvas.getSolidColorMaterial?.(0);
+            case 'wireframe': return Canvas.wireframeMaterial;
+            case 'normal': return Canvas.normalHelperMaterial;
+            case 'uv': return Canvas.uvHelperMaterial;
+            default: return null;
+        }
+    }
+
+    function applyTerrainNativePreviewMode(mesh, material) {
+        const source = terrainNativePreviewSources.get(mesh);
+        if (material) {
+            if (!source) terrainNativePreviewSources.set(mesh, mesh.material);
+            if (mesh.material === material) return false;
+            mesh.material = material;
+            return true;
+        }
+        if (!source) return false;
+        mesh.material = source;
+        terrainNativePreviewSources.delete(mesh);
+        return true;
+    }
 
     function getShaderArchitectEngine() {
         if (typeof window === 'undefined') return null;
@@ -15936,7 +16845,9 @@ const BedrockStructureStudioPlugin = (() => {
         if (!mesh?.userData) return false;
         mesh.userData.saConnectedClipLogicalVisible = mesh.userData.bedrockManualVisible !== false;
         const nextVisible = mesh.userData.saConnectedClipLogicalVisible
-            && mesh.userData.bedrockDistanceCulled !== true;
+            && mesh.userData.bedrockDistanceCulled !== true
+            && mesh.userData.bedrockRegionHidden !== true
+            && mesh.userData.bedrockDetailHidden !== true;
         const changed = mesh.visible !== nextVisible;
         mesh.visible = nextVisible;
         return changed;
@@ -15971,6 +16882,181 @@ const BedrockStructureStudioPlugin = (() => {
         };
     }
 
+    function queueTerrainLod(preview, region, step) {
+        preview.lodRequests.set(region, step);
+        preview.stats.lodPending = preview.lodRequests.size;
+        if (preview.lodTimer) return;
+        const pump = () => {
+            preview.lodTimer = null;
+            if (terrainWorldPreview !== preview || Project !== preview.project) return;
+            const start = performance.now();
+            try {
+                do {
+                    const next = preview.lodRequests.entries().next().value;
+                    if (!next) break;
+                    const [region, step] = next;
+                    preview.lodRequests.delete(region);
+                    if (!region.group.visible || !region.root.group.visible) continue;
+                    const world = preview.sourceWorld, tree = preview.renderTree;
+                    const minimum = region.coords.map((value, axis) => tree.origin[axis] + value * tree.step[axis]);
+                    const size = minimum.map((value, axis) => Math.min(tree.step[axis], world.maximum[axis] - value));
+                    const remaining = preview.geometryLimit - preview.stats.retainedGeometryBytes - (preview.stats.lodBytes || 0);
+                    const result = remaining > 0 && buildTerrainLod(world.readRegion(minimum, size), preview.prototypes, step,
+                        preview.fallbackMaterial, preview.lodMaterials, remaining);
+                    region.lods.set(step, result ? result.mesh : null);
+                    if (!result) continue;
+                    region.group.add(result.mesh);
+                    const box = result.mesh.geometry.boundingBox.clone().applyMatrix4(result.mesh.matrix);
+                    region.bounds.union(box);
+                    region.root.bounds.union(box);
+                    preview.stats.lodBytes = (preview.stats.lodBytes || 0) + result.bytes;
+                    preview.stats.lodMeshes = (preview.stats.lodMeshes || 0) + 1;
+                } while (preview.lodRequests.size && performance.now() - start < 6);
+            } catch (error) {
+                preview.lodRadius = Infinity;
+                preview.lodRequests.clear();
+                warnOnce('terrain LOD', error);
+            }
+            preview.stats.lodPending = preview.lodRequests.size;
+            scheduleOptimizedChunkVisibilitySync();
+            if (preview.lodRequests.size) preview.lodTimer = setTimeout(pump, 0);
+        };
+        preview.lodTimer = setTimeout(pump, 0);
+    }
+
+    function terrainCullViews() {
+        if (terrainDetailStudioActive) return [];
+        const selected = window.Preview?.selected || window.main_preview || window.MediaPreview;
+        const previews = (window.Preview?.all || []).filter(view =>
+            view === selected || (view.canvas?.isConnected && view.canvas.clientWidth > 0));
+        if (selected && !previews.includes(selected)) previews.push(selected);
+        return previews.flatMap(({camera}) => {
+            if (!camera?.isCamera) return [];
+            camera.updateWorldMatrix(true, false);
+            const inverse = new THREE.Matrix4().copy(camera.matrixWorld).invert();
+            const projection = new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, inverse);
+            return [{frustum: new THREE.Frustum().setFromProjectionMatrix(projection),
+                position: new THREE.Vector3().setFromMatrixPosition(camera.matrixWorld)}];
+        });
+    }
+
+    function syncTerrainRenderTrees() {
+        const world = terrainWorldPreview, detail = optimizedPreview;
+        if (!world?.renderTree && !detail?.renderTree) return false;
+        const views = terrainCullViews();
+        const fog = getStructureDistanceCullConfig();
+        let changed = false, shadowsChanged = false;
+        for (const preview of [detail, world]) {
+            if (!preview?.renderTree || preview.project !== Project) continue;
+            const started = performance.now();
+            const tree = preview.renderTree;
+            const shadowRange = preview.shadowDistance ?? (BLOCK_SIZE * 128);
+            const graph = preview.visibilityGraph;
+            let visibleSections = null;
+            if (graph && preview.stats.complete && views.length === 1) {
+                preview.root.updateWorldMatrix(true, false);
+                const local = preview.root.worldToLocal(views[0].position.clone()).divideScalar(BLOCK_SIZE);
+                visibleSections = visibleTerrainGraphSections(graph, terrainGraphSection(graph, local.x, local.y, local.z));
+            }
+            const canLod = preview === world && preview.stats.complete && Number.isFinite(world.lodRadius)
+                && !terrainNativePreviewMaterial(Project.view_mode);
+            const meshBox = new THREE.Box3();
+            let visibleRegions = 0, detailMeshes = 0, lodMeshes = 0;
+            const setVisible = (group, value) => {
+                if (group.visible !== value) {
+                    group.visible = value;
+                    if (value) group.matrixWorldNeedsUpdate = true;
+                    changed = true;
+                }
+            };
+            const distanceTo = box => {
+                let distance = Infinity;
+                for (const view of views) distance = Math.min(distance, box.distanceToPoint(view.position));
+                return distance;
+            };
+            const inView = box => views.some(view => view.frustum.intersectsBox(box));
+            const branchVisible = (box, distance) => !views.length || (
+                (!fog.enabled || distance <= fog.distance + fog.hysteresis)
+                && (distance <= shadowRange || inView(box))
+            );
+            for (const [parent, roots] of tree.roots) {
+                parent.updateWorldMatrix(true, false);
+                for (const root of roots.values()) {
+                    root.worldBounds.copy(root.bounds).applyMatrix4(parent.matrixWorld);
+                    const keepRoot = branchVisible(root.worldBounds, distanceTo(root.worldBounds));
+                    setVisible(root.group, keepRoot);
+                    if (!keepRoot) continue;
+                    for (const region of root.regions.values()) {
+                        const box = region.worldBounds.copy(region.bounds).applyMatrix4(parent.matrixWorld);
+                        const distance = distanceTo(box);
+                        const keepRegion = branchVisible(box, distance);
+                        setVisible(region.group, keepRegion);
+                        if (!keepRegion) continue;
+                        visibleRegions++;
+                        const radius = canLod ? world.lodRadius : Infinity;
+                        const factor = region.lod ? 0.95 : 1;
+                        const step = views.length && distance > radius * factor
+                            ? (distance > 4 * radius ? 8 : distance > 2 * radius ? 4 : 2) : 0;
+                        if (step && !region.lods.has(step)) queueTerrainLod(world, region, step);
+                        else preview.lodRequests?.delete(region);
+                        const lod = region.lods.get(step);
+                        if (region.lod !== (lod ? step : 0)) {
+                            const previous = region.lods.get(region.lod);
+                            if (previous) setVisible(previous, false);
+                            if (lod) setVisible(lod, true);
+                            region.lod = lod ? step : 0;
+                        }
+                        if (lod) lodMeshes++;
+                        // Most branches have a uniform shadow and fog decision.
+                        // Reuse their leaf state until their tier, graph, or
+                        // distance band changes. Only boundary regions need
+                        // per-mesh world bounds on each camera update.
+                        const farthest = distance + Math.hypot(box.max.x - box.min.x, box.max.y - box.min.y, box.max.z - box.min.z);
+                        const fogCutoff = fog.enabled && views.length ? fog.distance + fog.hysteresis : Infinity;
+                        const uniformFog = farthest <= fogCutoff;
+                        const uniformShadow = !views.length || farthest <= Math.min(shadowRange, 48 * BLOCK_SIZE)
+                            ? true : distance > shadowRange ? false : null;
+                        const previous = region.visibilityState;
+                        if (uniformFog && uniformShadow !== null && previous?.shadow === uniformShadow
+                            && previous?.lod === lod && previous?.visibleSections === visibleSections) {
+                            detailMeshes += previous.count;
+                            continue;
+                        }
+                        let visibleCount = 0;
+                        for (const mesh of region.detailMeshes) {
+                            const data = mesh.userData;
+                            const keepSurface = data.bedrockRenderLayer === 'translucent' || data.bedrockRenderLayer === 'animated';
+                            const sectionVisible = !visibleSections || visibleSections[data.bedrockVisibilitySection] !== 0;
+                            const shadowCutoff = data.bedrockTerrainDetail === 'cross' ? Math.min(shadowRange, 48 * BLOCK_SIZE) : shadowRange;
+                            const meshDistance = uniformFog && uniformShadow !== null ? distance
+                                : distanceTo(meshBox.copy(mesh.geometry.boundingBox).translate(mesh.position).applyMatrix4(parent.matrixWorld));
+                            const shadow = uniformShadow ?? (meshDistance <= shadowCutoff);
+                            const visibleDetail = (!lod || keepSurface) && (sectionVisible || shadow);
+                            data.bedrockRegionHidden = !visibleDetail;
+                            data.bedrockDistanceCulled = meshDistance > fogCutoff;
+                            const cast = shadow && visibleDetail;
+                            if (mesh.castShadow !== cast || mesh.receiveShadow !== shadow) shadowsChanged = true;
+                            mesh.castShadow = cast;
+                            mesh.receiveShadow = shadow;
+                            data.bedrockShadowBudgeted = true;
+                            changed = applyOptimizedChunkVisibilityState(mesh) || changed;
+                            if (mesh.visible) visibleCount++;
+                        }
+                        detailMeshes += visibleCount;
+                        region.visibilityState = uniformFog && uniformShadow !== null
+                            ? {shadow: uniformShadow, lod, visibleSections, count: visibleCount} : null;
+                    }
+                }
+            }
+            preview.stats.visibleRegions = visibleRegions;
+            preview.stats.visibleDetailMeshes = detailMeshes;
+            preview.stats.visibleLodMeshes = lodMeshes;
+            preview.stats.lastRegionVisibilityMs = performance.now() - started;
+        }
+        if (shadowsChanged || changed) window.LightManagerMarkShadowsDirty?.({scene: true});
+        return changed || shadowsChanged;
+    }
+
     function optimizedChunkWorldRadius(mesh, localRadius) {
         const elements = mesh?.matrixWorld?.elements;
         if (!elements) return Math.max(0, Number(localRadius) || 0);
@@ -15984,6 +17070,20 @@ const BedrockStructureStudioPlugin = (() => {
         if (!mesh?.userData?.bedrockStructureOptimized) return false;
         if (!Object.prototype.hasOwnProperty.call(mesh.userData, 'bedrockManualVisible')) {
             mesh.userData.bedrockManualVisible = mesh.visible !== false;
+        }
+        if (mesh.userData.bedrockBakedChunkElement) {
+            const sphere = mesh.geometry?.boundingSphere;
+            let shadow = true;
+            if (!terrainDetailStudioActive && sphere && context.cameraPosition && context.center) {
+                if (!context.worldMatricesReady) mesh.updateWorldMatrix(true, false);
+                const range = mesh.userData.bedrockTerrainDetail === 'cross' ? 48 : 128;
+                const radius = optimizedChunkWorldRadius(mesh, sphere.radius);
+                context.center.copy(sphere.center).applyMatrix4(mesh.matrixWorld);
+                shadow = context.center.distanceToSquared(context.cameraPosition) <= (range * BLOCK_SIZE + radius) ** 2;
+            }
+            mesh.castShadow = shadow;
+            mesh.receiveShadow = shadow;
+            mesh.userData.bedrockShadowBudgeted = true;
         }
         let culled = false;
         if (context?.enabled && context.cameraPosition && context.center) {
@@ -16014,8 +17114,9 @@ const BedrockStructureStudioPlugin = (() => {
         if (!optimizedPreview?.chunkMeshes?.size || typeof THREE === 'undefined') return null;
         const started = typeof performance !== 'undefined' ? performance.now() : Date.now();
         const context = options.context || createStructureChunkCullContext();
+        if (terrainDetailStudioActive) context.enabled = false;
         const previousCullEnabled = optimizedPreview.distanceCullEnabledRuntime;
-        if (!options.meshes && !context.enabled && previousCullEnabled === false) {
+        if (!options.meshes && !context.enabled && previousCullEnabled === false && !optimizedPreview.chunkElements?.size) {
             optimizedPreview.stats.distanceCullEnabled = false;
             optimizedPreview.stats.distanceCullDistance = 0;
             return {
@@ -16066,14 +17167,19 @@ const BedrockStructureStudioPlugin = (() => {
     }
 
     function scheduleOptimizedChunkVisibilitySync(delay = 0) {
-        if (!isStructureProject() || !optimizedPreview || optimizedVisibilitySyncTimer) return;
+        if (!isStructureProject() || !(optimizedPreview || terrainWorldPreview) || optimizedVisibilitySyncTimer) return;
         const config = getStructureDistanceCullConfig();
-        if (!config.enabled && optimizedPreview.distanceCullEnabledRuntime === false) return;
+        if (!terrainWorldPreview?.renderTree && !optimizedPreview?.renderTree
+            && !config.enabled && optimizedPreview?.distanceCullEnabledRuntime !== true
+            && !terrainDetailRulesActive && !terrainDetailOverrides.size) return;
         optimizedVisibilitySyncTimer = setTimeout(() => {
             optimizedVisibilitySyncTimer = null;
             try {
-                const result = syncOptimizedChunkDistanceVisibility();
-                if (result?.changed) {
+                const regionsChanged = syncTerrainRenderTrees();
+                const result = optimizedPreview?.renderTree && !optimizedPreview.chunkElements.size
+                    ? null : syncOptimizedChunkDistanceVisibility();
+                const detailChanged = syncTerrainDistanceDetails();
+                if (regionsChanged || result?.changed || detailChanged) {
                     const previews = Array.isArray(window.Preview?.all)
                         ? window.Preview.all
                         : [window.Preview?.selected].filter(Boolean);
@@ -16109,17 +17215,22 @@ const BedrockStructureStudioPlugin = (() => {
         return queue;
     }
 
+    function worldChunkBridgeState(preview, engine) {
+        if (!isShaderArchitectRenderMode(engine)) return 'native';
+        if (!preview.stats.complete) return 'deferred';
+        if (Number(preview.stats.estimatedDecoratedBytes || 0) > preview.geometryLimit) return 'native_geometry_budget';
+        return isLightflowRenderMode(engine) ? 'lightflow' : 'classic';
+    }
+
     function applyLightflowChunkMaterial(mesh, engine = getShaderArchitectEngine()) {
+        if (mesh?.userData?.bedrockTerrainRenderOnly) return false;
         if (mesh?.userData?.bedrockWorldPreview && terrainWorldPreview) {
-            const preview = terrainWorldPreview;
-            const lightflow = isLightflowRenderMode(engine);
-            const withinBudget = Number(preview.stats.estimatedDecoratedBytes || 0) <= preview.geometryLimit;
-            if (!lightflow || !preview.stats.complete || !withinBudget) {
-                preview.stats.bridgeState = !lightflow ? 'native' : !preview.stats.complete ? 'deferred' : 'native_geometry_budget';
+            const state = worldChunkBridgeState(terrainWorldPreview, engine);
+            terrainWorldPreview.stats.bridgeState = state;
+            if (state !== 'lightflow' && state !== 'classic') {
                 restoreLightflowChunkMaterial(mesh, engine);
                 return false;
             }
-            preview.stats.bridgeState = 'lightflow';
         }
         if (!engine || !mesh?.userData || mesh.userData.bedrockLightflowSourceMaterials) return false;
         const sourceSlots = Array.isArray(mesh.material) ? mesh.material.slice() : [mesh.material];
@@ -16147,8 +17258,10 @@ const BedrockStructureStudioPlugin = (() => {
             // Only this private Structure Studio recipe bypasses that policy.
             if (resolved.dedicatedClassic) applyOptions.ignoreViewMode = true;
             if (engine.applyToMesh(proxy, resolved.shader, applyOptions)) {
-                mesh.castShadow = true;
-                mesh.receiveShadow = true;
+                if (!mesh.userData.bedrockShadowBudgeted) {
+                    mesh.castShadow = true;
+                    mesh.receiveShadow = true;
+                }
                 // Shader Architect derives generic UV attributes per material
                 // group. A chunk group can contain thousands of atlas faces,
                 // so restore the exact per-greedy-quad mapping afterwards.
@@ -16177,6 +17290,10 @@ const BedrockStructureStudioPlugin = (() => {
 
     function isLightflowChunkMaterialCurrent(mesh, engine = getShaderArchitectEngine()) {
         if (!engine || !mesh?.userData?.bedrockLightflowSourceMaterials) return false;
+        if (mesh.userData.bedrockWorldPreview && terrainWorldPreview) {
+            const state = worldChunkBridgeState(terrainWorldPreview, engine);
+            if (state !== 'lightflow' && state !== 'classic') return false;
+        }
         const proxy = lightflowChunkProxies.get(mesh);
         if (!proxy) return false;
         proxy.sa_lighting_normal = mesh.userData?.bedrockRenderLayer === 'vegetation' ? 'up' : 'physical';
@@ -16186,6 +17303,7 @@ const BedrockStructureStudioPlugin = (() => {
             return Boolean(
                 shader
                 && mesh.userData.saAppliedShaderArchitectMaterial === shader
+                && mesh.userData.saAppliedShaderArchitectViewMode === engine.getActiveViewMode()
                 && mesh.userData.saAppliedShaderArchitectRevision === engine.materialRecipeRevision
             );
         } catch {
@@ -16227,43 +17345,105 @@ const BedrockStructureStudioPlugin = (() => {
         return restored;
     }
 
+    let lightflowChunkBatchTimer = null;
+
+    function cancelLightflowChunkBatch() {
+        if (lightflowChunkBatchTimer) clearTimeout(lightflowChunkBatchTimer);
+        lightflowChunkBatchTimer = null;
+    }
+
     function syncLightflowRenderBridge(options = {}) {
+        cancelLightflowChunkBatch();
         const engine = getShaderArchitectEngine();
         const meshes = collectBridgeChunkMeshes();
         if (!engine || !isStructureProject() || !isShaderArchitectRenderMode(engine)) {
             // Restore unconditionally: the flag can lag reality after a plugin
             // reload mid-session, and unmarked meshes are skipped for free.
             const restored = restoreLightflowChunkMaterials(engine, meshes);
+            const nativeMaterial = isStructureProject() ? terrainNativePreviewMaterial(Project?.view_mode) : null;
+            let nativeChanged = false;
+            for (const mesh of meshes) nativeChanged = applyTerrainNativePreviewMode(mesh, nativeMaterial) || nativeChanged;
             lightflowBridgeActive = false;
             if (restored) {
                 invalidateLightflowChunkIntegrationCaches(engine);
                 engine?.requestLightUniformUpdate?.('bedrock_structure_bridge_restore');
                 window.LightManagerMarkShadowsDirty?.({scene: true});
             }
+            if (restored || nativeChanged) {
+                if (engine?.requestPreviewRender) engine.requestPreviewRender({cause: 'terrain_view_mode'});
+                else window.Preview?.selected?.render?.();
+            }
             return false;
         }
         // Textured is intentionally bridged through Shader Architect's Classic
         // recipe; Lightflow uses the full recipe. Other native view modes stay
-        // completely under Blockbench control. Material edits and recompiles
+        // reuse Blockbench helper materials. Material edits and recompiles
         // restore first so the next swap cannot retain a stale pooled material.
-        let applied = 0;
-        let integrationChanged = 0;
-        if (lightflowBridgeActive && options.refresh) {
+        for (const mesh of meshes) applyTerrainNativePreviewMode(mesh, null);
+        const pending = meshes.filter(mesh => !mesh.userData?.bedrockTerrainRenderOnly
+            && (options.refresh || !mesh.userData?.bedrockLightflowSourceMaterials));
+        const refresh = lightflowBridgeActive && options.refresh;
+        const apply = mesh => {
+            let changed = false;
+            if (refresh && mesh.userData?.bedrockLightflowSourceMaterials) {
+                if (isLightflowChunkMaterialCurrent(mesh, engine)) return false;
+                changed = restoreLightflowChunkMaterial(mesh, engine);
+            }
+            return applyLightflowChunkMaterial(mesh, engine) || changed;
+        };
+        const flush = () => {
+            invalidateLightflowChunkIntegrationCaches(engine);
+            engine.requestLightUniformUpdate?.('bedrock_structure_bridge');
+            window.LightManagerMarkShadowsDirty?.({scene: true});
+        };
+        if (pending.length > 64 && !terrainDetailStudioActive && !options.immediate) {
+            const project = Project;
+            const viewMode = engine.getActiveViewMode();
+            const preview = optimizedPreview;
+            const position = getStructureCullCameraPosition();
+            if (position) {
+                const center = new THREE.Vector3();
+                const priorities = new Map();
+                for (const mesh of pending) {
+                    mesh.updateWorldMatrix(true, false);
+                    const visible = mesh.visible && mesh.parent?.visible !== false;
+                    priorities.set(mesh, (visible ? 0 : 1e20)
+                        + center.setFromMatrixPosition(mesh.matrixWorld).distanceToSquared(position));
+                }
+                pending.sort((a, b) => priorities.get(a) - priorities.get(b));
+            }
+            let next = 0;
+            const pump = () => {
+                lightflowChunkBatchTimer = null;
+                if (Project !== project || optimizedPreview !== preview || getShaderArchitectEngine() !== engine
+                    || engine.getActiveViewMode() !== viewMode) return;
+                const started = performance.now();
+                let changed = false;
+                do {
+                    const mesh = pending[next++];
+                    if (preview?.chunkMeshes.has(mesh)) changed = apply(mesh) || changed;
+                } while (next < pending.length && performance.now() - started < 5);
+                if (changed) {
+                    lightflowBridgeActive = true;
+                    flush();
+                    engine.requestPreviewRender?.({cause: 'terrain_view_mode'});
+                }
+                if (next < pending.length) lightflowChunkBatchTimer = setTimeout(pump, 0);
+                else lightflowBridgeActive = Array.from(preview?.chunkMeshes || [])
+                    .some(mesh => !!mesh.userData?.bedrockLightflowSourceMaterials);
+            };
+            pump();
+            return lightflowBridgeActive;
+        }
+        let integrationChanged = false;
+        if (refresh) {
             // Shader Architect publishes both the resolved material identity and
             // a recipe revision on each integrated mesh. Keep unchanged chunks
             // bound in-place so a benign shader event does not dispose/recreate
             // thousands of alpha shadow resources in a large world.
-            for (const mesh of meshes) {
-                if (isLightflowChunkMaterialCurrent(mesh, engine)) continue;
-                if (restoreLightflowChunkMaterial(mesh, engine)) integrationChanged++;
-                if (applyLightflowChunkMaterial(mesh, engine)) {
-                    applied++;
-                    integrationChanged++;
-                }
-            }
+            for (const mesh of pending) integrationChanged = apply(mesh) || integrationChanged;
         } else {
-            applied = applyLightflowChunkMaterials(engine, meshes);
-            integrationChanged = applied;
+            integrationChanged = applyLightflowChunkMaterials(engine, pending) > 0;
         }
         lightflowBridgeActive = meshes
             .some(mesh => !!mesh.userData?.bedrockLightflowSourceMaterials);
@@ -16272,9 +17452,7 @@ const BedrockStructureStudioPlugin = (() => {
             // cached receiver/scene partitions cannot infer that a live receiver
             // appeared, disappeared, or changed recipe. Invalidate once after the
             // batched bridge update rather than once per chunk.
-            invalidateLightflowChunkIntegrationCaches(engine);
-            engine.requestLightUniformUpdate?.('bedrock_structure_bridge');
-            window.LightManagerMarkShadowsDirty?.({scene: true});
+            flush();
         }
         return lightflowBridgeActive;
     }
@@ -16285,6 +17463,118 @@ const BedrockStructureStudioPlugin = (() => {
             lightflowBridgeTimer = null;
             try { syncLightflowRenderBridge({refresh: true}); } catch (error) { warnOnce('lightflow bridge sync', error); }
         }, delay);
+    }
+
+    function normalizeTerrainDetailRules(rules) {
+        return Object.fromEntries(Object.keys(TERRAIN_DETAIL_LABELS).map(type => {
+            const {action, distance} = rules?.[type] || {};
+            return [type, {
+                action: ['hide', 'opaque', 'keep'].includes(action) ? action : type === 'cross' ? 'hide' : 'keep',
+                distance: Math.max(1, Math.min(4096, Math.round(Number(distance) || (type === 'cross' ? 48 : 64)))),
+            }];
+        }));
+    }
+
+    function opaqueTerrainDetailMaterial(source) {
+        if (!source || (!source.transparent && !source.alphaTest && source.opacity === 1)) return source;
+        if (terrainDetailOpaqueMaterials.has(source)) return terrainDetailOpaqueMaterials.get(source);
+        const opaque = source.clone();
+        opaque.name = `${source.name} · Opaque distance`;
+        opaque.alphaTest = 0;
+        opaque.transparent = false;
+        opaque.opacity = 1;
+        opaque.depthWrite = true;
+        opaque.onBeforeCompile = function (shader, renderer) {
+            source.onBeforeCompile?.call(this, shader, renderer);
+            // Three r129 can write texture alpha to an alpha-enabled canvas
+            // even without blending. Make the coverage opaque there too.
+            shader.fragmentShader = shader.fragmentShader.replace(
+                '#include <alphamap_fragment>', '#include <alphamap_fragment>\ndiffuseColor.a = 1.0;');
+        };
+        opaque.customProgramCacheKey = () => `${source.customProgramCacheKey()}|terrain-distance-opaque`;
+        const dispose = () => {
+            source.removeEventListener('dispose', dispose);
+            terrainDetailOpaqueMaterials.delete(source);
+            opaque.dispose();
+        };
+        source.addEventListener('dispose', dispose);
+        terrainDetailOpaqueMaterials.set(source, opaque);
+        return opaque;
+    }
+
+    function setTerrainDetailOpaque(mesh, opaque, engine) {
+        const original = terrainDetailOriginalMaterials.get(mesh);
+        if (opaque === Boolean(original)) return false;
+        const bridged = Boolean(mesh.userData.bedrockLightflowSourceMaterials);
+        const nativePreview = terrainNativePreviewSources.get(mesh);
+        const source = nativePreview || mesh.userData.bedrockLightflowSourceMaterials || mesh.material;
+        let next = original;
+        if (opaque) {
+            next = Array.isArray(source) ? source.map(opaqueTerrainDetailMaterial) : opaqueTerrainDetailMaterial(source);
+            if (Array.isArray(source) ? next.every((slot, index) => slot === source[index]) : next === source) return false;
+            terrainDetailOriginalMaterials.set(mesh, source);
+        } else {
+            terrainDetailOriginalMaterials.delete(mesh);
+        }
+        if (bridged) restoreLightflowChunkMaterial(mesh, engine);
+        if (nativePreview) terrainNativePreviewSources.set(mesh, next);
+        else mesh.material = next;
+        if (bridged) applyLightflowChunkMaterial(mesh, engine);
+        return true;
+    }
+
+    function syncTerrainDistanceDetails() {
+        if (!terrainDetailRulesActive && !terrainDetailOverrides.size) return false;
+        const camera = terrainDetailRulesActive && !terrainDetailStudioActive ? getStructureCullCameraPosition() : null;
+        const center = camera ? new THREE.Vector3() : null;
+        const engine = getShaderArchitectEngine();
+        let visibilityChanged = false;
+        let materialChanged = false;
+        const apply = (mesh, rule, distant) => {
+            const data = mesh.userData;
+            const hidden = distant && rule?.action === 'hide';
+            if (hidden !== (data.bedrockDetailHidden === true)) {
+                data.bedrockDetailHidden = hidden;
+                visibilityChanged = applyOptimizedChunkVisibilityState(mesh) || visibilityChanged;
+            }
+            materialChanged = setTerrainDetailOpaque(mesh, distant && rule?.action === 'opaque', engine) || materialChanged;
+            if (hidden || terrainDetailOriginalMaterials.has(mesh)) terrainDetailOverrides.add(mesh);
+            else terrainDetailOverrides.delete(mesh);
+        };
+        for (const mesh of terrainDetailOverrides) {
+            if (!camera || terrainDetailRules[mesh.userData.bedrockTerrainDetail].action === 'keep') apply(mesh, null, false);
+        }
+        if (camera) {
+            const applyDistance = mesh => {
+                const rule = terrainDetailRules[mesh.userData.bedrockTerrainDetail];
+                const sphere = mesh.geometry?.boundingSphere;
+                if (!rule || rule.action === 'keep' || !sphere || mesh.userData.bedrockRegionHidden) return;
+                mesh.updateWorldMatrix?.(true, false);
+                center.copy(sphere.center).applyMatrix4(mesh.matrixWorld);
+                const radius = optimizedChunkWorldRadius(mesh, sphere.radius);
+                const threshold = radius + BLOCK_SIZE * (rule.distance + (terrainDetailOverrides.has(mesh) ? 0 : 1));
+                apply(mesh, rule, center.distanceToSquared(camera) > threshold * threshold);
+            };
+            for (const preview of [optimizedPreview, terrainWorldPreview]) {
+                if (preview?.project !== Project) continue;
+                if (preview.chunkElements?.size || !preview.renderTree) {
+                    for (const mesh of preview.chunkMeshes) applyDistance(mesh);
+                    continue;
+                }
+                for (const roots of preview.renderTree.roots.values()) for (const root of roots.values()) {
+                    if (!root.group.visible) continue;
+                    for (const region of root.regions.values()) {
+                        if (region.group.visible) for (const mesh of region.detailMeshes) applyDistance(mesh);
+                    }
+                }
+            }
+        }
+        if (materialChanged) {
+            invalidateLightflowChunkIntegrationCaches(engine, {connectedClip: false});
+            engine?.requestLightUniformUpdate?.('bedrock_structure_distance_detail');
+        }
+        if (visibilityChanged || materialChanged) window.LightManagerMarkShadowsDirty?.({scene: true});
+        return visibilityChanged || materialChanged;
     }
 
     function notifyShaderArchitectBlockUpdate(element, cause = 'bedrock_structure_block_update') {
@@ -16386,7 +17676,7 @@ const BedrockStructureStudioPlugin = (() => {
 
     function dirtySectionKeys(positionHints, chunkSize) {
         const keys = new Set();
-        const layers = ['solid', 'vegetation', 'translucent', 'animated'];
+        const layers = TERRAIN_CHUNK_LAYERS;
         // Face-corner AO reads side and diagonal cells. Include the complete
         // one-block neighborhood so edits on a section boundary refresh every
         // chunk whose vertex AO can change.
@@ -16481,7 +17771,8 @@ const BedrockStructureStudioPlugin = (() => {
         const dirtyRecords = new Map();
         for (const key of dirtyKeys) {
             const section = optimizedPreview.sectionRecords.get(key);
-            if (section?.size) dirtyRecords.set(key, Array.from(section));
+            if (section?.size) dirtyRecords.set(key,
+                Array.from(section).filter(record => !optimizedRecordIsBuried(record, optimizedPreview.recordMap)));
         }
         const collectMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - started;
 
@@ -16489,7 +17780,7 @@ const BedrockStructureStudioPlugin = (() => {
         for (const key of dirtyKeys) {
             const element = optimizedPreview.chunkElementByKey?.get(key) || null;
             const indexedMesh = optimizedPreview.chunkMeshByKey?.get(key) || null;
-            if (element) preservedStates.set(key, {visibility: element.visibility !== false, locked: element.locked === true, selected: !!element.selected});
+            if (element || indexedMesh) preservedStates.set(key, indexedChunkState(optimizedPreview, key));
             const mesh = indexedMesh || (element ? (element?._bedrockProject?.nodes_3d?.[element.uuid] || element?.mesh) : null);
             if (mesh) {
                 try {
@@ -16500,6 +17791,8 @@ const BedrockStructureStudioPlugin = (() => {
                 catch (error) { warnOnce('incremental lightflow release', error); }
                 mergeChunkRenderStats(optimizedPreview.stats, mesh.userData?.bedrockChunkStats, -1);
                 unregisterOptimizedChunkStats(optimizedPreview, mesh);
+                forgetTerrainDistanceDetails(mesh);
+                detachTerrainRenderRegion(optimizedPreview.renderTree, mesh);
                 optimizedPreview.chunkMeshes.delete(mesh);
                 optimizedPreview.chunkMeshByKey?.delete(key);
             }
@@ -16522,36 +17815,23 @@ const BedrockStructureStudioPlugin = (() => {
             const chunkRecords = dirtyRecords.get(key) || [];
             if (!chunkRecords.length) continue;
             const chunkStats = blockRenderStats();
-            const mesh = buildOptimizedChunk(chunkRecords, optimizedPreview.recordMap, key, optimizedPreview.fallbackMaterial, chunkStats);
+            const mesh = buildOptimizedChunk(chunkRecords, optimizedPreview.recordMap, key, optimizedPreview.fallbackMaterial, chunkStats,
+                {origin: terrainChunkOrigin(key, chunkSize), surfaceOnly: true});
             if (!mesh) continue;
             mesh.userData.bedrockChunkStats = {...chunkStats};
             mergeChunkRenderStats(optimizedPreview.stats, chunkStats, 1);
             const renderLayer = chunkRecords[0]?.renderLayer || 'solid';
             mesh.userData.bedrockRenderLayer = renderLayer;
             mesh.userData.bedrockOutlinerLayer = optimizedPreview.layerGroups.get(renderLayer)?.uuid || '';
-            const layerGroup = optimizedPreview.layerGroups.get(renderLayer) || null;
             const state = preservedStates.get(key) || {};
-            if (BakedChunkElementType && layerGroup) {
-                const [chunkX='0', chunkY='0', chunkZ='0', structureLayer='0'] = String(key).split(',');
-                const element = new BakedChunkElementType({
-                    name: `Chunk ${chunkX}, ${chunkY}, ${chunkZ} · ${chunkRecords.length.toLocaleString()}`,
-                    visibility: state.visibility !== false,
-                    locked: state.locked === true,
-                    mcstructure_render_layer: renderLayer,
-                    mcstructure_chunk_id: key,
-                    mcstructure_chunk_blocks: chunkRecords.length,
-                    _preparedMesh: mesh,
-                }).addTo(layerGroup).init();
-                optimizedPreview.chunkElements.add(element);
-                optimizedPreview.chunkElementByKey?.set(key, element);
-                if (state.selected) createdElements.push(element);
-            } else {
-                (layerGroup?.mesh || optimizedPreview.root)?.add?.(mesh);
-            }
+            attachTerrainChunk(optimizedPreview, mesh, state);
+            const element = optimizedPreview.chunkElementByKey.get(key);
+            if (element && state.selected) createdElements.push(element);
             optimizedPreview.chunkMeshes.add(mesh);
             optimizedPreview.chunkMeshByKey?.set(key, mesh);
             registerOptimizedChunkStats(optimizedPreview, mesh, renderLayer);
             updateOptimizedChunkDistanceVisibility(mesh, chunkCullContext);
+            applyTerrainNativePreviewMode(mesh, terrainNativePreviewMaterial(Project.view_mode));
             if (incrementalBridgeEngine && isShaderArchitectRenderMode(incrementalBridgeEngine)) {
                 try {
                     if (applyLightflowChunkMaterial(mesh, incrementalBridgeEngine)) {
@@ -16598,6 +17878,7 @@ const BedrockStructureStudioPlugin = (() => {
         });
         syncOptimizedPreviewVisibility();
         syncOptimizedChunkDistanceVisibility({context: chunkCullContext, markShadows: false});
+        scheduleOptimizedChunkVisibilitySync();
         window.LightManagerMarkShadowsDirty?.({scene: true});
         syncStructurePanel();
         return optimizedPreview.stats;
@@ -16618,10 +17899,11 @@ const BedrockStructureStudioPlugin = (() => {
         }
         const sceneRoot = typeof Canvas !== 'undefined' && Canvas.scene ? Canvas.scene : window.scene;
         if (!sceneRoot) return null;
-        const preservedChunkStates = new Map(Array.from(optimizedPreview?.chunkElements || []).map(element => [
-            element.mcstructure_chunk_id,
-            {visibility: element.visibility !== false, locked: element.locked === true},
-        ]));
+        const preservedChunkStates = new Map();
+        for (const key of optimizedPreview?.chunkMeshByKey?.keys() || []) {
+            const state = indexedChunkState(optimizedPreview, key);
+            if (state.visibility === false || state.locked) preservedChunkStates.set(key, state);
+        }
         const preservedSelectedChunks = new Set(Array.from(optimizedPreview?.chunkElements || [])
             .filter(element => element.selected)
             .map(element => element.mcstructure_chunk_id));
@@ -16642,6 +17924,7 @@ const BedrockStructureStudioPlugin = (() => {
         optimizedPreview = {
             root,
             ownsRoot,
+            renderTree: createTerrainRenderTree([chunkSize * 4, TERRAIN_SECTION_HEIGHT * 4, chunkSize * 4]),
             outlinerGroup: hierarchy?.baked || null,
             layerGroups: hierarchy?.layers || new Map(),
             chunkMeshes: new Set(),
@@ -16675,10 +17958,12 @@ const BedrockStructureStudioPlugin = (() => {
             const renderLayer = classifyBakedRenderLayer(record);
             record.renderLayer = renderLayer;
             optimizedPreview.stats.blockLayers[renderLayer] = (optimizedPreview.stats.blockLayers[renderLayer] || 0) + 1;
-            const key = chunkKey(record.position, record.layer, chunkSize, renderLayer);
+            const key = chunkKey(record.position, record.layer, chunkSize, terrainRecordChunkLayer(record));
             record.sectionKey = key;
-            if (!chunks.has(key)) chunks.set(key, []);
-            chunks.get(key).push(record);
+            if (!optimizedRecordIsBuried(record, recordMap)) {
+                if (!chunks.has(key)) chunks.set(key, []);
+                chunks.get(key).push(record);
+            }
             if (!optimizedPreview.sectionRecords.has(key)) optimizedPreview.sectionRecords.set(key, new Set());
             optimizedPreview.sectionRecords.get(key).add(record);
         }
@@ -16700,50 +17985,21 @@ const BedrockStructureStudioPlugin = (() => {
         previewForBuild.pendingChunkQueue = chunkQueue;
         const attachChunk = ([key, chunkRecords], chunkCullContext = createStructureChunkCullContext()) => {
             const chunkStats = blockRenderStats();
-            const mesh = buildOptimizedChunk(chunkRecords, recordMap, key, fallbackMaterial, chunkStats);
+            const mesh = buildOptimizedChunk(chunkRecords, recordMap, key, fallbackMaterial, chunkStats,
+                {origin: terrainChunkOrigin(key, chunkSize), surfaceOnly: true});
             if (mesh) {
                 mesh.userData.bedrockChunkStats = {...chunkStats};
                 mergeChunkRenderStats(previewForBuild.stats, chunkStats, 1);
                 const renderLayer = chunkRecords[0]?.renderLayer || 'solid';
                 mesh.userData.bedrockRenderLayer = renderLayer;
                 mesh.userData.bedrockOutlinerLayer = previewForBuild.layerGroups.get(renderLayer)?.uuid || '';
-                const layerGroup = previewForBuild.layerGroups.get(renderLayer) || null;
-                if (BakedChunkElementType && layerGroup) {
-                    const [chunkX = '0', chunkY = '0', chunkZ = '0', structureLayer = '0'] = String(key).split(',');
-                    const preservedState = preservedChunkStates.get(key) || {};
-                    // Blockbench normally forces a full viewport render when
-                    // each Outliner element is initialized. Doing that for all
-                    // sections of a large textured terrain costs minutes in
-                    // the WebGL driver. Attach synchronously while deferring
-                    // only the redundant paint; pump() renders in batches.
-                    const activePreviews = Array.isArray(window.Preview?.all)
-                        ? Preview.all : [window.Preview?.selected].filter(Boolean);
-                    const previousRenders = activePreviews.map(preview => [preview,preview.render]);
-                    for (const [preview] of previousRenders) preview.render = () => {};
-                    let element;
-                    try {
-                        element = new BakedChunkElementType({
-                            name: `Chunk ${chunkX}, ${chunkY}, ${chunkZ} · ${chunkRecords.length.toLocaleString()}`,
-                            visibility: preservedState.visibility !== false,
-                            locked: preservedState.locked === true,
-                            mcstructure_render_layer: renderLayer,
-                            mcstructure_chunk_id: key,
-                            mcstructure_chunk_blocks: chunkRecords.length,
-                            _preparedMesh: mesh,
-                        }).addTo(layerGroup).init();
-                    } finally {
-                        for (const [preview,render] of previousRenders) preview.render = render;
-                    }
-                    previewForBuild.chunkElements.add(element);
-                    previewForBuild.chunkElementByKey.set(key, element);
-                } else {
-                    const layerRoot = layerGroup?.mesh || root;
-                    layerRoot.add(mesh);
-                }
+                const state = preservedChunkStates.get(key) || preservedChunkStates.get(key.split(':')[0]) || {};
+                attachTerrainChunk(previewForBuild, mesh, state);
                 previewForBuild.chunkMeshes.add(mesh);
                 previewForBuild.chunkMeshByKey.set(key, mesh);
                 registerOptimizedChunkStats(previewForBuild, mesh, renderLayer);
                 updateOptimizedChunkDistanceVisibility(mesh, chunkCullContext);
+                applyTerrainNativePreviewMode(mesh, terrainNativePreviewMaterial(Project.view_mode));
                 previewForBuild.stats.chunks++;
                 chunksSinceViewportPaint++;
                 const bridgeEngine = getShaderArchitectEngine();
@@ -16783,6 +18039,7 @@ const BedrockStructureStudioPlugin = (() => {
             terrainBuildDiagnostics.sections = previewForBuild.stats.chunks;
             syncOptimizedPreviewVisibility();
             syncOptimizedChunkDistanceVisibility({markShadows: false});
+            scheduleOptimizedChunkVisibilitySync();
             // A one-section structure never enters pump(), so flush the external
             // mesh registry/cache mutation here as well as between progressive
             // batches. This makes AO available on the first completed frame.
@@ -18124,6 +19381,7 @@ const BedrockStructureStudioPlugin = (() => {
             mesh.updateWorldMatrix?.(true, false);
             mesh.worldToLocal?.(point);
         } catch { return null; }
+        if (mesh.position) point.add(mesh.position);
         return point;
     }
 
@@ -18329,7 +19587,12 @@ const BedrockStructureStudioPlugin = (() => {
         if (!(localUnitsPerWorldUnit > 1e-10)) return null;
         localDirectionVector.multiplyScalar(1 / localUnitsPerWorldUnit);
 
-        const origin = [localOriginVector.x, localOriginVector.y, localOriginVector.z];
+        const chunkOffset = hitMesh?.position;
+        const origin = [
+            localOriginVector.x + (chunkOffset?.x || 0),
+            localOriginVector.y + (chunkOffset?.y || 0),
+            localOriginVector.z + (chunkOffset?.z || 0),
+        ];
         const direction = [localDirectionVector.x, localDirectionVector.y, localDirectionVector.z];
         const minimum = gridBounds.minimum.map(value => value * BLOCK_SIZE);
         const maximum = gridBounds.maximum.map(value => value * BLOCK_SIZE);
@@ -18369,7 +19632,7 @@ const BedrockStructureStudioPlugin = (() => {
         const belongsToHitChunk = record => {
             if (!expectedChunkId) return true;
             const renderLayer = record.renderLayer || classifyBakedRenderLayer(record);
-            return chunkKey(record.position, record.layer, chunkSize, renderLayer) === expectedChunkId;
+            return chunkKey(record.position, record.layer, chunkSize, terrainRecordChunkLayer(record, renderLayer)) === expectedChunkId;
         };
         const spans = gridBounds.maximum.map((value, axis) => Math.max(0, value - gridBounds.minimum[axis]));
         const maximumSteps = Math.min(1_000_000, Math.ceil(spans[0] + spans[1] + spans[2]) + 8);
@@ -18486,7 +19749,8 @@ const BedrockStructureStudioPlugin = (() => {
                 object = object.parent;
             }
             const element = mesh.userData?.element;
-            if (element?.locked === true || element?.visibility === false) return false;
+            if ((element ? element.locked === true : mesh.userData?.bedrockChunkLocked === true)
+                || element?.visibility === false) return false;
             let parent = element?.parent;
             while (parent && parent !== 'root') {
                 if (parent.locked === true || parent.visibility === false) return false;
@@ -18501,11 +19765,7 @@ const BedrockStructureStudioPlugin = (() => {
         if (isLogicalStructureBlock(logicalHit?.record)) {
             const record = optimizedPreview.recordByElement?.get?.(logicalHit.record);
             const chunkId = record?.sectionKey;
-            const chunkElement = chunkId
-                ? Array.from(optimizedPreview.chunkElements || []).find(element => element.mcstructure_chunk_id === chunkId)
-                : null;
-            const chunkMesh = chunkElement?._bedrockProject?.nodes_3d?.[chunkElement.uuid] || chunkElement?.mesh
-                || Array.from(optimizedPreview.chunkMeshes || []).find(mesh => mesh.userData?.chunkId === chunkId);
+            const chunkMesh = optimizedPreview.chunkMeshByKey?.get(chunkId);
             if (!chunkMesh || isSelectableMesh(chunkMesh)) {
                 return {
                     record: logicalHit.record,
@@ -29118,6 +30378,46 @@ const BedrockStructureStudioPlugin = (() => {
 
     const terrainGeometrySnapshots = new WeakMap();
     const terrainConnectedClipSnapshots = new WeakMap();
+    function* terrainLinkMeshEntries(preview, stack, temporary) {
+        const layers = stack?.layers;
+        for (const mesh of preview.chunkMeshes) {
+            const records = mesh.userData.bedrockChunkRecords;
+            if (!layers?.length || !records?.length) {
+                yield {mesh, source: mesh};
+                continue;
+            }
+            if (layers.length === 1) {
+                yield {mesh, source: mesh, layer: layers[0]};
+                continue;
+            }
+            const byLayer = new Map();
+            for (const record of records) {
+                const layer = terrainLayerOwner(layers, ...record.position);
+                if (!byLayer.has(layer)) byLayer.set(layer, []);
+                byLayer.get(layer).push(record);
+            }
+            if (byLayer.size === 1) {
+                yield {mesh, source: mesh, layer: byLayer.keys().next().value};
+                continue;
+            }
+            // The editable preview can greedily merge across authoring layers.
+            // Split only those sections, using the original composed occlusion.
+            for (const [layer, layerRecords] of byLayer) {
+                const split = buildOptimizedChunk(layerRecords, preview.recordMap, mesh.userData.chunkId,
+                    preview.fallbackMaterial, blockRenderStats(), {
+                        origin: mesh.position.toArray().map(value => value / BLOCK_SIZE),
+                        surfaceOnly: true, registerFlipbooks: false,
+                    });
+                if (!split) continue;
+                split.matrix.copy(mesh.matrixWorld);
+                split.matrixWorld.copy(mesh.matrixWorld);
+                split.userData.bedrockRenderLayer = mesh.userData.bedrockRenderLayer;
+                temporary.push(split);
+                yield {mesh: split, source: mesh, layer};
+            }
+        }
+    }
+
     function createTerrainLinkSnapshot(options = {}) {
         if (!isStructureProject()) return null;
         // Auto-backups call this hook too. A transient render workload has no
@@ -29139,13 +30439,24 @@ const BedrockStructureStudioPlugin = (() => {
         }
         const preview = worldPreview || optimizedPreview;
         if (!preview) return null;
+        Canvas.scene.updateWorldMatrix(true,true);
+        const temporary = [];
+        try {
+            const entries = Array.from(terrainLinkMeshEntries(preview, worldPreview ? null : ensureTerrainLayers(Project), temporary));
+            return serializeTerrainLinkMeshes(entries, preview, worldPreview, options);
+        } finally {
+            for (const mesh of temporary) mesh.geometry.dispose();
+        }
+    }
+
+    function serializeTerrainLinkMeshes(entries, preview, worldPreview, options) {
         // Explicit snapshot/save work only. Editing/preview does not rasterize
         // static terrain joins or add it to the live scene-wide clip search.
         // Fail before allocating base64 strings for an explicitly exported world.
         // Ordinary editor saves retain their existing snapshot behavior.
         const names = ['position','normal','uv','color','bedrockTileUv','bedrockAtlasRect','bedrockGreedyRepeat','bedrockBlockAo'];
         let vertexBytes = 0;
-        for (const mesh of preview.chunkMeshes) {
+        for (const {mesh} of entries) {
             for (const name of names) vertexBytes += mesh.geometry.getAttribute(name)?.array.byteLength || 0;
             vertexBytes += mesh.geometry.index?.array.byteLength || 0;
         }
@@ -29153,8 +30464,9 @@ const BedrockStructureStudioPlugin = (() => {
         if (worldPreview && (!Number.isFinite(snapshotMiB) || snapshotMiB <= 0 || vertexBytes * 4 / 3 > snapshotMiB * 1048576)) {
             throw new RangeError('World Scene Link exceeds maxSnapshotMiB; export a smaller region or set a larger explicit snapshot budget.');
         }
-        const connectedClip = typeof window !== 'undefined'
-            ? window.RendercraftConnectedBevel?.bakeTerrainConnectedClip?.(Array.from(preview.chunkMeshes)) : null;
+        const clipMeshes = entries.map(entry => entry.mesh).filter(mesh => !mesh.userData.bedrockTerrainRenderOnly);
+        const connectedClip = clipMeshes.length && typeof window !== 'undefined'
+            ? window.RendercraftConnectedBevel?.bakeTerrainConnectedClip?.(clipMeshes) : null;
         const connectedClipBytes = connectedClip ? Array.from(connectedClip.values()).reduce((bytes,clip)=>bytes+clip.data.byteLength,0) : 0;
         if (worldPreview && (vertexBytes + connectedClipBytes) * 4 / 3 > snapshotMiB * 1048576) {
             throw new RangeError('World Scene Link including connected clip exceeds maxSnapshotMiB.');
@@ -29190,9 +30502,8 @@ const BedrockStructureStudioPlugin = (() => {
                 repeat:texture.repeat?.toArray(),offset:texture.offset?.toArray(),center:texture.center?.toArray(),rotation:texture.rotation});
             return uuid;
         };
-        Canvas.scene.updateWorldMatrix(true,true);
         const inverse = new THREE.Matrix4().copy(Canvas.scene.matrixWorld).invert();
-        for (const mesh of preview.chunkMeshes) {
+        for (const {mesh, source, layer} of entries) {
             const signature=Object.entries(mesh.geometry.attributes).map(([name,attribute])=>`${name}:${attribute.version}`).join('|')+`|${mesh.geometry.index?.version || 0}`;
             const cached=terrainGeometrySnapshots.get(mesh.geometry);
             const attributes = cached?.signature===signature ? cached.data.attributes : {};
@@ -29220,7 +30531,19 @@ const BedrockStructureStudioPlugin = (() => {
                     previous.noTextureRepeat === run.noTextureRepeat && String(previous.uvTextureSize) === String(run.uvTextureSize)) previous.count += run.count;
                 else faceRuns.push(run);
             }
-            const geometryData={attributes,index:indexed,groups:mesh.geometry.groups.map(group=>({...group})),face_runs:faceRuns};
+            if (index && mesh.userData.bedrockTerrainRenderOnly) {
+                // Render-only faces always occupy six consecutive indices.
+                // Reconstruct their UV domains only for the exported link.
+                for (const group of mesh.geometry.groups) {
+                    if (group.count) faceRuns.push({...group, faceSize: 6, connectedClip: false});
+                }
+            }
+            const geometryData = {
+                attributes,
+                index: indexed,
+                groups: mesh.geometry.groups.map(group => ({...group})),
+                ...(faceRuns.length ? {face_runs: faceRuns} : {}),
+            };
             const clip = connectedClip?.get(mesh.geometry);
             if (clip) {
                 if (!terrainConnectedClipSnapshots.has(clip)) terrainConnectedClipSnapshots.set(clip,{...clip,data:bytesToBase64(clip.data)});
@@ -29230,12 +30553,16 @@ const BedrockStructureStudioPlugin = (() => {
             const materials = sourceMaterialsForChunk(mesh).map(material => ({map:textureRef(material.map),color:material.color?.getHex() ?? 0xffffff,
                 alphaTest:material.alphaTest || 0,transparent:material.transparent === true,opacity:material.opacity ?? 1,
                 depthWrite:material.depthWrite !== false,side:material.side,vertexColors:material.vertexColors === true,atlas:material.userData?.bedrockAtlas === true}));
-            const owner = preview.chunkElementByKey?.get(mesh.userData?.chunkId);
-            let visible = owner?.visibility !== false;
-            for (let parent=mesh.parent;parent&&parent!==Canvas.scene;parent=parent.parent) if (!parent.visible) visible=false;
-            sections.push({type:'mesh',uuid:`terrain-section-${mesh.userData?.chunkId || mesh.uuid}`,name:owner?.name || 'Terrain section',visibility:visible,
+            const owner = preview.chunkElementByKey?.get(source.userData?.chunkId);
+            let visible = owner ? owner.visibility !== false : source.userData.bedrockManualVisible !== false;
+            for (let parent = source.parent; parent && parent !== Canvas.scene; parent = parent.parent) {
+                if (!parent.userData?.bedrockTerrainCullGroup && !parent.visible) visible = false;
+            }
+            const id = source.userData.chunkId || source.uuid;
+            sections.push({type:'mesh',uuid:`terrain-section-${id}${source === mesh ? '' : ':' + (layer?.id || 'unassigned')}`,name:owner?.name || 'Terrain section',visibility:visible,
                 matrix:new THREE.Matrix4().multiplyMatrices(inverse,mesh.matrixWorld).toArray(),
                 terrain_layer:Number(mesh.userData?.bedrockChunkLayer || 0),terrain_render_layer:mesh.userData?.bedrockRenderLayer || 'opaque',
+                ...(layer ? {terrain_layer_id:layer.id,terrain_layer_name:terrainLayerName(layer)} : {}),
                 terrain_geometry:geometryData,terrain_materials:materials});
         }
         return {version:1,centered_grid:Format.centered_grid===true,uuid:'lightflow-terrain-root',name:Project.name || 'Minecraft terrain',
@@ -29251,7 +30578,8 @@ const BedrockStructureStudioPlugin = (() => {
     }
 
     function sourceMaterialsForChunk(mesh) {
-        const source = mesh?.userData?.bedrockLightflowSourceMaterials || mesh?.material;
+        const source = terrainDetailOriginalMaterials.get(mesh) || mesh?.userData?.bedrockLightflowSourceMaterials
+            || terrainNativePreviewSources.get(mesh) || mesh?.material;
         return Array.isArray(source) ? source : source ? [source] : [];
     }
 
@@ -29362,10 +30690,11 @@ const BedrockStructureStudioPlugin = (() => {
         const repeat = geometry.getAttribute?.('bedrockGreedyRepeat');
         const tileUv = geometry.getAttribute?.('bedrockTileUv');
         const atlasRect = geometry.getAttribute?.('bedrockAtlasRect');
+        const offset = sourceMesh.position;
         const vectors = sourceIndices.map(sourceIndex => [
-            position.getX(sourceIndex),
-            position.getY(sourceIndex),
-            position.getZ(sourceIndex),
+            position.getX(sourceIndex) + (offset?.x || 0),
+            position.getY(sourceIndex) + (offset?.y || 0),
+            position.getZ(sourceIndex) + (offset?.z || 0),
         ]);
         const vertexKeys = mesh.addVertices(...vectors);
         const texture = textureForBakedMaterial(material, textureCache, createdTextures);
@@ -29705,9 +31034,12 @@ const BedrockStructureStudioPlugin = (() => {
                 .filter(Boolean)
         );
         const isEffectivelyVisible = mesh => {
-            let current = mesh;
+            const data = mesh.userData;
+            if (data?.bedrockManualVisible === false) return false;
+            if (!mesh.visible && !data?.bedrockDetailHidden && !data?.bedrockDistanceCulled && !data?.bedrockRegionHidden) return false;
+            let current = mesh.parent;
             while (current) {
-                if (current.visible === false) return false;
+                if (current.visible === false && !current.userData?.bedrockTerrainCullGroup) return false;
                 current = current.parent;
             }
             return true;
@@ -30324,6 +31656,8 @@ const BedrockStructureStudioPlugin = (() => {
                             if (Object.keys(next.value || {}).length) runtime.positionData.set(key, stringifyTypedNBT(next));
                             else runtime.positionData.delete(key);
                             touchLogicalRuntime(runtime, {rebuildIndex: false});
+                            const position = bedPositionDirtyHint(runtime, key);
+                            if (position) scheduleOptimizedPreviewRebuild(0, [{position}]);
                             syncStructurePanel();
                             return true;
                         },
@@ -31539,6 +32873,7 @@ const BedrockStructureStudioPlugin = (() => {
             acacia_planks: 'planks_acacia',
             dark_oak_planks: 'planks_big_oak',
             dirt_path: 'grass_path',
+            short_grass: 'tallgrass',
         });
         const flipbookByAtlasTile = new Map();
         const flipbookByPath = new Map();
@@ -32051,7 +33386,7 @@ const BedrockStructureStudioPlugin = (() => {
             const semanticFace = semanticFaceForAxis(definition, face, states);
             if (textures[semanticFace] != null) return textures[semanticFace];
             if (semanticFace === 'cross') {
-                const upper = Number(states?.upper_block_bit ?? states?.upper_block ?? 0);
+                const upper = stateBoolean(states, 'upper_block_bit', 'upper_block');
                 if (upper && textures.up != null) return textures.up;
                 if (!upper && textures.down != null) return textures.down;
                 if (textures.side != null) return textures.side;
@@ -32772,6 +34107,14 @@ const BedrockStructureStudioPlugin = (() => {
             return compiled || null;
         }
 
+        function resolveBedShape(states) {
+            const index = stateNumber(states, 14, 'bed_color', 'color');
+            const color = Object.keys(BedrockStructureParser.BEDROCK_BED_COLORS)[index] || 'red';
+            const texture = [color, color === 'light_gray' ? 'silver' : null]
+                .find(name => name && resolveFile(`textures/entity/bed/${name}`));
+            return texture ? makeShape('bed', [], {quads:bedSurfaceQuads(states, texture), occludes:false}) : null;
+        }
+
         function customMaterialDefinition(instances, token, context = null) {
             if (!instances || typeof instances !== 'object' || Array.isArray(instances)) return null;
             let key = Object.prototype.hasOwnProperty.call(instances, token) ? token : '*';
@@ -32814,6 +34157,19 @@ const BedrockStructureStudioPlugin = (() => {
         function resolveMaterial(blockName, states, token, fallbackFace = 'north', position = [0,0,0], renderOptions = null) {
             const solidWater = solidWaterDescriptor(blockName);
             if (solidWater) return solidWater;
+            if (token === 'bedrock:redstone/cross' || token === 'bedrock:redstone/line') {
+                const tile = token.endsWith('/line') ? 'redstone_dust_line' : 'redstone_dust_cross';
+                return resolveFaceUncached(blockName, states, fallbackFace, position, renderOptions, false, tile);
+            }
+            if (String(token).startsWith('bedrock:sign/')) {
+                const wood = token.slice('bedrock:sign/'.length);
+                const legacy = {oak:'sign', dark_oak:'sign_darkoak'}[wood] || `sign_${wood}`;
+                for (const name of [legacy, `${wood}_sign`]) {
+                    const reference = `textures/entity/${name}`;
+                    if (resolveFile(reference)) return resolveMaterial(blockName, states, `bedrock:entity/${name}`, fallbackFace, position, renderOptions);
+                }
+                return null;
+            }
             if (String(token).startsWith('bedrock:cauldron/')) {
                 const contents = String(token).slice('bedrock:cauldron/'.length);
                 if (['water','lava','powder_snow'].includes(contents)) {
@@ -32896,7 +34252,7 @@ const BedrockStructureStudioPlugin = (() => {
                     if (legacyTextureNameMap[terrainName]) names.push(legacyTextureNameMap[terrainName]);
                     for (const name of names) {
                         const descriptor = resolveFaceUncached(`minecraft:${name}`, states, fallbackFace, position, renderOptions,
-                            false, null, tintedPlantHalf ? blockName : undefined);
+                            false, null, tintedPlantHalf || fallbackFace === 'cross' ? blockName : undefined);
                         if (descriptor?.material) return descriptor;
                     }
                     // A Bedrock resource pack may not contain Java's separate
@@ -32940,7 +34296,8 @@ const BedrockStructureStudioPlugin = (() => {
                         }
                     }
                     if (texture) {
-                        const mode = tintedPlantHalf ? blockRenderMode(blockName, renderOptions, states)
+                        const mode = fallbackFace === 'cross' ? crossFaceRenderMode(blockRenderMode(blockName, renderOptions, states))
+                            : tintedPlantHalf ? blockRenderMode(blockName, renderOptions, states)
                             : original.startsWith('entity/') ? 'opaque'
                             : /^block\/mangrove_roots_/.test(original) ? 'alpha_test_single_sided'
                             : /(?:door|torch|lantern|fire|flower|petals|grass|leaves|mangrove_roots|vine|moss|sapling|candle|sculk_sensor_tendril)/.test(original)
@@ -33055,6 +34412,7 @@ const BedrockStructureStudioPlugin = (() => {
         }
 
         function blockRenderMode(blockName, renderOptions = null, states = {}) {
+            if (isRedstoneDust(blockName)) return 'alpha_test';
             const mode = blockDictionary?.resolve(blockName, states)?.appearance?.renderMethod;
             if (['opaque', 'alpha_test', 'alpha_test_single_sided', 'blend'].includes(mode)) return mode;
             const id = String(blockName).replace(/^.*:/, '').toLowerCase();
@@ -33071,7 +34429,7 @@ const BedrockStructureStudioPlugin = (() => {
         }
 
         function solidWaterDescriptor(blockName) {
-            if (Project?.mcstructure_solid_water !== true || liquidFamily(blockName) !== 'water') return null;
+            if (liquidFamily(blockName) !== 'water' || typeof Project === 'undefined' || Project?.mcstructure_solid_water !== true) return null;
             const tint = normalizeTintHex(biomeWaterAppearance().color).css;
             const key = `solid-water:${tint}`;
             if (customMaterialDescriptorCache.has(key)) return customMaterialDescriptorCache.get(key);
@@ -33346,7 +34704,8 @@ const BedrockStructureStudioPlugin = (() => {
             const texture = getTexture(filePath);
             if (!texture) return null;
 
-            const mode = blockRenderMode(appearanceBlockName, renderOptions, states);
+            const blockMode = blockRenderMode(appearanceBlockName, renderOptions, states);
+            const mode = face === 'cross' ? crossFaceRenderMode(blockMode) : blockMode;
             const identifier = String(blockName).replace(/^.*:/, '');
             const isGrassBlock = identifier === 'grass_block' || identifier === 'grass';
             const isGrassTop = isGrassBlock && (alias === 'grass_top' || face === 'up');
@@ -33355,7 +34714,7 @@ const BedrockStructureStudioPlugin = (() => {
                 && (alias === 'grass_side' || /grass_side(?:\.|$)/.test(String(variant.path || '')));
             const tintMethod = renderOptions?.inventoryCarried === true || snowyGrassSide ? 'none'
                 : vanillaTintMethod(appearanceBlockName, states, alias || '', String(variant.path || ''), face);
-            let tint = tintMethod !== 'none'
+            let tint = isRedstoneDust(blockName) ? redstoneDustTint(states) : tintMethod !== 'none'
                 ? tintColorForMethod(tintMethod)
                 : (variant.overlayColor || '#ffffff');
             let opacity = 1;
@@ -33653,6 +35012,7 @@ const BedrockStructureStudioPlugin = (() => {
             },
             resolveCube,
             resolveShape,
+            resolveBedShape,
             resolveMaterial,
             customGeometryStatus,
             atlasStats() {
@@ -33878,13 +35238,13 @@ const BedrockStructureStudioPlugin = (() => {
         structurePackLibrary=createLightflowPackLibrary({fs,path,root,Zip:typeof JSZip!=='undefined'?JSZip:null,hash:value=>crypto.createHash('sha256').update(value).digest('hex'),fetchBytes,fetchRange,parseJson:content=>typeof autoParseJSON==='function'?autoParseJSON(content,false):JSON.parse(content)});
         structurePackLibrary.fs=fs;return structurePackLibrary;
     }
-    async function installStructurePackFolder(folder,metadata={}) {
-        const sourceFs=require('node:fs',{scope:folder,optional:true,message:structurePackText('Read and copy this pack into the persistent library.','Leer y copiar este pack a la biblioteca persistente.')});if(!sourceFs)throw Error('Folder access was not granted');return getStructurePackLibrary().importFolder(folder,metadata,{fs:sourceFs});
+    async function installStructurePackFolder(folder,metadata={},options={}) {
+        const sourceFs=require('node:fs',{scope:folder,optional:true,message:structurePackText('Read and copy this pack into the persistent library.','Leer y copiar este pack a la biblioteca persistente.')});if(!sourceFs)throw Error('Folder access was not granted');return getStructurePackLibrary().importFolder(folder,metadata,{...options,fs:sourceFs});
     }
     function structurePackIds(project = isStructureProject() ? Project : null) {
         if(!project)return getStructurePackLibrary(false)?.defaults()||[];
         const source=project.mcstructure_resource_pack_stack_json;
-        if(source){const ids=JSON.parse(source);if(!Array.isArray(ids)||!ids.every(id=>typeof id==='string'))throw Error('Invalid project resource-pack stack');return ids;}
+        if(source){const ids=JSON.parse(source);if(!Array.isArray(ids)||!ids.every(id=>typeof id==='string'))throw Error('Invalid project resource-pack stack');return getStructurePackLibrary(false)?.filterRemoved(ids) || ids;}
         return getStructurePackLibrary(false)?.defaults()||[];
     }
     function structurePackResourcePath(project = window.Project) {
@@ -33976,7 +35336,13 @@ const BedrockStructureStudioPlugin = (() => {
         const distributionLabel=pack=>pack?.source==='mojang'?((pack.variant==='min'||/-min\.zip$/i.test(pack.downloadUrl||''))?text('Min · definitions only','Min · sólo definiciones'):text('Complete · textures','Completo · texturas')):'';
         const entry=id=>library.list().find(pack=>pack.id===id),items=()=>library.list().filter(pack=>!pack.missing).map(pack=>({id:pack.id,name:[pack.name,pack.release||pack.version.join('.'),distributionLabel(pack)].filter(Boolean).join(' · '),icon:'folder_special'}));
         const makeSource=(id,selectable=true)=>({type:'texture_source',value:id,action_icon:selectable?'expand_more':ids.includes(id)?'check':'add',onActivate:selectable?undefined:()=>{if(!ids.includes(id)){ids.push(id);mountLists();status(text('Added to draft stack','Añadido a la pila del borrador'));}else{dialog.form.form_data.section.setValue('project');dialog.form.update();}},label:entry(id)?.name||text('Missing pack','Pack no encontrado'),preview_source:()=>icon(id),value_label:()=>{const pack=entry(id);return pack?[pack.release||pack.version.join('.'),distributionLabel(pack),pack.missing?text('Missing files','Archivos ausentes'):''].filter(Boolean).join(' · '):id;},onChoose:selectable?undefined:value=>{if(!ids.includes(value)){ids.push(value);mountLists();status(text('Added to draft stack','Añadido a la pila del borrador'));}},items:selectable?()=>items().filter(item=>item.id===id||!ids.includes(item.id)):[{id,name:text('Add to active stack','Añadir a la pila activa'),icon:'add'}]});
-        const mountLists=()=>{forms.forEach(form=>form.delete?.());forms=[];for(const [field,list,editable] of [['active',ids.slice().reverse(),true],['installed',library.list().map(p=>p.id),false]]){const bar=dialog.form.form_data[field].bar;bar.replaceChildren();bar.style.setProperty('overflow-y','auto','important');bar.style.setProperty('overflow-x','hidden','important');if(!list.length){const empty=document.createElement('p');empty.textContent=editable?text('No packs active. Install Vanilla as a base, then add overrides.','Sin packs activos. Instala Vanilla como base y añade packs encima.'):text('Install a folder or archive, or download Vanilla.','Instala una carpeta o archivo, o descarga Vanilla.');bar.append(empty);}list.forEach(id=>{const row=document.createElement('div');row.className='lf-pack-library-row';row.style.display='block';row.style.width='100%';const config={source:makeSource(id,editable)};if(editable){const index=ids.indexOf(id);config.up={type:'action_button',semantic_button:true,icon:'arrow_upward',text:'',description:text('Higher priority','Mayor prioridad'),disabled:index===ids.length-1,click:()=>{[ids[index],ids[index+1]]=[ids[index+1],ids[index]];mountLists();}};config.down={type:'action_button',semantic_button:true,icon:'arrow_downward',text:'',description:text('Lower priority','Menor prioridad'),disabled:index===0,click:()=>{[ids[index],ids[index-1]]=[ids[index-1],ids[index]];mountLists();}};config.remove={type:'action_button',semantic_button:true,icon:'close',text:'',description:text('Deactivate pack','Desactivar pack'),click:()=>{ids=ids.filter(value=>value!==id);mountLists();}};}
+        const mountLists=()=>{forms.forEach(form=>form.delete?.());forms=[];for(const [field,list,editable] of [['active',ids.slice().reverse(),true],['installed',library.list().map(p=>p.id),false]]){const bar=dialog.form.form_data[field].bar;bar.replaceChildren();bar.style.setProperty('overflow-y','auto','important');bar.style.setProperty('overflow-x','hidden','important');if(!list.length){const empty=document.createElement('p');empty.textContent=editable?text('No packs active. Install Vanilla as a base, then add overrides.','Sin packs activos. Instala Vanilla como base y añade packs encima.'):text('Install a folder or archive, or download Vanilla.','Instala una carpeta o archivo, o descarga Vanilla.');bar.append(empty);}list.forEach(id=>{const row=document.createElement('div');row.className='lf-pack-library-row';row.style.display='block';row.style.width='100%';const config={source:makeSource(id,editable)};
+                if(!editable) {
+                    const title = text('Manage pack', 'Gestionar pack') + ' · ' + (entry(id)?.name || id);
+                    config.manage = {type:'action_button', semantic_button:true, icon:'more_horiz', background:'transparent',
+                        title, description:title, click:(event, field)=>openPackActions(id, event.currentTarget || field.node)};
+                }
+                if(editable){const index=ids.indexOf(id);config.up={type:'action_button',semantic_button:true,icon:'arrow_upward',text:'',description:text('Higher priority','Mayor prioridad'),disabled:index===ids.length-1,click:()=>{[ids[index],ids[index+1]]=[ids[index+1],ids[index]];mountLists();}};config.down={type:'action_button',semantic_button:true,icon:'arrow_downward',text:'',description:text('Lower priority','Menor prioridad'),disabled:index===0,click:()=>{[ids[index],ids[index-1]]=[ids[index-1],ids[index]];mountLists();}};config.remove={type:'action_button',semantic_button:true,icon:'close',text:'',description:text('Deactivate pack','Desactivar pack'),click:()=>{ids=ids.filter(value=>value!==id);mountLists();}};}
                 const form=new InputForm((window.LightManagerUI?.prepareForm || (form => form))(config));forms.push(form);row.append(form.node);bar.append(row);
                 row.dataset.editable=String(editable);
                 if(editable){
@@ -33987,16 +35353,92 @@ const BedrockStructureStudioPlugin = (() => {
                 }
                 const source=row.querySelector('.lightflow_texture_pick');source.title=entry(id)?.name||id;
 form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index]=result.source;mountLists();}else if(!ids.includes(id)){ids.push(id);mountLists();status(text('Added to draft stack','Añadido a la pila del borrador'));}});});}const count=dialog.object?.querySelector('.lf-pack-count');if(count)count.textContent=text(ids.length+' active',ids.length+' activos');};
-        const run=async task=>{if(busy)return;busy=true;status(text('Working…','Procesando…'));try{await task();if(alive){mountLists();status(text('Ready. Apply changes to use this stack.','Listo. Aplica los cambios para usar esta pila.'));}}catch(error){if(alive)status(error.message);}finally{busy=false;}};
+        const run=async task=>{if(!alive||busy)return;busy=true;status(text('Working…','Procesando…'));try{await task();if(alive){mountLists();status(text('Ready. Apply changes to use this stack.','Listo. Aplica los cambios para usar esta pila.'));}}catch(error){if(alive)status(error.message);}finally{busy=false;}};
         let lastProgress=0;const transferProgress=info=>{const now=Date.now();if(now-lastProgress<150&&info.completed!==info.total)return;lastProgress=now;status(info.phase==='download'?text('Downloading ','Descargando ')+(info.received/1048576).toFixed(1)+' MB'+(info.total?' / '+(info.total/1048576).toFixed(1)+' MB':''):text('Installing files ','Instalando archivos ')+info.completed+' / '+info.total);};
         const addPack=pack=>{if(alive&&!ids.includes(pack.id)){if(pack.source==='mojang'){ids=ids.filter(id=>entry(id)?.source!=='mojang');ids.unshift(pack.id);}else ids.push(pack.id);}};
-        const folder=()=>{const selected=Blockbench.pickDirectory({title:text('Install resource-pack folder','Instalar carpeta de recursos')});if(selected)run(async()=>{addPack(await installStructurePackFolder(selected));});};
-        const archive=()=>Blockbench.import({type:text('Bedrock resource pack','Paquete de recursos Bedrock'),extensions:['mcpack','mcpacks','zip'],readtype:'buffer'},files=>{if(files?.[0])run(async()=>{const controller=new AbortController();activeTransfer=controller;structurePackTransfers.add(controller);try{addPack(await library.importArchive(files[0].content,files[0].name,{}, {signal:controller.signal,onProgress:transferProgress}));}finally{structurePackTransfers.delete(controller);activeTransfer=null;}});});
+        const installArchive = async (file, replaceId) => {
+            const controller = new AbortController();
+            activeTransfer = controller;
+            structurePackTransfers.add(controller);
+            try {
+                return await library.importArchive(file.content, file.name, {sourcePath:file.path},
+                    {replaceId, signal:controller.signal, onProgress:transferProgress});
+            } finally {
+                structurePackTransfers.delete(controller);
+                activeTransfer = null;
+            }
+        };
+        const installOrReplace = async (install, id) => {
+            const pack = await install();
+            if (!alive) return;
+            if (id) notifyStructurePackResources();
+            else addPack(pack);
+        };
+        const folder = id => {
+            if (!alive || busy) return;
+            const selected = Blockbench.pickDirectory({title:id ? text('Choose replacement pack folder','Elegir carpeta de reemplazo') : text('Install resource-pack folder','Instalar carpeta de recursos')});
+            if (selected) run(() => installOrReplace(() => installStructurePackFolder(selected, {}, {replaceId:id}), id));
+        };
+        const archive = id => {
+            if (!alive || busy) return;
+            Blockbench.import({type:text('Bedrock resource pack','Paquete de recursos Bedrock'),extensions:['mcpack','mcpacks','zip'],readtype:'buffer'}, files => {
+                if (files?.[0]) run(() => installOrReplace(() => installArchive(files[0], id), id));
+            });
+        };
+        const reloadPack = pack => run(() => installOrReplace(() => {
+            if (pack.sourceKind === 'folder') return installStructurePackFolder(pack.sourcePath, {}, {replaceId:pack.id});
+            // The Desktop file reader calls back synchronously when a file was read.
+            let file;
+            Blockbench.read([pack.sourcePath], {readtype:'buffer', errorbox:false}, files => { file = files[0]; });
+            if (!file) throw Error(text('Could not read the original archive. Choose another archive to relink it.',
+                'No se pudo leer el archivo original. Elige otro archivo para volver a vincularlo.'));
+            return installArchive(file, pack.id);
+        }, pack.id));
+        const openPackActions = (id, anchor) => {
+            const pack = entry(id);
+            if (!alive || busy || !pack) return;
+            const actions = [
+                {name:text('Choose another folder…','Elegir otra carpeta…'), icon:'folder_open', click:() => folder(id)},
+                {name:text('Choose another archive…','Elegir otro archivo…'), icon:'archive', click:() => archive(id)}
+            ];
+            if (pack.sourcePath && ['folder','archive'].includes(pack.sourceKind)) {
+                actions.unshift({name:text('Reload from source','Recargar desde el origen'), icon:'refresh', click:() => reloadPack(pack)});
+            }
+            actions.push('_', {name:text('Remove from library…','Eliminar de la biblioteca…'), icon:'delete', click:() => {
+                Blockbench.showMessageBox({
+                    title:text('Remove resource pack?','¿Eliminar pack de recursos?'),
+                    message:text('This removes the installed copy and its stack entries. The original folder or archive stays on disk.',
+                        'Se eliminará la copia instalada de la biblioteca y se quitará de las pilas. La carpeta o el archivo original seguirá en disco.'),
+                    buttons:[text('Remove','Eliminar'),'dialog.cancel'],confirm:0,cancel:1
+                }, button => {
+                    if (button !== 0) return;
+                    run(() => {
+                        if (!library.remove(id)) return;
+                        ids = ids.filter(value => value !== id);
+                        notifyStructurePackResources();
+                    });
+                });
+            }});
+            new Menu(actions).open(anchor);
+        };
         const loadReleases=()=>run(async()=>{const page=await fetchStructurePackReleases(releasePage+1);releasePage++;releases.push(...page.filter(next=>!releases.some(old=>old.id===next.id)));if(releasePage===1){const response=await fetch('https://api.github.com/repos/Mojang/bedrock-samples/releases/latest');if(response.ok){const stable=await response.json();if(stable.assets?.some(asset=>/\.zip$/i.test(asset.name))){if(!releases.some(item=>item.id===stable.id))releases.unshift(stable);if(!dialog.getFormResult().release)dialog.form.form_data.release.setValue(stable.tag_name);}}}});
         const download=()=>run(async()=>{const tag=String(dialog.getFormResult().release||'').trim();if(!tag)throw Error(text('Choose a release first.','Elige una versión primero.'));let release=releases.find(item=>item.tag_name===tag);if(!release){const response=await fetch('https://api.github.com/repos/Mojang/bedrock-samples/releases/tags/'+encodeURIComponent(tag));if(!response.ok)throw Error('GitHub HTTP '+response.status);release=await response.json();}const accepted=await promptStructurePackEula(dialog);if(!accepted)return;const controller=new AbortController();activeTransfer=controller;structurePackTransfers.add(controller);try{addPack(await library.downloadOfficial(release,{accepted:true,signal:controller.signal,variant:dialog.getFormResult().distribution,onProgress:transferProgress}));}finally{structurePackTransfers.delete(controller);activeTransfer=null;}});
+        const openLibraryFolder = async () => {
+            try {
+                const shell = require('shell', {optional:true, message:text(
+                    'Open the resource-pack library in your file manager.',
+                    'Abrir la biblioteca de paquetes en el explorador de archivos.')});
+                if (!shell) throw Error(text('Permission to open the library folder was denied.', 'No se concedió permiso para abrir la carpeta de biblioteca.'));
+                library.fs.mkdirSync(library.root, {recursive:true});
+                const failure = await shell.openPath(library.root);
+                if (failure) throw Error(failure);
+            } catch (error) {
+                status(text('Could not open the library folder. ', 'No se pudo abrir la carpeta de biblioteca. ') + (error?.message || error));
+            }
+        };
         const close=()=>{if(!alive)return;alive=false;activeTransfer?.abort();forms.forEach(form=>form.delete?.());forms=[];dialog.hide();dialog.delete();structurePackDialogs.delete(dialog);};
         const tab=value=>result=>result.section===value;
-        const dialog=createStructureDialog({id:'lightflow_structure_pack_library',title:text('Resource packs','Paquetes de recursos'),width:720,buttons:[owner?text('Apply stack','Aplicar pila'):text('Save defaults','Guardar preferencias'),'dialog.cancel'],form:{section:{type:'tab_select',variant:'panel_tabs',value:['project','library','vanilla'].includes(options.section)?options.section:(owner?'project':'library'),options:{project:{name:owner?text('Project stack','Pila del proyecto'):text('Default stack','Pila predeterminada'),icon:'layers'},library:{name:text('Library','Biblioteca'),icon:'folder_special'},vanilla:{name:'Minecraft Vanilla',icon:'download'}}},project_heading:{type:'bar_display',expand:true,value:'',condition:tab('project')},library_heading:{type:'bar_display',expand:true,value:'',condition:tab('library')},vanilla_heading:{type:'bar_display',expand:true,value:'',condition:tab('vanilla')},active:{type:'bar_display',value:'',expand:true,condition:tab('project')},add:{type:'action_button',icon:'add',text:text('Add pack','Añadir pack'),condition:tab('project'),click:event=>{const available=items().filter(item=>!ids.includes(item.id));new Menu(available.map(item=>({name:item.name,icon:item.icon,click:()=>{ids.push(item.id);mountLists();}}))).open(event);}},defaults:{type:'checkbox',style:'toggle_switch',label:text('Use this stack for new projects','Usar esta pila en proyectos nuevos'),value:false,condition:result=>!!owner&&result.section==='project'},installed:{type:'bar_display',value:'',expand:true,condition:tab('library')},folder:{type:'action_button',icon:'folder_open',text:text('Install folder','Instalar carpeta'),condition:tab('library'),click:folder},archive:{type:'action_button',icon:'archive',text:text('Install .mcpack / .zip','Instalar .mcpack / .zip'),condition:tab('library'),click:archive},location:{type:'action_button',semantic_button:true,icon:'folder_open',text:text('Open library folder','Abrir carpeta de biblioteca'),description:library.root,condition:tab('library'),click:()=>Blockbench.showItemInFolder(library.root)},catalog:{type:'action_button',icon:'refresh',text:text('Browse releases','Consultar versiones'),condition:tab('vanilla'),click:loadReleases},release:{type:window.FormElement?.types?.block_select?'block_select':'text',label:text('Release or version tag','Release o etiqueta de versión'),value:'',placeholder:'v1.26…',default_icon:'download',browse_label:text('Official releases','Versiones oficiales'),options:()=>releases.map(item=>({id:item.tag_name,name:item.name+(item.prerelease?' · Preview':'')})),condition:tab('vanilla')},distribution:{type:'enum_select',label:text('Contents','Contenido'),value:'render',options:{render:text('Render only · textures, models and definitions','Sólo render · texturas, modelos y definiciones'),full:text('Complete Mojang samples · includes audio and tooling','Muestras completas de Mojang · incluye audio y herramientas')},condition:tab('vanilla')},download:{type:'action_button',semantic_button:true,background:'var(--color-accent)',color:'var(--color-accent_text)',icon:'download',text:text('Install Vanilla','Instalar Vanilla'),condition:tab('vanilla'),click:download},license:{type:'action_button',icon:'description',text:text('License & EULA','Licencia y EULA'),condition:tab('vanilla'),click:()=>Blockbench.openLink('https://github.com/Mojang/bedrock-samples/blob/main/LICENSE.md')},status:{type:'bar_display',paragraph:true,expand:true,value:''}},onConfirm(result){if(busy){status(text('Wait for installation to finish.','Espera a que termine la instalación.'));return false;}try{if(owner&&Project!==owner)throw Error(text('The owning project is no longer selected.','El proyecto original ya no está seleccionado.'));if(owner&&!applyStructurePackStack(ids,owner))return false;if(result.defaults||!owner){library.setDefaults(ids);rememberResourcePackPath(library.compose(ids)||'');notifyStructurePackResources();}close();}catch(error){status(error.message);return false;}return false;},onCancel(){close();return false;}});
+        const dialog=createStructureDialog({id:'lightflow_structure_pack_library',title:text('Resource packs','Paquetes de recursos'),width:720,buttons:[owner?text('Apply stack','Aplicar pila'):text('Save defaults','Guardar preferencias'),'dialog.cancel'],form:{section:{type:'tab_select',variant:'panel_tabs',value:['project','library','vanilla'].includes(options.section)?options.section:(owner?'project':'library'),options:{project:{name:owner?text('Project stack','Pila del proyecto'):text('Default stack','Pila predeterminada'),icon:'layers'},library:{name:text('Library','Biblioteca'),icon:'folder_special'},vanilla:{name:'Minecraft Vanilla',icon:'download'}}},project_heading:{type:'bar_display',expand:true,value:'',condition:tab('project')},library_heading:{type:'bar_display',expand:true,value:'',condition:tab('library')},vanilla_heading:{type:'bar_display',expand:true,value:'',condition:tab('vanilla')},active:{type:'bar_display',value:'',expand:true,condition:tab('project')},add:{type:'action_button',icon:'add',text:text('Add pack','Añadir pack'),condition:tab('project'),click:event=>{const available=items().filter(item=>!ids.includes(item.id));new Menu(available.map(item=>({name:item.name,icon:item.icon,click:()=>{ids.push(item.id);mountLists();}}))).open(event);}},defaults:{type:'checkbox',style:'toggle_switch',label:text('Use this stack for new projects','Usar esta pila en proyectos nuevos'),value:false,condition:result=>!!owner&&result.section==='project'},installed:{type:'bar_display',value:'',expand:true,condition:tab('library')},folder:{type:'action_button',icon:'folder_open',text:text('Install folder','Instalar carpeta'),condition:tab('library'),click:()=>folder()},archive:{type:'action_button',icon:'archive',text:text('Install .mcpack / .zip','Instalar .mcpack / .zip'),condition:tab('library'),click:()=>archive()},location:{type:'action_button',semantic_button:true,icon:'folder_open',text:text('Open library folder','Abrir carpeta de biblioteca'),description:library.root,condition:tab('library'),click:openLibraryFolder},catalog:{type:'action_button',icon:'refresh',text:text('Browse releases','Consultar versiones'),condition:tab('vanilla'),click:loadReleases},release:{type:window.FormElement?.types?.block_select?'block_select':'text',label:text('Release or version tag','Release o etiqueta de versión'),value:'',placeholder:'v1.26…',default_icon:'download',browse_label:text('Official releases','Versiones oficiales'),options:()=>releases.map(item=>({id:item.tag_name,name:item.name+(item.prerelease?' · Preview':'')})),condition:tab('vanilla')},distribution:{type:'enum_select',label:text('Contents','Contenido'),value:'render',options:{render:text('Render only · textures, models and definitions','Sólo render · texturas, modelos y definiciones'),full:text('Complete Mojang samples · includes audio and tooling','Muestras completas de Mojang · incluye audio y herramientas')},condition:tab('vanilla')},download:{type:'action_button',semantic_button:true,background:'var(--color-accent)',color:'var(--color-accent_text)',icon:'download',text:text('Install Vanilla','Instalar Vanilla'),condition:tab('vanilla'),click:download},license:{type:'action_button',icon:'description',text:text('License & EULA','Licencia y EULA'),condition:tab('vanilla'),click:()=>Blockbench.openLink('https://github.com/Mojang/bedrock-samples/blob/main/LICENSE.md')},status:{type:'bar_display',paragraph:true,expand:true,value:''}},onConfirm(result){if(busy){status(text('Wait for installation to finish.','Espera a que termine la instalación.'));return false;}try{if(owner&&Project!==owner)throw Error(text('The owning project is no longer selected.','El proyecto original ya no está seleccionado.'));if(owner&&!applyStructurePackStack(ids,owner))return false;if(result.defaults||!owner){library.setDefaults(ids);rememberResourcePackPath(library.compose(ids)||'');notifyStructurePackResources();}close();}catch(error){status(error.message);return false;}return false;},onCancel(){close();return false;}});
         structurePackDialogs.add(dialog);dialog.show();
         const heading=(field,title,subtitle,actions)=>{
             const bar=dialog.form.form_data[field].bar;bar.replaceChildren();bar.classList.add('lf-pack-heading');
@@ -34008,7 +35450,7 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
             for(const key of actions){const actionBar=dialog.form.form_data[key].bar;actionBar.style.width='auto';tools.append(actionBar);}bar.append(tools);
         };
         heading('project_heading',owner?text('Active packs','Packs activos'):text('Default packs','Packs predeterminados'),text('Higher packs override those below. Keep Vanilla at the base.','Los packs superiores sobrescriben los inferiores. Mantén Vanilla en la base.'),['add']);
-        heading('library_heading',text('Installed packs','Packs instalados'),text('Stored locally. Select a pack to add it to your stack.','Guardados localmente. Selecciona un pack para añadirlo a la pila.'),['folder','archive']);
+        heading('library_heading',text('Installed packs','Packs instalados'),text('Select a pack to add it to your stack, or open its menu to manage it.','Selecciona un pack para añadirlo a la pila o abre su menú para gestionarlo.'),['folder','archive']);
         heading('vanilla_heading','Minecraft Vanilla',text('Render only skips audio, UI and documentation. Includes Terrain, particles and Environment resources.','Sólo render omite audio, interfaz y documentación. Incluye recursos de Terrain, partículas y Environment.'),['catalog']);
         const vanillaActions=document.createElement('div');vanillaActions.className='lf-pack-download-actions';const downloadBar=dialog.form.form_data.download.bar;downloadBar.before(vanillaActions);vanillaActions.append(downloadBar,dialog.form.form_data.license.bar);for(const actionBar of vanillaActions.children)actionBar.style.width='auto';
         const statusBar=dialog.form.form_data.status.bar;statusBar.setAttribute('role','status');statusBar.setAttribute('aria-live','polite');
@@ -34023,7 +35465,7 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
             #lightflow_structure_pack_library .lf-pack-count{font-size:12px;color:var(--color-subtle_text);white-space:nowrap;}
             #lightflow_structure_pack_library .lf-pack-library-row{display:block;width:100%;min-width:0;background:var(--color-back);border:1px solid var(--color-border);border-radius:8px;padding:6px;}
             #lightflow_structure_pack_library .lf-pack-library-row+.lf-pack-library-row{margin-top:6px;}
-            #lightflow_structure_pack_library .lf-pack-library-row>.form{display:grid;grid-template-columns:minmax(0,1fr);gap:4px;align-items:center;}
+            #lightflow_structure_pack_library .lf-pack-library-row>.form{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px;align-items:center;}
             #lightflow_structure_pack_library .lf-pack-library-row[data-editable=true]>.form{grid-template-columns:20px minmax(0,1fr) auto auto auto;}
             #lightflow_structure_pack_library .lf-pack-library-row .dialog_bar{min-width:0;margin:0;padding:0;}
             #lightflow_structure_pack_library .lf-pack-library-row .lightflow_texture_pick{border:0;background:transparent;padding:2px 4px;min-height:44px;box-shadow:none;}
@@ -34917,8 +36359,8 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
                     if(!root){Blockbench.showQuickMessage(text('The start pool selected an empty element.','El pool inicial eligió un elemento vacío.'),4000);return;}
                 }else await session.start(result.start,result.anchor,q);
             }
-            if(all)await session.generate();
-            else if(count)await session.step(result.connector);
+            if(all)await session.generate({checkActive:current});
+            else if(count)await session.step(result.connector,{checkActive:current});
             current();
             if(ensureLogicalRuntime().revision!==revision)throw Error('Terrain changed while planning jigsaw generation. Nothing was imported.');
             const finalize=all && state.finalize!==false && !session.describe().limited;
@@ -34955,10 +36397,25 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
                     run(async()=>{
                         remember(dialog.getFormResult());
                         if(typeof JSZip==='undefined')throw Error('ZIP support is unavailable.');
-                        const zip=await JSZip.loadAsync(files[0].content),entries=Object.values(zip.files).filter(e=>!e.dir&&/\.(nbt|mcstructure|json)$/i.test(e.name));
-                        if(entries.length>40000)throw Error('Jigsaw archive entry limit exceeded.');
+                        const archive=files[0].content;
+                        if(archive.byteLength>256*1024*1024)throw Error('Jigsaw archive size limit exceeded.');
+                        const zip=await JSZip.loadAsync(archive),allEntries=Object.values(zip.files);
+                        if(allEntries.length>40000)throw Error('Jigsaw archive entry limit exceeded.');
+                        const entries=allEntries.filter(e=>!e.dir&&/\.(nbt|mcstructure|json)$/i.test(e.name));
+                        for(const entry of entries){
+                            const original=(entry.unsafeOriginalName||entry.name).replace(/\\/g,'/');
+                            if(original.startsWith('/')||/^[a-z]:/i.test(original)||original.split('/').some(part=>!part||part==='.'||part==='..'))throw Error('Unsafe Jigsaw archive path: '+original);
+                        }
                         let total=0;
-                        await loadJigsawEntries(state.library,entries.map(e=>({name:e.name,read:async()=>{const bytes=await e.async('uint8array');total+=bytes.length;if(bytes.length>64*1024*1024||total>256*1024*1024)throw Error('Jigsaw archive read limit exceeded.');return bytes;}})));
+                        await loadJigsawEntries(state.library,entries.map(e=>({name:e.name,read:async()=>{
+                            const remaining=256*1024*1024-total;
+                            if(remaining<=0)throw Error('Jigsaw archive read limit exceeded.');
+                            const jarApi=typeof BedrockBrowserJarEmbedded!=='undefined'?BedrockBrowserJarEmbedded:require('./bedrock_browser_jar.js');
+                            const bytes=await jarApi.readBoundedZipEntry(e,Math.min(64*1024*1024,remaining));
+                            if(total+bytes.length>256*1024*1024)throw Error('Jigsaw archive read limit exceeded.');
+                            total+=bytes.length;
+                            return bytes;
+                        }})));
                     });
                 });
             }};
@@ -36683,14 +38140,78 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
     let refreshTerrainOutlinerControls = null;
     const terrainSectionOutlinerProjects = new WeakSet();
 
+    function indexedChunkState(preview, key) {
+        const element = preview.chunkElementByKey.get(key);
+        const data = preview.chunkMeshByKey.get(key)?.userData;
+        return {
+            visibility: element ? element.visibility !== false : data?.bedrockManualVisible !== false,
+            locked: element ? element.locked === true : data?.bedrockChunkLocked === true,
+            selected: !!element?.selected,
+            uuid: element?.uuid || data?.bedrockChunkOutlinerId,
+        };
+    }
+
+    function attachTerrainChunk(preview, mesh, state) {
+        const data = mesh.userData;
+        const renderLayer = data.bedrockRenderLayer;
+        const layerGroup = preview.layerGroups.get(renderLayer);
+        data.bedrockManualVisible = state.visibility !== false;
+        data.bedrockChunkLocked = state.locked === true;
+        if (state.uuid) data.bedrockChunkOutlinerId = state.uuid;
+        if (!(BakedChunkElementType && layerGroup && terrainSectionOutlinerProjects.has(preview.project))) {
+            const parent = layerGroup?.mesh || preview.root;
+            if (preview.renderTree) attachTerrainRenderRegion(preview.renderTree, parent, mesh, mesh.position.toArray().map(value => value / BLOCK_SIZE));
+            else parent.add(mesh);
+            applyOptimizedChunkVisibilityState(mesh);
+            return;
+        }
+        detachTerrainRenderRegion(preview.renderTree, mesh);
+        const key = data.chunkId;
+        const label = key.split(',', 3).join(', ');
+        const blocks = data.bedrockChunkRecords.length;
+        // The progressive pump or the Outliner toggle already schedules a paint.
+        const activePreviews = typeof window !== 'undefined' ? window.Preview?.all || [] : [];
+        const previousRenders = activePreviews.map(view => [view, view.render]);
+        for (const [view] of previousRenders) view.render = () => {};
+        try {
+            const element = new BakedChunkElementType({
+                name: `Chunk ${label} · ${blocks.toLocaleString()}`,
+                visibility: data.bedrockManualVisible,
+                locked: data.bedrockChunkLocked,
+                mcstructure_render_layer: renderLayer,
+                mcstructure_chunk_id: key,
+                mcstructure_chunk_blocks: blocks,
+                _preparedMesh: mesh,
+            }, data.bedrockChunkOutlinerId).addTo(layerGroup).init();
+            data.bedrockChunkOutlinerId = element.uuid;
+            preview.chunkElements.add(element);
+            preview.chunkElementByKey.set(key, element);
+        } finally {
+            for (const [view, render] of previousRenders) view.render = render;
+        }
+    }
+
     function setTerrainSectionOutlinerVisible(visible) {
         if (visible === terrainSectionOutlinerProjects.has(Project)) return;
         if (visible) terrainSectionOutlinerProjects.add(Project);
-        else {
-            terrainSectionOutlinerProjects.delete(Project);
-            for (const node of optimizedPreview?.chunkElements || []) if (node.selected) node.unselect?.();
+        else terrainSectionOutlinerProjects.delete(Project);
+        const preview = optimizedPreview;
+        if (preview?.project === Project) {
+            for (const [key, mesh] of preview.chunkMeshByKey) {
+                const state = indexedChunkState(preview, key);
+                const node = preview.chunkElementByKey.get(key);
+                if (node) {
+                    if (node.selected) node.unselect?.();
+                    node._bedrockKeepMesh = true;
+                    removeBakedChunkElement(node);
+                    preview.chunkElements.delete(node);
+                    preview.chunkElementByKey.delete(key);
+                }
+                attachTerrainChunk(preview, mesh, state);
+            }
         }
         if (typeof Outliner !== 'undefined' && Outliner.vue?.options) Outliner.updateNodeDisplayRules();
+        scheduleOptimizedChunkVisibilitySync();
     }
 
     function terrainOutlinerAction(id, title, icon, iconOff = icon) {
@@ -37133,6 +38654,43 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
         } catch (error) { Blockbench.showQuickMessage(error.message, 3000); }
     }
 
+    function showTerrainDistanceDetails() {
+        const t = structurePackText;
+        const actions = {
+            keep: t('Keep original', 'Mantener original'),
+            hide: t('Hide', 'Ocultar'),
+            opaque: t('Use opaque material', 'Usar material opaco'),
+        };
+        const form = Object.fromEntries(Object.entries(TERRAIN_DETAIL_LABELS).flatMap(([type, label]) => [
+            [type, {label: t(...label), type: 'select', options: actions, value: terrainDetailRules[type].action}],
+            [`${type}_distance`, {
+                label: t('Distance in blocks', 'Distancia en bloques'), type: 'number',
+                min: 1, max: 4096, step: 1, value: terrainDetailRules[type].distance,
+                condition: result => result?.[type] !== 'keep',
+            }],
+        ]));
+        createStructureDialog({
+            id: 'bedrock_structure_distance_details',
+            title: t('Distance detail', 'Detalle a distancia'),
+            form,
+            onConfirm(result) {
+                const previous = terrainDetailRules;
+                terrainDetailRules = normalizeTerrainDetailRules(Object.fromEntries(Object.keys(TERRAIN_DETAIL_LABELS).map(type =>
+                    [type, {action: result[type], distance: result[`${type}_distance`] ?? terrainDetailRules[type].distance}])));
+                terrainDetailRulesActive = Object.values(terrainDetailRules).some(rule => rule.action !== 'keep');
+                writeStudioPreferences({distanceDetails: terrainDetailRules});
+                const regroup = Object.keys(TERRAIN_DETAIL_LABELS).some(type =>
+                    (previous[type].action === 'keep') !== (terrainDetailRules[type].action === 'keep'));
+                if (regroup && optimizedPreview) {
+                    const world = terrainWorldPreview;
+                    buildOptimizedPreview();
+                    if (world) previewTerrainWorld(world.sourceWorld, world.sourceOptions).catch(error => warnOnce('world detail regroup', error));
+                }
+                scheduleOptimizedChunkVisibilitySync();
+            },
+        }).show();
+    }
+
     function structureWorkspaceForm() {
         const packPath = String(Project?.mcstructure_resource_pack_path || rememberedResourcePackPath() || '');
         const packName = packPath ? packPath.split(/[\\/]/).filter(Boolean).pop() : '';
@@ -37202,6 +38760,14 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
                 type: 'custom_checkbox', layout: 'space_between', animate: false,
                 label: structurePackText('Show chunks in Outliner', 'Mostrar chunks en el Outliner'),
                 value: terrainSectionOutlinerProjects.has(Project), condition: onTab('renderer'),
+            },
+            distance_details: {
+                type: 'action_button', icon: 'tune', semantic_button: true,
+                text: structurePackText('Distance detail…', 'Detalle a distancia…'),
+                description: structurePackText('Set what the viewport draws beyond a distance from the camera.',
+                    'Configura qué dibuja el visor a partir de una distancia de la cámara.'),
+                condition: onTab('renderer'),
+                click: showTerrainDistanceDetails,
             },
             render_layer_select: {
                 type: 'compact_select',
@@ -39447,6 +41013,18 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
     }
 
     function registerListeners() {
+        listeners.push(Blockbench.on('update_camera_position', () => scheduleOptimizedChunkVisibilitySync(24)));
+        listeners.push(Blockbench.on('studio_render_started', () => {
+            terrainDetailStudioActive = true;
+            if (lightflowChunkBatchTimer) syncLightflowRenderBridge({immediate: true, refresh: true});
+            syncTerrainRenderTrees();
+            if (optimizedPreview?.chunkElements.size) syncOptimizedChunkDistanceVisibility();
+            syncTerrainDistanceDetails();
+        }));
+        listeners.push(Blockbench.on('studio_render_complete', () => {
+            terrainDetailStudioActive = false;
+            scheduleOptimizedChunkVisibilitySync();
+        }));
         const layerOutliner = installTerrainLayerOutliner();
         if (layerOutliner) listeners.push(layerOutliner);
         for(const event of ['unselect_project','close_project'])listeners.push(Blockbench.on(event,()=>{cancelTerrainDirectGesture();clearTerrainExtrudeAnchor();clearTerrainRotationGizmo();cancelWorldBrushApplication();closeWorldBrushRegionPreview();closeWorldBrushPresetUI();worldBrushPanelContext?.disposeMaterialObserver?.();worldBrushPanelContext=null;}));
@@ -39782,13 +41360,13 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
             }, 0);
         }));
         // Optional Shader Architect integration: Textured/Classic and Lightflow
-        // swap chunk materials, while native modes restore them. Material
+        // swap chunk materials, while other modes use native helpers. Material
         // updates (preset switches, instance edits, recompiles) refresh them.
-        // Both handlers no-op without Shader Architect or outside structure
-        // projects, so the standalone plugin behavior is unchanged.
+        // Only process chunks owned by the active Terrain project.
         listeners.push(Blockbench.on('change_view_mode', () => {
             if (isStructureProject()) {
                 scheduleLightflowBridgeSync();
+                scheduleOptimizedChunkVisibilitySync();
                 scheduleEditableGreedyPreviewPatch(0);
             }
         }));
@@ -39855,7 +41433,10 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
                     chunkMeshes: meshes.length,
                 };
             },
-            syncChunkVisibility: () => syncOptimizedChunkDistanceVisibility(),
+            syncChunkVisibility() {
+                syncTerrainRenderTrees();
+                return syncOptimizedChunkDistanceVisibility();
+            },
             getChunkVisibilityState() {
                 const stats = optimizedPreview?.stats || {};
                 const config = getStructureDistanceCullConfig();
@@ -40204,7 +41785,7 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
         disposeLogicalSelectionHelpers();
         disposeStructureHotbar();
         disposeGeneratedStructureAtlas();
-        for(const project of Array.from(terrainTexturePalettes.keys()))disposeTerrainTexturePalette(project);
+        for(const project of new Set([...terrainTexturePalettes.keys(),...terrainTexturePaletteImports.keys()]))disposeTerrainTexturePalette(project);
         destroyStructurePanel();
         unregisterResourcePackShapeResolver?.();
         unregisterResourcePackShapeResolver = null;

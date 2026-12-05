@@ -89,6 +89,7 @@
         {id: 'lightflow_atmosphere', file: 'lightflow_atmosphere.js', title: 'Lightflow Atmosphere', description: 'Local fog, light shafts, dust, and procedural volumes.', description_es: 'Niebla local, haces de luz, polvo y volúmenes procedurales.', version: '2.1.0', min_blockbench: '4.9.0', icon: 'blur_on', group: 'essential', recommended: true, dependencies: ['light_manager']},
         {id: 'studio_render', file: 'studio_render.js', title: 'Studio Render', description: 'High-resolution scene composition and supersampled image export.', description_es: 'Composición y exportación de imágenes con alta resolución y supersampling.', version: '1.10.0', min_blockbench: '4.9.0', icon: 'photo_camera_back', group: 'essential', recommended: true, dependencies: []},
         {id: 'lightflow_scene_links', file: 'lightflow_scene_links.js', title: 'Scene Links', variant: 'desktop', description: 'Compose scenes from linked Blockbench projects with independent poses.', description_es: 'Compón escenas con proyectos de Blockbench vinculados y poses independientes.', version: '0.1.0', min_blockbench: '4.9.0', icon: 'kid_star', group: 'creative', maturity: 'experimental', recommended: false, dependencies: ['light_manager']},
+        {id: 'lightflow_skin_workshop', file: 'lightflow_skin_workshop.js', title: 'Lightflow Skin Workshop', description: 'Find Minecraft Java skins and preview, convert, or export Wide and Slim variants.', description_es: 'Busca skins de Minecraft Java y previsualiza, convierte o exporta variantes Wide y Slim.', version: '0.1.0', min_blockbench: '5.2.0', icon: 'person', group: 'creative', recommended: false, dependencies: ['light_manager']},
         {id: 'lightflow_cinematic', file: 'lightflow_cinematic.js', title: 'Lightflow Cinematic', description: 'Deterministic sequences, physical cameras, and animation rendering.', description_es: 'Secuencias deterministas, cámaras físicas y render de animación.', version: '0.2.0', min_blockbench: '4.9.0', icon: 'movie_creation', group: 'creative', maturity: 'experimental', recommended: false, dependencies: ['studio_render']},
         {id: 'visual_shader_graph', file: 'visual_shader_graph.js', title: 'Visual Shader Graph', description: 'A visual shader editor connected to Shader Architect.', description_es: 'Editor visual de shaders conectado con Shader Architect.', version: '1.3.0', min_blockbench: '4.9.0', icon: 'schema', group: 'creative', maturity: 'beta', recommended: false, dependencies: ['light_manager', 'shader_architect']},
         {id: 'bedrock_structure_studio', file: 'dist/bedrock_structure_studio.js', title: 'Lightflow Terrain Render', description: 'Compose terrain with Bedrock and Java structures and local resource packs.', description_es: 'Abrir, editar y exportar estructuras .mcstructure de Bedrock.', version: '2.6.0', min_blockbench: '5.0.0', icon: 'view_in_ar', group: 'specialized', maturity: 'beta', recommended: false, dependencies: ['light_manager']},
@@ -957,7 +958,7 @@
     const MODULE_ACTIONS = Object.freeze({
         light_manager: 'lightflow_section_lightflow_scene', shader_architect: 'sa_open_studio',
         lightflow_environment: 'lightflow_environment_composer', lightflow_atmosphere: 'lightflow_atmosphere_settings',
-        studio_render: 'studio_render_export', lightflow_scene_links: 'lightflow_scene_link_add', lightflow_cinematic: 'lightflow_cinematic_open',
+        studio_render: 'studio_render_export', lightflow_scene_links: 'lightflow_scene_link_add', lightflow_skin_workshop: 'lightflow_skin_workshop_open', lightflow_cinematic: 'lightflow_cinematic_open',
         visual_shader_graph: 'open_visual_shader_graph', bedrock_structure_studio: 'bedrock_structure_settings',
         lightflow_ui_diagnostics: 'open_lightflow_ui_diagnostics'
     });
@@ -1046,12 +1047,12 @@
 
     function sanitizeRef(value) {
         const ref = String(value || '').trim();
-        return /^[A-Za-z0-9._/-]{1,120}$/.test(ref) && !ref.includes('..') && !ref.startsWith('/') && !ref.endsWith('/') ? ref : '';
+        return /^[A-Za-z0-9._/-]{1,120}$/.test(ref) && !ref.includes('..') && ref.split('/').every(part => part && part !== '.') ? ref : '';
     }
 
     function sanitizeFile(value) {
         const file = String(value || '').replace(/\\/g, '/').trim();
-        return /^[A-Za-z0-9._/-]+\.js$/.test(file) && !file.includes('..') && !file.startsWith('/') ? file : '';
+        return /^[A-Za-z0-9._/-]+\.js$/.test(file) && !file.includes('..') && file.split('/').every(part => part && part !== '.') ? file : '';
     }
 
     // Blockbench's native loadFromURL/loadFromFile derives the plugin ID from
@@ -1071,14 +1072,42 @@
         return /^[A-Za-z0-9_/-]+\.(?:png|jpe?g|webp)$/i.test(path) && !path.startsWith('/') && !path.includes('..') ? path : '';
     }
 
+    const MAX_PLUGIN_SOURCE_BYTES = 16 * 1024 * 1024;
+    const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
+    const MAX_RELEASE_PAGE_BYTES = 32 * 1024 * 1024;
+    const MAX_ARTWORK_BYTES = 4 * 1024 * 1024;
+
+    function readBoundedLocalFile(fs, path, limit, encoding) {
+        const stat = fs.statSync(path);
+        if (!stat.isFile() || stat.size > limit) throw new Error('Lightflow file exceeds the allowed size or is not a regular file');
+        const fd = fs.openSync(path, 'r');
+        try {
+            const opened = fs.fstatSync(fd);
+            if (!opened.isFile() || opened.size > limit) throw new Error('Lightflow file exceeds the allowed size or is not a regular file');
+            // Read only the inspected size plus one sentinel byte. A concurrent
+            // append/replacement cannot turn this into an unbounded allocation.
+            const bytes = require('buffer').Buffer.allocUnsafe(opened.size + 1);
+            let offset = 0;
+            while (offset < bytes.length) {
+                const count = fs.readSync(fd, bytes, offset, bytes.length - offset, null);
+                if (!count) break;
+                offset += count;
+            }
+            if (offset > opened.size) throw new Error('Lightflow file changed while being read');
+            const result = bytes.subarray(0, offset);
+            return encoding ? result.toString(encoding) : result;
+        } finally {
+            fs.closeSync(fd);
+        }
+    }
+
     function imageUrl(path) {
         if (!sanitizeImagePath(path)) return '';
         if (manifestOrigin === 'local') {
             const desktop = desktopModules();
             if (!desktop) return '';
             try {
-                const bytes = desktop.fs.readFileSync(desktop.path.join(currentRef, path));
-                if (bytes.length > 4 * 1024 * 1024) return '';
+                const bytes = readBoundedLocalFile(desktop.fs, desktop.path.join(currentRef, path), MAX_ARTWORK_BYTES);
                 const type = /\.webp$/i.test(path) ? 'webp' : /\.jpe?g$/i.test(path) ? 'jpeg' : 'png';
                 return `data:image/${type};base64,${bytes.toString('base64')}`;
             } catch (_) { return ''; }
@@ -1152,7 +1181,7 @@
     }
 
     function sanitizeManifest(raw) {
-        if (!raw || Number(raw.schema_version) !== 1 || !Array.isArray(raw.modules)) throw new Error('Unsupported Lightflow manifest');
+        if (!raw || Number(raw.schema_version) !== 1 || !Array.isArray(raw.modules) || raw.modules.length > 256) throw new Error('Unsupported Lightflow manifest');
         const modules = raw.modules.map(sanitizeModule).filter(Boolean);
         if (!modules.length || new Set(modules.map(module => module.id)).size !== modules.length) throw new Error('Invalid Lightflow module catalog');
         const ids = new Set(modules.map(module => module.id));
@@ -1168,12 +1197,47 @@
             artwork: sanitizeImagePath(raw.artwork),
             hub: {
                 id: HUB_ID,
-                file: sanitizeFile(rawHub.file) || 'lightflow_hub.js',
+                file: (sanitizeFile(rawHub.file).split('/').pop() === `${HUB_ID}.js` ? sanitizeFile(rawHub.file) : 'lightflow_hub.js'),
                 version: String(rawHub.version || HUB_VERSION).slice(0, 32),
                 min_blockbench: String(rawHub.min_blockbench || '4.9.0').slice(0, 24)
             },
             modules
         };
+    }
+
+    async function readBoundedResponse(response, limit, json = false) {
+        const declaredLength = Number(response.headers?.get('content-length'));
+        if (declaredLength > limit) {
+            try { await response.body?.cancel(); } catch (_) {}
+            throw new Error('Lightflow response exceeds the allowed size');
+        }
+        const reader = response.body?.getReader?.();
+        if (!reader) {
+            // Some host adapters expose only text()/json(), without a stream.
+            const value = await (json ? response.json() : response.text());
+            if ((json ? JSON.stringify(value) : value).length > limit) throw new Error('Lightflow response exceeds the allowed size');
+            return value;
+        }
+        const decoder = new TextDecoder();
+        const chunks = [];
+        let bytes = 0;
+        try {
+            while (true) {
+                const {done, value} = await reader.read();
+                if (done) break;
+                bytes += value.byteLength;
+                if (bytes > limit) throw new Error('Lightflow response exceeds the allowed size');
+                chunks.push(decoder.decode(value, {stream: true}));
+            }
+            chunks.push(decoder.decode());
+            const text = chunks.join('');
+            return json ? JSON.parse(text) : text;
+        } catch (error) {
+            try { await reader.cancel(); } catch (_) {}
+            throw error;
+        } finally {
+            reader.releaseLock();
+        }
     }
 
     async function fetchJson(url, timeout = 12000) {
@@ -1189,7 +1253,7 @@
                         && (response.headers?.get('x-ratelimit-remaining') === '0' || !!response.headers?.get('retry-after'))));
                 throw error;
             }
-            return await response.json();
+            return await readBoundedResponse(response, url.startsWith('https://api.github.com/') ? MAX_RELEASE_PAGE_BYTES : MAX_MANIFEST_BYTES, true);
         } finally {
             requestControllers.delete(controller);
             if (timer) clearTimeout(timer);
@@ -1203,7 +1267,7 @@
         try {
             const response = await fetch(url, {cache: 'no-store', signal: controller?.signal});
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
-            return await response.text();
+            return await readBoundedResponse(response, MAX_PLUGIN_SOURCE_BYTES);
         } finally {
             requestControllers.delete(controller);
             if (timer) clearTimeout(timer);
@@ -1242,17 +1306,28 @@
 
     async function fetchPublishedReleases() {
         const releases = [];
-        for (let page = 1; ; page++) {
+        const tags = new Set(), fullPages = new Set();
+        // Bound malformed or repeating pagination without silently returning
+        // an incomplete catalog (which could hide a pinned release).
+        for (let page = 1; page <= 50; page++) {
+            if (disposed) throw new Error('Lightflow Hub is unloaded');
             const batch = await fetchJson(`https://api.github.com/repos/${REPOSITORY.owner}/${REPOSITORY.name}/releases?per_page=100&page=${page}`);
-            if (!Array.isArray(batch)) throw new Error('Invalid GitHub releases response');
+            if (!Array.isArray(batch) || batch.length > 100) throw new Error('Invalid GitHub releases response');
+            if (batch.length === 100) {
+                const signature = JSON.stringify(batch.map(release => sanitizeRef(release?.tag_name)).sort());
+                if (fullPages.has(signature)) throw new Error('GitHub returned a repeated release page');
+                fullPages.add(signature);
+            }
             for (const release of batch) {
                 const tag = sanitizeRef(release?.tag_name);
-                if (!tag || release.draft || releases.some(item => item.tag_name === tag)) continue;
+                if (!tag || release.draft || tags.has(tag)) continue;
+                tags.add(tag);
                 const published = typeof release.published_at === 'string' && Number.isFinite(Date.parse(release.published_at)) ? new Date(release.published_at).toISOString() : '';
                 releases.push({tag_name: tag, name: String(release.name || tag).slice(0, 120), prerelease: release.prerelease === true, published_at: published, body: String(release.body || '').slice(0, 128 * 1024)});
             }
             if (batch.length < 100) return releases;
         }
+        throw new Error('GitHub release pagination limit exceeded');
     }
 
     async function fetchStableManifest(releaseTag = '') {
@@ -1343,24 +1418,24 @@
         if (!modules || !directory) throw new Error(tr('noFolder'));
         const manifestPath = modules.path.join(directory, MANIFEST_FILE);
         let manifest = makeEmbeddedManifest();
-        if (modules.fs.existsSync(manifestPath)) manifest = sanitizeManifest(JSON.parse(modules.fs.readFileSync(manifestPath, 'utf8')));
+        if (modules.fs.existsSync(manifestPath)) manifest = sanitizeManifest(JSON.parse(readBoundedLocalFile(modules.fs, manifestPath, MAX_MANIFEST_BYTES, 'utf8')));
         manifest.modules = manifest.modules.map(module => {
             const filePath = modules.path.join(directory, ...module.file.split('/'));
             const exists = modules.fs.existsSync(filePath) && modules.fs.statSync(filePath).isFile();
             let version = module.version;
-            if (exists) version = extractPluginVersion(modules.fs.readFileSync(filePath, 'utf8'), module);
+            if (exists) version = extractPluginVersion(readBoundedLocalFile(modules.fs, filePath, MAX_PLUGIN_SOURCE_BYTES, 'utf8'), module);
             return {...module, localPath: filePath, localExists: exists, version};
         });
         const hubPath = modules.path.join(directory, manifest.hub.file);
         manifest.hub.localPath = hubPath;
         manifest.hub.localExists = modules.fs.existsSync(hubPath) && modules.fs.statSync(hubPath).isFile();
-        if (manifest.hub.localExists) manifest.hub.version = extractPluginVersion(modules.fs.readFileSync(hubPath, 'utf8'), manifest.hub);
+        if (manifest.hub.localExists) manifest.hub.version = extractPluginVersion(readBoundedLocalFile(modules.fs, hubPath, MAX_PLUGIN_SOURCE_BYTES, 'utf8'), manifest.hub);
         return {manifest, ref: directory, label: modules.path.basename(directory), origin: 'local'};
     }
 
     function getPlugin(id) {
         return globalThis.Plugins?.all?.find(plugin => plugin?.id === id && plugin.installed)
-            || globalThis.Plugins?.registered?.[id]
+            || (Object.prototype.hasOwnProperty.call(globalThis.Plugins?.registered || {}, id) ? globalThis.Plugins.registered[id] : null)
             || null;
     }
 
@@ -1508,7 +1583,7 @@
             else {
                 const desktop = desktopModules();
                 if (!desktop || !desktop.fs.existsSync(path)) throw new Error(`${tr('missingLocal')}: ${module.file}`);
-                validatePluginSource(desktop.fs.readFileSync(path, 'utf8'), module.id);
+                validatePluginSource(readBoundedLocalFile(desktop.fs, path, MAX_PLUGIN_SOURCE_BYTES, 'utf8'), module.id);
             }
         }
         if (disposed) return false;
@@ -1588,7 +1663,7 @@
             options.progress?.({phase: 'preparing', name: module.title, current: index + 1, total: writes.length});
             try {
                 if (source.kind === 'github') await probeRemotePlugin(source.value, module.id);
-                else validatePluginSource(desktopModules().fs.readFileSync(source.value, 'utf8'), module.id);
+                else validatePluginSource(readBoundedLocalFile(desktopModules().fs, source.value, MAX_PLUGIN_SOURCE_BYTES, 'utf8'), module.id);
             } catch (cause) {
                 throw new Error(`${module.title}: ${cause.message}`, {cause});
             }
@@ -1623,7 +1698,8 @@
         const url = String(value || '').trim();
         if (/^https:\/\//i.test(url) || (!image && /^http:\/\//i.test(url))) return url;
         if (!url || !tag || url.startsWith('#') || url.startsWith('//') || url.includes('\\') || /^[a-z][a-z\d+.-]*:/i.test(url)) return '';
-        const relative = new URL(url, 'https://lightflow.invalid/');
+        let relative;
+        try { relative = new URL(url, 'https://lightflow.invalid/'); } catch (_) { return ''; }
         if (relative.origin !== 'https://lightflow.invalid') return '';
         const ref = `refs/tags/${tag.split('/').map(encodeURIComponent).join('/')}`;
         const root = image ? `https://raw.githubusercontent.com/${REPOSITORY.owner}/${REPOSITORY.name}` : `${REPOSITORY.github}/blob`;
@@ -3282,7 +3358,7 @@
                     start: startLearning, pause:pauseLearning,
                     open() { if (!LEARNING_AVAILABLE) return false;openHub();hubDialog.content_vue?.showPage?.('learn'); }
                 }),
-                __test: Object.freeze({compareVersions, sanitizeManifest, sanitizeRef, sanitizeFile, assertPluginSourceFilename, dependencyOrder, rawUrl, extractPluginVersion, stableReleaseCandidates, fetchPublishedReleases, fetchStableManifest, automaticCheck, validatePluginSource, installModules, sanitizeImagePath})
+                __test: Object.freeze({compareVersions, sanitizeManifest, sanitizeRef, sanitizeFile, assertPluginSourceFilename, dependencyOrder, rawUrl, extractPluginVersion, stableReleaseCandidates, fetchPublishedReleases, fetchStableManifest, automaticCheck, validatePluginSource, installModules, sanitizeImagePath, readBoundedResponse, readBoundedLocalFile})
             });
             scheduleAutomaticCheck(3500);
         },

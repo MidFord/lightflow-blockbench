@@ -180,7 +180,9 @@
         distance_grade_contrast: 0.85,
         distance_grade_tint: '#c4d6e6',
         distance_grade_tint_strength: 0.15,
-        sun_enabled: false,
+        sun_enabled: true,
+        sun_key_light_enabled: false,
+        sun_key_light_weight: 1,
         sun_intensity: 2.2,
         sun_light_color_mode: 'sun',
         sun_light_day_color: '#fff7c7',
@@ -537,7 +539,7 @@
     let lensFlareMesh = null;
     let lensFlareMaterial = null;
     let lensVisibilityScene = null;
-    let lensVisibilityTarget = null;
+    const lensVisibilityTargets = new Map();
     let lensAlphaProbe = null;
     let cloudMaterial = null;
     let sunLight = null;
@@ -568,7 +570,7 @@
         'dimension', 'dimension_fog_mode', 'sky_cycle_mode', 'animate_time', 'palette_mode',
         'sky_time_gradients_enabled', 'sky_time_gradients', 'distance_fog_enabled',
         'distance_fog_color_mode', 'distance_fog_gradient', 'distance_fog_noise',
-        'distance_grade_enabled', 'distance_grade_follow_fog', 'distance_grade_tint_mode', 'distance_grade_pivot_mode', 'sun_enabled',
+        'distance_grade_enabled', 'distance_grade_follow_fog', 'distance_grade_tint_mode', 'distance_grade_pivot_mode', 'sun_enabled', 'sun_key_light_enabled',
         'enabled', 'sky_show_celestials', 'sun_mode', 'moon_mode', 'moon_texture_layout', 'stars_enabled',
         'clouds_enabled', 'cloud_style', 'cloud_mode', 'cloud_palette_mode',
         'cloud_time_profiles_enabled', 'cloud_time_profiles',
@@ -773,7 +775,7 @@
     // Project-local adjustments never mutate the built-in preset definitions.
     const NATIVE_QUICK_SETTINGS = new Set([
         'enabled', 'time', 'animate_time', 'day_length_seconds', 'sun_azimuth',
-        'sun_intensity', 'sun_cast_shadows',
+        'sun_enabled', 'sun_intensity', 'sun_key_light_enabled', 'sun_key_light_weight', 'sun_cast_shadows',
         'cloud_paused', 'cloud_motion_phase', 'cloud_offset_x', 'cloud_offset_y',
         'shadow_auto_fit', 'shadow_scene_fit', 'shadow_region_locked', 'shadow_fit_corners',
         'show_shadow_gizmo', 'shadow_normal_bias_auto', 'shadow_camera_quality', 'shadow_camera_distance',
@@ -1694,7 +1696,9 @@
         result.distance_grade_contrast = clamp(finite(result.distance_grade_contrast, DEFAULT_SETTINGS.distance_grade_contrast), 0, 2);
         result.distance_grade_tint = normalizeHex(result.distance_grade_tint, DEFAULT_SETTINGS.distance_grade_tint);
         result.distance_grade_tint_strength = clamp(finite(result.distance_grade_tint_strength, DEFAULT_SETTINGS.distance_grade_tint_strength), 0, 1);
-        result.sun_enabled = result.sun_enabled === true;
+        result.sun_enabled = result.sun_enabled !== false;
+        result.sun_key_light_enabled = result.sun_key_light_enabled === true;
+        result.sun_key_light_weight = clamp(finite(result.sun_key_light_weight, 1), 0, 100);
         result.sun_intensity = clamp(finite(result.sun_intensity, 2.2), 0, 20);
         result.sun_light_color_mode = result.sun_light_color_mode === 'time' ? 'time' : 'sun';
         result.sun_light_day_color = normalizeHex(result.sun_light_day_color, DEFAULT_SETTINGS.sun_light_day_color);
@@ -1830,6 +1834,7 @@
             result.shadow_scene_fit = false;
             result.shadow_region_locked = true;
         }
+        if (!result.shadow_auto_fit || result.shadow_region_locked) result.shadow_scene_fit = false;
         result.shadow_fit_corners = Array.isArray(result.shadow_fit_corners) && result.shadow_fit_corners.length === 24 &&
             result.shadow_fit_corners.every(value => Number.isFinite(Number(value)))
             ? result.shadow_fit_corners.map(Number)
@@ -2051,7 +2056,13 @@
             if (!source) return null;
             let cached = externalEnvironmentTextures.get(usage);
             if (cached?.source !== source) {
-                if (cached) {cached.image.onload=null;cached.image.onerror=null;cached.texture.dispose();projectEnvironmentTextures.delete(cached.texture);}
+                if (cached) {
+                    cached.image.onload = null;
+                    cached.image.onerror = null;
+                    if (usage === 'cloud') clearCloudOccupancyCache();
+                    cached.texture.dispose();
+                    projectEnvironmentTextures.delete(cached.texture);
+                }
                 const image = new Image();
                 const map = configureEnvironmentTexture(new THREE.Texture(image),{name:'Lightflow_'+usage,repeat:usage==='cloud'});
                 cached = {source,image,texture:map,loaded:false};
@@ -2080,6 +2091,7 @@
             image,
             texture.currentFrame || 0,
             texture.saved === false ? 1 : 0,
+            sourceMap?.version || 0,
             Number(image.width || image.naturalWidth || 0),
             Number(image.height || image.naturalHeight || 0)
         ];
@@ -2088,8 +2100,13 @@
             return cached.texture;
         }
         if (cached?.texture) {
-            projectEnvironmentTextures.delete(cached.texture);
-            cached.texture.dispose?.();
+            // Preserve the texture identity across frame/image changes. Cloud
+            // occupancy and distance caches are keyed by this object and
+            // invalidate their contents on its version change.
+            cached.texture.image = image;
+            cached.texture.needsUpdate = true;
+            cached.sourceStamp = sourceStamp;
+            return cached.texture;
         }
 
         const environmentTexture = configureEnvironmentTexture(new THREE.Texture(image), {
@@ -2527,6 +2544,40 @@
         return false;
     }
 
+    async function readVanillaResourceResponse(response) {
+        const declared = Number(response.headers?.get('content-length'));
+        if (!response.ok || declared > VANILLA_RESOURCE_MAX_BYTES) {
+            try { await response.body?.cancel(); } catch (_) {}
+            throw new Error('Official resource request failed.');
+        }
+        const reader = response.body?.getReader?.();
+        if (!reader) {
+            // Non-streaming host adapters still need a known, bounded length.
+            if (!Number.isFinite(declared) || declared <= 0) throw new Error('Official resource size is unknown.');
+            const bytes = new Uint8Array(await response.arrayBuffer());
+            if (bytes.length > VANILLA_RESOURCE_MAX_BYTES) throw new Error('Official resource exceeds 1 MiB.');
+            return bytes;
+        }
+        const chunks = [];
+        let size = 0;
+        try {
+            while (true) {
+                const {done, value} = await reader.read();
+                if (done) break;
+                size += value.byteLength;
+                if (size > VANILLA_RESOURCE_MAX_BYTES) throw new Error('Official resource exceeds 1 MiB.');
+                chunks.push(value);
+            }
+            const bytes = new Uint8Array(size);
+            let offset = 0;
+            for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+            return bytes;
+        } catch (error) {
+            try { await reader.cancel(); } catch (_) {}
+            throw error;
+        } finally { reader.releaseLock(); }
+    }
+
     async function prepareAutomaticVanillaResources() {
         if (!environmentRuntimeLoaded || vanillaResourceRestorePending || automaticVanillaAttempted || vanillaResourceStatus.state === 'ready') return false;
         automaticVanillaAttempted = true;
@@ -2548,8 +2599,7 @@
             for (const kind of VANILLA_RESOURCE_NAMES) {
                 const url = `https://raw.githubusercontent.com/Mojang/bedrock-samples/${VANILLA_RESOURCE_REVISION}/resource_pack/textures/environment/${kind}.png`;
                 const response = await fetch(url, {signal: controller.signal, credentials: 'omit', redirect: 'error'});
-                if (!response.ok || Number(response.headers.get('content-length')) > VANILLA_RESOURCE_MAX_BYTES) throw new Error('Official resource request failed.');
-                const bytes = new Uint8Array(await response.arrayBuffer());
+                const bytes = await readVanillaResourceResponse(response);
                 validateVanillaPng(bytes, kind);
                 const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
                 const hash = Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
@@ -2914,19 +2964,30 @@
         return bloom.active && entry?.enabled ? entry.contribution : 0;
     }
 
+    function bindEnvironmentFrameDepth(uniforms) {
+        const region = uniforms.uEnvironmentSceneDepth.value?.userData?.saFrameActiveRegion;
+        const u = uniforms.uFrameRegion_uEnvironmentSceneDepth.value;
+        if (region) u.set(region.uvScale[0], region.uvScale[1], region.halfTexel[0], region.halfTexel[1]);
+        else u.set(1, 1, 0, 0);
+    }
+
     function configureBloomDepthMaterial(material) {
         material.uniforms.uEnvironmentVisibilityPass = { value: false };
         material.uniforms.uEnvironmentSceneDepth = { value: fallbackTexture };
+        material.uniforms.uFrameRegion_uEnvironmentSceneDepth = { value: new THREE.Vector4(1, 1, 0, 0) };
         material.uniforms.uEnvironmentDepthSize = { value: new THREE.Vector2(1, 1) };
         material.uniforms.uEnvironmentHasDepth = { value: false };
         material.fragmentShader = `
 uniform sampler2D uEnvironmentSceneDepth;
+ uniform vec4 uFrameRegion_uEnvironmentSceneDepth;
+ #define SA_FRAME_UV_uEnvironmentSceneDepth(uv) clamp((uv)*uFrameRegion_uEnvironmentSceneDepth.xy,uFrameRegion_uEnvironmentSceneDepth.zw,uFrameRegion_uEnvironmentSceneDepth.xy-uFrameRegion_uEnvironmentSceneDepth.zw)
+
 uniform vec2 uEnvironmentDepthSize;
 uniform bool uEnvironmentHasDepth;
 uniform bool uEnvironmentVisibilityPass;
 ` + material.fragmentShader.replace(/void\s+main\s*\(\s*\)\s*\{/, match => `${match}
     if (uEnvironmentBloomPass && uEnvironmentHasDepth) {
-        float sceneDepth = texture2D(uEnvironmentSceneDepth, gl_FragCoord.xy / uEnvironmentDepthSize).x;
+        float sceneDepth = texture2D(uEnvironmentSceneDepth, SA_FRAME_UV_uEnvironmentSceneDepth(gl_FragCoord.xy / uEnvironmentDepthSize)).x;
         if (sceneDepth < 0.99999) discard;
     }
 `);
@@ -2977,7 +3038,7 @@ uniform bool uEnvironmentVisibilityPass;
                 window.LightflowFramePipeline?.getFrameResources?.(preview)?.depthTexture || null;
             materials.forEach(({ material }) => {
                 material.uniforms.uEnvironmentHasDepth.value = !!sceneDepth;
-                material.uniforms.uEnvironmentSceneDepth.value = sceneDepth || fallbackTexture;
+                material.uniforms.uEnvironmentSceneDepth.value = sceneDepth || fallbackTexture; bindEnvironmentFrameDepth(material.uniforms);
                 material.uniforms.uEnvironmentDepthSize.value.set(Math.max(1, target.width), Math.max(1, target.height));
             });
             if (skyMaterial) {
@@ -3027,7 +3088,7 @@ uniform bool uEnvironmentVisibilityPass;
             scene.background = previousBackground;
             materials.forEach(({ material }) => {
                 material.uniforms.uEnvironmentHasDepth.value = false;
-                material.uniforms.uEnvironmentSceneDepth.value = fallbackTexture;
+                material.uniforms.uEnvironmentSceneDepth.value = fallbackTexture; bindEnvironmentFrameDepth(material.uniforms);
             });
             if (skyMaterial) skyMaterial.uniforms.uEnvironmentBloomPass.value = false;
             if (starMaterial) starMaterial.uniforms.uEnvironmentBloomPass.value = false;
@@ -4725,6 +4786,40 @@ void main() {
         return transmission;
     }
 
+    function releaseLensVisibilityTarget(renderer, record) {
+        lensVisibilityTargets.delete(renderer);
+        // A restored r129 context uses a fresh properties registry. The old
+        // target's disposal listener still closes over the dead registry.
+        if (renderer.properties === record.properties && !renderer.getContext?.()?.isContextLost?.()) {
+            record.target.dispose();
+        }
+    }
+
+    function getLensVisibilityTarget(renderer) {
+        if (!renderer || renderer.getContext?.()?.isContextLost?.()) return null;
+        let record = lensVisibilityTargets.get(renderer);
+        if (record && record.properties !== renderer.properties) {
+            releaseLensVisibilityTarget(renderer, record);
+            record = null;
+        }
+        if (!record) {
+            // Never share framebuffer ownership between viewport and Studio
+            // renderers. Keep a small LRU for active preview contexts.
+            if (lensVisibilityTargets.size >= 4) {
+                const [oldRenderer, oldRecord] = lensVisibilityTargets.entries().next().value;
+                releaseLensVisibilityTarget(oldRenderer, oldRecord);
+            }
+            record = { properties: renderer.properties, target: new THREE.WebGLRenderTarget(128,128,{minFilter:THREE.NearestFilter,magFilter:THREE.NearestFilter,format:THREE.RGBAFormat,type:THREE.UnsignedByteType,depthBuffer:false,stencilBuffer:false}) };
+        }
+        lensVisibilityTargets.delete(renderer);
+        lensVisibilityTargets.set(renderer, record);
+        return record.target;
+    }
+
+    function disposeLensVisibilityTargets() {
+        lensVisibilityTargets.forEach((record, renderer) => releaseLensVisibilityTarget(renderer, record));
+    }
+
     function prepareLensFlare(renderer, camera) {
         lensFlareMaterial.uniforms.uStrength.value = 0;
         if (!environmentRuntimeLoaded || !settings.lens_flare_enabled || !skyMesh?.visible || settings.sun_mode === 'hidden' || settings.dimension !== 'overworld') return;
@@ -4742,7 +4837,8 @@ void main() {
         if(clip.w<=0) {updateSkyProjection(skyMaterial,camera);return;}
         const sunUv=new THREE.Vector2(clip.x/clip.w*.5+.5,clip.y/clip.w*.5+.5);
         if(sunUv.x<0||sunUv.x>1||sunUv.y<0||sunUv.y>1) {updateSkyProjection(skyMaterial,camera);return;}
-        if(!lensVisibilityTarget) lensVisibilityTarget=new THREE.WebGLRenderTarget(128,128,{minFilter:THREE.NearestFilter,magFilter:THREE.NearestFilter,format:THREE.RGBAFormat,type:THREE.UnsignedByteType,depthBuffer:false,stencilBuffer:false});
+        const lensVisibilityTarget = getLensVisibilityTarget(renderer);
+        if (!lensVisibilityTarget) { updateSkyProjection(skyMaterial,camera); return; }
         if(!lensVisibilityScene) {
             lensVisibilityScene=new THREE.Scene();
             for(const original of [skyMesh,cloudMesh]) {
@@ -4782,7 +4878,7 @@ void main() {
             for(const proxy of lensVisibilityScene.children) proxy.visible=proxy.userData.source.visible;
             for(const {material} of snapshots) {
                 material.uniforms.uEnvironmentBloomPass.value=true;material.uniforms.uEnvironmentVisibilityPass.value=true;
-                material.uniforms.uEnvironmentHasDepth.value=!!depth;material.uniforms.uEnvironmentSceneDepth.value=depth||fallbackTexture;
+                material.uniforms.uEnvironmentHasDepth.value=!!depth;material.uniforms.uEnvironmentSceneDepth.value=depth||fallbackTexture; bindEnvironmentFrameDepth(material.uniforms);
                 material.uniforms.uEnvironmentDepthSize.value.set(128,128);
                 material.transparent=true;material.blending=THREE.CustomBlending;material.blendEquation=material.blendEquationAlpha=THREE.AddEquation;
                 material.blendSrc=THREE.OneFactor;material.blendDst=THREE.OneMinusSrcAlphaFactor;
@@ -4793,7 +4889,7 @@ void main() {
         } finally {
             for(const s of snapshots) {
                 const m=s.material;m.blending=s.blending;m.transparent=s.transparent;m.blendSrc=s.src;m.blendDst=s.dst;m.blendEquation=s.equation;m.blendSrcAlpha=s.srcAlpha;m.blendDstAlpha=s.dstAlpha;m.blendEquationAlpha=s.equationAlpha;
-                m.uniforms.uEnvironmentBloomPass.value=s.bloom;m.uniforms.uEnvironmentVisibilityPass.value=s.visibility;m.uniforms.uEnvironmentSceneDepth.value=s.depth;m.uniforms.uEnvironmentHasDepth.value=s.hasDepth;m.uniforms.uEnvironmentDepthSize.value.copy(s.depthSize);
+                m.uniforms.uEnvironmentBloomPass.value=s.bloom;m.uniforms.uEnvironmentVisibilityPass.value=s.visibility;m.uniforms.uEnvironmentSceneDepth.value=s.depth; bindEnvironmentFrameDepth(m.uniforms);m.uniforms.uEnvironmentHasDepth.value=s.hasDepth;m.uniforms.uEnvironmentDepthSize.value.copy(s.depthSize);
                 updateSkyProjection(m,camera);camera.getWorldPosition?.(m.uniforms.uCameraWorldPosition.value);
             }
             renderer.setRenderTarget(previousTarget);if(!previousTarget){renderer.setViewport(viewport);renderer.setScissor(scissor);renderer.setScissorTest(scissorTest)}
@@ -5069,8 +5165,12 @@ void main() {
             ? Math.max(160, nearestRegionProjection + 1)
             : Math.max(160, settings.shadow_far * 0.38);
         const lightPosition = targetPosition.clone().add(direction.multiplyScalar(distance));
+        // The fitted box is in world space. The light group can be offset by
+        // the project origin, including the half-block origin used by Terrain.
         sunLight.position.copy(lightPosition);
         sunTarget.position.copy(targetPosition);
+        sunLight.parent?.worldToLocal(sunLight.position);
+        sunTarget.parent?.worldToLocal(sunTarget.position);
         sunLight.updateMatrixWorld(true);
         sunTarget.updateMatrixWorld(true);
 
@@ -5551,6 +5651,7 @@ void main() {
             stopSunShadowGizmoEvent(event);
             sunShadowGizmoDrag = null;
             finishEnvironmentUndo();
+            syncEnvironmentPanel({ changedKeys: ['shadow_scene_fit', 'shadow_region_locked'] });
             clearHover();
         };
         const onKeyDown = event => {
@@ -5931,7 +6032,7 @@ void main() {
             sunLight.visible = true;
             sunLight.intensity = activeSun ? state.sunIntensity : 0;
             setColor(sunLight.color, state.sunColor);
-            updateSunShadowPlacement(state.celestialDirection);
+            updateSunShadowPlacement(state.celestialDirection, options.preview);
             shadowChanged = configureSunShadow(!!options.forceShadow, {
                 animation: !!options.animation,
                 studio: studioRender,
@@ -6215,7 +6316,10 @@ void main() {
                 settings: captureEnvironmentPresetSettings() }, { select: false, refreshPanel: false });
             if (copy) { activeSkyPresetId = copy.id; createdCopy = true; }
         }
-        const lockCorners = incoming.shadow_region_locked === true && !settings.shadow_region_locked
+        const enableSceneFit = incoming.shadow_scene_fit === true && !settings.shadow_scene_fit &&
+            incoming.shadow_region_locked !== true && incoming.shadow_auto_fit !== false;
+        const lockCorners = !enableSceneFit && !Object.prototype.hasOwnProperty.call(incoming, 'shadow_fit_corners') &&
+            incoming.shadow_region_locked === true && !settings.shadow_region_locked
             ? getShadowFitCorners().flatMap(corner => corner.toArray()) : null;
         const frustumKeys = ['shadow_area', 'shadow_near', 'shadow_far'];
         const hasFrustumEdit = frustumKeys.some(key => Object.prototype.hasOwnProperty.call(incoming, key));
@@ -6255,6 +6359,11 @@ void main() {
             merged.shadow_near = manualFrustum.near;
             merged.shadow_far = manualFrustum.far;
         }
+        if (enableSceneFit) {
+            merged.shadow_auto_fit = true;
+            merged.shadow_scene_fit = true;
+            merged.shadow_region_locked = false;
+        }
         settings = normalizeSettings(merged);
         if (rebaseCloudMotion) {
             // Pause at the current field, and resume/change speed without jumping
@@ -6276,7 +6385,10 @@ void main() {
             editedKeys.filter(key => NATIVE_QUICK_SETTINGS.has(key)).forEach(key => {
                 overrides[key] = cloneEnvironmentData(settings[key]);
             });
-            if (lockCorners) overrides.shadow_fit_corners = lockCorners;
+            for (const key of ['shadow_auto_fit', 'shadow_scene_fit', 'shadow_region_locked']) {
+                if (changedKeys.includes(key)) overrides[key] = settings[key];
+            }
+            if (changedKeys.includes('shadow_fit_corners')) overrides.shadow_fit_corners = cloneEnvironmentData(settings.shadow_fit_corners);
             if (rebaseCloudMotion) overrides.cloud_motion_phase = settings.cloud_motion_phase;
             saveEnvironmentPresetRegistry();
         }
@@ -6367,7 +6479,7 @@ void main() {
             ambient_fill_ground_color: "#ffffff",
             ambient_fill_day_multiplier: 1,
             ambient_fill_night_multiplier: 1,
-            sun_enabled: false,
+            sun_enabled: true,
             sun_intensity: 2.45,
             sun_light_color_mode: "time",
             sun_light_day_color: "#fff7c7",
@@ -6510,7 +6622,7 @@ void main() {
             ambient_fill_ground_color: "#ffffff",
             ambient_fill_day_multiplier: 1,
             ambient_fill_night_multiplier: 1.0416666666666667,
-            sun_enabled: false,
+            sun_enabled: true,
             sun_intensity: 0.72,
             sun_light_color_mode: "time",
             sun_light_day_color: "#ffd954",
@@ -6648,7 +6760,7 @@ void main() {
             ambient_fill_ground_color: "#ffffff",
             ambient_fill_day_multiplier: 1,
             ambient_fill_night_multiplier: 1,
-            sun_enabled: false,
+            sun_enabled: true,
             sun_intensity: 2.8,
             sun_light_color_mode: "sun",
             sun_light_day_color: "#fff7c7",
@@ -6804,7 +6916,7 @@ void main() {
                 ] } }
             ] : [],
             environment_strength: vibrant ? 0.92 : (rendercraft ? 0.74 : 0.75),
-            sun_enabled: false,
+            sun_enabled: true,
             sun_intensity: vibrant ? 2.8 : (rendercraft ? 2.45 : 2.2),
             sun_light_color_mode: rendercraft ? 'time' : DEFAULT_SETTINGS.sun_light_color_mode,
             sun_light_day_color: rendercraft ? '#fff7c7' : DEFAULT_SETTINGS.sun_light_day_color,
@@ -6942,6 +7054,8 @@ void main() {
             light_type: 'directional',
             visibility: true,
             has_shadow: retainedShadowSlot || isSunShadowActive(state),
+            key_light_enabled: settings.sun_key_light_enabled === true,
+            key_light_weight: settings.sun_key_light_weight,
             render_intensity: state.sunIntensity,
             intensity: state.sunIntensity,
             render_color: state.sunColor.map(channel => Math.round(clamp(channel, 0, 1) * 255)),
@@ -6968,18 +7082,19 @@ void main() {
 
     function getEnvironmentShadowFitSource() {
         const fitTool = window.LightManagerFitTool;
-        if (!fitTool) return null;
-
-        const selectedTargets = fitTool.getSelectedTargets();
-        const selectedPoints = fitTool.collectTargetPoints(selectedTargets);
-        if (selectedTargets.length && selectedPoints.length) {
-            return { targets: selectedTargets, points: selectedPoints, mode: 'selection' };
+        if (fitTool) {
+            const selectedPoints = fitTool.collectTargetPoints(fitTool.getSelectedTargets());
+            if (selectedPoints.length) {
+                return { box: fitTool.getPointsBox(selectedPoints), mode: 'selection' };
+            }
         }
 
+        const sceneBox = window.LightManagerShadowRegions?.sceneBox?.();
+        if (sceneBox) return { box: sceneBox.clone(), mode: 'scene' };
+        if (!fitTool) return null;
         const sceneTargets = collectEnvironmentSceneFitTargets(fitTool);
         const scenePoints = fitTool.collectTargetPoints(sceneTargets);
-        if (!sceneTargets.length || !scenePoints.length) return null;
-        return { targets: sceneTargets, points: scenePoints, mode: 'scene' };
+        return scenePoints.length ? { box: fitTool.getPointsBox(scenePoints), mode: 'scene' } : null;
     }
 
     function fitEnvironmentShadowRegion() {
@@ -6992,7 +7107,7 @@ void main() {
             return false;
         }
 
-        const box = window.LightManagerFitTool.getPointsBox(source.points);
+        const box = source.box;
         if (!box || box.isEmpty()) return false;
         const size = box.getSize(new THREE.Vector3());
         const margin = Math.max(0.25, Math.max(size.x, size.y, size.z) * 0.015);
@@ -7324,6 +7439,7 @@ void main() {
     }
 
     function createDialogForm() {
+        const shadowsEnabled = form => !!form.sun_enabled && !!form.sun_cast_shadows;
         const textureOptions = getTextureOptions();
         const shadowFrustum = getActiveShadowFrustum();
         const presetGradients = getPresetSkyGradientProfiles();
@@ -7505,6 +7621,12 @@ void main() {
                 condition: form => !!form.distance_grade_enabled },
             _celestial: '_',
             sun_enabled: { type: 'checkbox', label: 'lightflow_environment.field.sun_enabled', value: settings.sun_enabled },
+            sun_key_light_enabled: { type: 'checkbox', label: 'lightflow_environment.field.sun_key_light_enabled',
+                value: settings.sun_key_light_enabled, description: 'lightflow_environment.field.sun_key_light_enabled.desc',
+                condition: form => !!form.sun_enabled },
+            sun_key_light_weight: { type: 'range', label: 'lightflow_environment.field.sun_key_light_weight',
+                value: settings.sun_key_light_weight, min: 0, max: 10, step: 0.25,
+                condition: form => !!form.sun_enabled && !!form.sun_key_light_enabled },
             sun_intensity: { type: 'range', label: 'lightflow_environment.field.sun_intensity', value: settings.sun_intensity, min: 0, max: 10, step: 0.05, condition: form => !!form.sun_enabled },
             sun_light_color_mode: { type: 'select', label: 'lightflow_environment.field.sun_light_color_mode', value: settings.sun_light_color_mode,
                 options: { sun: 'lightflow_environment.option.sun_light_follow_disc', time: 'lightflow_environment.option.sun_light_time_colors' },
@@ -7703,20 +7825,22 @@ void main() {
             star_bloom_contribution: { type: 'range', label: 'lightflow_environment.field.star_bloom_contribution', value: settings.star_bloom_contribution, min: 0, max: 4, step: 0.02, condition: form => !!form.environment_bloom_enabled },
             cloud_bloom_contribution: { type: 'range', label: 'lightflow_environment.field.cloud_bloom_contribution', value: settings.cloud_bloom_contribution, min: 0, max: 4, step: 0.02, condition: form => !!form.environment_bloom_enabled },
             _shadows: '_',
-            sun_cast_shadows: { type: 'checkbox', label: 'lightflow_environment.field.cast_shadows', value: settings.sun_cast_shadows, condition: form => !!form.sun_enabled },
+            sun_cast_shadows: { type: 'checkbox', label: 'lightflow_environment.field.cast_shadows', value: settings.sun_cast_shadows,
+                disable_condition: form => !form.sun_enabled, disable_desc: 'lightflow_environment.field.shadows_disabled.desc' },
             fit_shadow_region: {
                 type: 'buttons',
                 buttons: ['lightflow_environment.action.fit_shadow_region'],
                 click: fitEnvironmentShadowRegion,
-                condition: form => !!form.sun_cast_shadows
+                condition: shadowsEnabled
             },
-            shadow_auto_fit: { type: 'checkbox', label: 'lightflow_environment.field.shadow_auto_fit', value: settings.shadow_auto_fit, condition: form => !!form.sun_cast_shadows },
-            shadow_scene_fit: { type: 'checkbox', label: 'lightflow_environment.field.shadow_scene_fit', value: settings.shadow_scene_fit, condition: form => !!form.sun_cast_shadows && !!form.shadow_auto_fit },
-            shadow_region_locked: { type: 'checkbox', label: 'lightflow_environment.field.shadow_region_locked', value: settings.shadow_region_locked, condition: form => !!form.sun_cast_shadows && !!form.shadow_auto_fit },
-            show_shadow_gizmo: { type: 'checkbox', label: 'lightflow_environment.field.show_shadow_gizmo', value: settings.show_shadow_gizmo, condition: form => !!form.sun_cast_shadows && !!form.shadow_auto_fit },
-            shadow_area: { type: 'number', label: 'lightflow_environment.field.shadow_area', value: shadowFrustum.area, min: 2, max: 100000, step: 1, condition: form => !!form.sun_cast_shadows && !form.shadow_auto_fit },
+            shadow_auto_fit: { type: 'checkbox', label: 'lightflow_environment.field.shadow_auto_fit', value: settings.shadow_auto_fit, condition: shadowsEnabled },
+            shadow_scene_fit: { type: 'checkbox', label: 'lightflow_environment.field.shadow_scene_fit',
+                value: settings.shadow_scene_fit, condition: shadowsEnabled },
+            shadow_region_locked: { type: 'checkbox', label: 'lightflow_environment.field.shadow_region_locked', value: settings.shadow_region_locked, condition: form => shadowsEnabled(form) && !!form.shadow_auto_fit },
+            show_shadow_gizmo: { type: 'checkbox', label: 'lightflow_environment.field.show_shadow_gizmo', value: settings.show_shadow_gizmo, condition: form => shadowsEnabled(form) && !!form.shadow_auto_fit },
+            shadow_area: { type: 'number', label: 'lightflow_environment.field.shadow_area', value: shadowFrustum.area, min: 2, max: 100000, step: 1, condition: form => shadowsEnabled(form) && !form.shadow_auto_fit },
             shadow_resolution: { type: 'select', label: 'lightflow_environment.field.shadow_resolution', value: String(settings.shadow_resolution),
-                options: { '256': '256', '512': '512', '1024': '1024', '2048': '2048', '4096': '4096', '8192': '8192' }, condition: form => !!form.sun_cast_shadows },
+                options: { '256': '256', '512': '512', '1024': '1024', '2048': '2048', '4096': '4096', '8192': '8192' }, condition: shadowsEnabled },
             studio_shadow_resolution: {
                 type: 'select', label: 'lightflow_environment.field.studio_shadow_resolution',
                 description: 'lightflow_environment.field.studio_shadow_resolution.desc',
@@ -7726,32 +7850,32 @@ void main() {
                     '256': '256', '512': '512', '1024': '1024', '2048': '2048',
                     '4096': '4096', '8192': '8192 — Pro', '16384': '16384 — Ultra'
                 },
-                condition: form => !!form.sun_cast_shadows
+                condition: shadowsEnabled
             },
-            shadow_near: { type: 'number', label: 'lightflow_environment.field.shadow_near', value: shadowFrustum.near, min: 0.001, step: 0.1, condition: form => !!form.sun_cast_shadows && !form.shadow_auto_fit },
+            shadow_near: { type: 'number', label: 'lightflow_environment.field.shadow_near', value: shadowFrustum.near, min: 0.001, step: 0.1, condition: form => shadowsEnabled(form) && !form.shadow_auto_fit },
             shadow_camera_quality: { type: 'select', label: 'lightflow_environment.field.shadow_camera_quality',
                 description: 'lightflow_environment.field.shadow_camera_quality.desc', value: settings.shadow_camera_quality,
                 options: { off: 'lightflow_environment.option.camera_shadow.off', balanced: 'lightflow_environment.option.camera_shadow.balanced', high: 'lightflow_environment.option.camera_shadow.high' },
-                condition: form => !!form.sun_cast_shadows },
+                condition: shadowsEnabled },
             shadow_camera_distance: { type: 'number', label: 'lightflow_environment.field.shadow_camera_distance',
                 description: 'lightflow_environment.field.shadow_camera_distance.desc', value: settings.shadow_camera_distance, min: 8, max: 100000, step: 8,
-                condition: form => !!form.sun_cast_shadows && form.shadow_camera_quality !== 'off' },
-            shadow_far: { type: 'number', label: 'lightflow_environment.field.shadow_far', value: shadowFrustum.far, min: 2, step: 1, condition: form => !!form.sun_cast_shadows && !form.shadow_auto_fit },
+                condition: form => shadowsEnabled(form) && form.shadow_camera_quality !== 'off' },
+            shadow_far: { type: 'number', label: 'lightflow_environment.field.shadow_far', value: shadowFrustum.far, min: 2, step: 1, condition: form => shadowsEnabled(form) && !form.shadow_auto_fit },
             shadow_softness_mode: { type: 'select', label: 'lightflow_environment.field.shadow_softness_mode',
                 description: 'lightflow_environment.field.shadow_softness_mode.desc', value: settings.shadow_softness_mode,
                 options: { hard: 'lightflow_environment.shadow_mode.hard', artistic: 'lightflow_environment.shadow_mode.artistic', distance: 'lightflow_environment.shadow_mode.distance', legacy: 'lightflow_environment.shadow_mode.legacy' },
-                condition: form => !!form.sun_cast_shadows && !form.pixelated_shadows },
+                condition: form => shadowsEnabled(form) && !form.pixelated_shadows },
             shadow_blur: { type: 'range', label: 'lightflow_environment.field.shadow_blur', description: 'lightflow_environment.field.shadow_blur.desc',
                 value: settings.shadow_blur, min: 0, max: 64, step: 0.25,
-                condition: form => !!form.sun_cast_shadows && !form.pixelated_shadows && form.shadow_softness_mode === 'artistic' },
+                condition: form => shadowsEnabled(form) && !form.pixelated_shadows && form.shadow_softness_mode === 'artistic' },
             shadow_softness: { type: 'range', label: 'lightflow_environment.field.shadow_softness', description: 'lightflow_environment.field.shadow_softness.desc', value: settings.shadow_softness,
-                min: 0, max: 8, step: 0.05, condition: form => !!form.sun_cast_shadows && !form.pixelated_shadows && ['distance', 'legacy'].includes(form.shadow_softness_mode) },
-            shadow_bias: { type: 'number', label: 'lightflow_environment.field.shadow_bias', value: settings.shadow_bias, min: -0.1, max: 0.1, step: 0.00005, condition: form => !!form.sun_cast_shadows },
-            shadow_normal_bias_auto: { type: 'checkbox', label: 'lightflow_environment.field.normal_bias_auto', value: settings.shadow_normal_bias_auto, condition: form => !!form.sun_cast_shadows },
-            shadow_normal_bias: { type: 'number', label: 'lightflow_environment.field.normal_bias', value: settings.shadow_normal_bias, min: 0, max: 2, step: 0.001, condition: form => !!form.sun_cast_shadows && !form.shadow_normal_bias_auto },
-            pixelated_shadows: { type: 'checkbox', label: 'lightflow_environment.field.pixelated_shadows', value: settings.pixelated_shadows, condition: form => !!form.sun_cast_shadows },
-            pixel_shadow_steps: { type: 'range', label: 'lightflow_environment.field.pixel_shadow_steps', value: settings.pixel_shadow_steps, min: 2, max: 16, step: 1, condition: form => !!form.pixelated_shadows },
-            pixel_shadow_scale: { type: 'range', label: 'lightflow_environment.field.pixel_shadow_scale', value: settings.pixel_shadow_scale, min: 1, max: 16, step: 1, condition: form => !!form.pixelated_shadows }
+                min: 0, max: 8, step: 0.05, condition: form => shadowsEnabled(form) && !form.pixelated_shadows && ['distance', 'legacy'].includes(form.shadow_softness_mode) },
+            shadow_bias: { type: 'number', label: 'lightflow_environment.field.shadow_bias', value: settings.shadow_bias, min: -0.1, max: 0.1, step: 0.00005, condition: shadowsEnabled },
+            shadow_normal_bias_auto: { type: 'checkbox', label: 'lightflow_environment.field.normal_bias_auto', value: settings.shadow_normal_bias_auto, condition: shadowsEnabled },
+            shadow_normal_bias: { type: 'number', label: 'lightflow_environment.field.normal_bias', value: settings.shadow_normal_bias, min: 0, max: 2, step: 0.001, condition: form => shadowsEnabled(form) && !form.shadow_normal_bias_auto },
+            pixelated_shadows: { type: 'checkbox', label: 'lightflow_environment.field.pixelated_shadows', value: settings.pixelated_shadows, condition: shadowsEnabled },
+            pixel_shadow_steps: { type: 'range', label: 'lightflow_environment.field.pixel_shadow_steps', value: settings.pixel_shadow_steps, min: 2, max: 16, step: 1, condition: form => shadowsEnabled(form) && !!form.pixelated_shadows },
+            pixel_shadow_scale: { type: 'range', label: 'lightflow_environment.field.pixel_shadow_scale', value: settings.pixel_shadow_scale, min: 1, max: 16, step: 1, condition: form => shadowsEnabled(form) && !!form.pixelated_shadows }
         };
         // These sliders become keyframed controls in the timeline editor.
         // Hide their inactive global values to avoid presenting two competing
@@ -7874,7 +7998,7 @@ void main() {
         },
         {
             id: 'sun_light', label: 'lightflow_environment.group.sun_light', icon: 'wb_sunny', color: '#FFBB68',
-            entries: ['sun_enabled', 'sun_azimuth', 'sun_intensity', 'sun_light_color_mode', 'sun_light_day_color', 'sun_light_twilight_color']
+            entries: ['sun_enabled', 'sun_azimuth', 'sun_intensity', 'sun_light_color_mode', 'sun_light_day_color', 'sun_light_twilight_color', 'sun_key_light_enabled', 'sun_key_light_weight']
         },
         {
             id: 'moon_light', label: 'lightflow_environment.group.moon_light', icon: 'nights_stay', color: '#C7A6FF',
@@ -7895,9 +8019,9 @@ void main() {
         {
             id: 'shadows', label: 'lightflow_environment.group.shadows', icon: 'ev_shadow', color: '#9EA9C8',
             entries: [
-                'sun_cast_shadows', 'fit_shadow_region',
+                'sun_cast_shadows', 'shadow_scene_fit', 'fit_shadow_region',
                 { subsection: 'lightflow_environment.subsection.shadow_region', icon: 'center_focus_strong' },
-                'shadow_auto_fit', 'shadow_scene_fit', 'shadow_region_locked', 'show_shadow_gizmo', 'shadow_area', 'shadow_near', 'shadow_far',
+                'shadow_auto_fit', 'shadow_region_locked', 'show_shadow_gizmo', 'shadow_area', 'shadow_near', 'shadow_far',
                 { subsection: 'lightflow_environment.subsection.shadow_quality', icon: 'high_quality' },
                 'shadow_resolution', 'studio_shadow_resolution', 'shadow_camera_quality', 'shadow_camera_distance', 'shadow_softness_mode', 'shadow_blur', 'shadow_softness', 'shadow_bias', 'shadow_normal_bias_auto', 'shadow_normal_bias',
                 { subsection: 'lightflow_environment.subsection.shadow_pixel', icon: 'grid_on' },
@@ -7928,7 +8052,8 @@ void main() {
     });
     const BACKDROP_SKY_FIELDS = ['backdrop_color', 'sky_show_celestials'];
     const CUBEMAP_SKY_FIELDS = ['cubemap_yaw', ...CUBEMAP_FACES.map(face => 'cubemap_' + face)];
-    const BACKDROP_LIGHT_FIELDS = ['sun_enabled', 'sun_azimuth', 'sky_light_elevation', 'sun_intensity', 'sun_light_day_color'];
+    const BACKDROP_LIGHT_FIELDS = ['sun_enabled', 'sun_azimuth', 'sky_light_elevation', 'sun_intensity', 'sun_light_day_color',
+        'sun_key_light_enabled', 'sun_key_light_weight'];
 
     function getEnvironmentPanelGroups() {
         if (isCycleSky()) return ENVIRONMENT_PANEL_GROUPS;
@@ -7984,10 +8109,10 @@ void main() {
         cloud_motion: ['cloud_paused', 'cloud_speed', 'cloud_direction'],
         cloud_palette: ['cloud_palette_mode', 'cloud_color', 'cloud_brightness'],
         ambient: ['environment_strength', 'ambient_fill_color_mode', 'ambient_fill_shape'],
-        sun_light: ['sun_enabled', 'sun_azimuth', 'sun_intensity', 'sun_light_color_mode'],
+        sun_light: ['sun_enabled', 'sun_azimuth', 'sun_intensity', 'sun_light_color_mode', 'sun_key_light_enabled', 'sun_key_light_weight'],
         moon_light: ['moon_intensity', 'moon_light_color_mode'],
         bloom: ['environment_bloom_enabled', 'bloom_threshold', 'bloom_strength', 'bloom_halo_strength'],
-        shadows: ['sun_cast_shadows', 'fit_shadow_region', 'shadow_softness_mode', 'shadow_blur', 'shadow_softness']
+        shadows: ['sun_cast_shadows', 'shadow_scene_fit', 'fit_shadow_region', 'shadow_softness_mode', 'shadow_blur', 'shadow_softness']
     });
 
     function environmentPanelValueEquals(left, right) {
@@ -9946,6 +10071,12 @@ void main() {
         const applyDialogSettings = (form, options) => {
             form = Object.fromEntries(Object.entries(form).filter(([key]) => Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, key)));
             const enteringCustomPalette = settings.palette_mode !== 'custom' && form.palette_mode === 'custom';
+            const coverageKeys = ['shadow_scene_fit', 'shadow_auto_fit', 'shadow_region_locked'];
+            const submittedCoverage = coverageKeys.map(key => form[key]);
+            if (form.shadow_scene_fit && !settings.shadow_scene_fit) {
+                form.shadow_auto_fit = true;
+                form.shadow_region_locked = false;
+            }
             const shadowFrustumChanged = ['shadow_area', 'shadow_near', 'shadow_far'].some(key => (
                 Math.abs(finite(form[key], previousShadowFrustum[key]) - finite(previousShadowFrustum[key], 0)) > 1e-6
             ));
@@ -9955,6 +10086,11 @@ void main() {
                 shadow_far: form.shadow_far
             };
             const updated = applySettings(form, { ...options, captureShadowFitRegion: shadowFrustumChanged });
+            const changedCoverage = coverageKeys.filter((key, index) => submittedCoverage[index] !== updated[key]);
+            if (changedCoverage.length && dialog?.form) {
+                changedCoverage.forEach(key => dialog.form.form_data[key]?.setValue?.(updated[key], false));
+                dialog.form.update();
+            }
             if (enteringCustomPalette) {
                 for (const key of ['day_sky_gradient', 'sunrise_sky_gradient', 'sunset_sky_gradient',
                     'night_sky_gradient', 'sun_color', 'moon_color', 'cloud_color']) {
@@ -10124,7 +10260,9 @@ void main() {
             settingKeys.forEach(key => {
                 if (result && Object.prototype.hasOwnProperty.call(result, key)) panelResult[key] = result[key];
             });
-            applySettings(panelResult, { cause: 'environment_panel', forceShadow: false, syncPanel: false });
+            const syncCoverage = settingKeys.some(key =>
+                ['shadow_scene_fit', 'shadow_region_locked', 'shadow_auto_fit'].includes(key));
+            applySettings(panelResult, { cause: 'environment_panel', forceShadow: false, syncPanel: syncCoverage });
             if (settingKeys.some(key => [
                 'palette_mode', 'sky_time_gradients_enabled', 'cloud_time_profiles_enabled',
                 'clouds_enabled', 'dimension'
@@ -10323,7 +10461,7 @@ void main() {
             'lightflow_environment.field.cubemap_fallback': 'Fallback Color',
             'lightflow_environment.field.show_celestials': 'Show Sun and Moon',
             'lightflow_environment.field.light_elevation': 'Light Elevation',
-            'lightflow_environment.field.light_enabled': 'Key Light',
+            'lightflow_environment.field.light_enabled': 'Directional Light',
             'lightflow_environment.field.light_intensity': 'Light Intensity',
             'lightflow_environment.field.light_color': 'Light Color',
             'lightflow_environment.field.cubemap_yaw': 'Cubemap Rotation',
@@ -10418,7 +10556,10 @@ void main() {
             'lightflow_environment.field.distance_grade_contrast': 'Far Contrast',
             'lightflow_environment.field.distance_grade_tint': 'Far Tint',
             'lightflow_environment.field.distance_grade_tint_strength': 'Far Tint Strength',
-            'lightflow_environment.field.sun_enabled': 'Key Light (Sun / Moon)',
+            'lightflow_environment.field.sun_enabled': 'Sun / Moon Lighting',
+            'lightflow_environment.field.sun_key_light_enabled': 'RenderCraft Key Light',
+            'lightflow_environment.field.sun_key_light_enabled.desc': 'Use the environment light to drive Glow and Rim in RenderCraft.',
+            'lightflow_environment.field.sun_key_light_weight': 'Key Light Influence',
             'lightflow_environment.field.sun_intensity': 'Sun Intensity',
             'lightflow_environment.field.sun_light_color_mode': 'Sunlight Color',
             'lightflow_environment.option.sun_light_follow_disc': 'Follow Sun Disc',
@@ -10591,8 +10732,8 @@ void main() {
             'lightflow_environment.field.moon_bloom_contribution': 'Moon Bloom Contribution',
             'lightflow_environment.field.star_bloom_contribution': 'Star Bloom Contribution',
             'lightflow_environment.field.cloud_bloom_contribution': 'Cloud Bloom Contribution',
-            'lightflow_environment.field.cast_shadows': 'Cast Sun Shadows',
-            'lightflow_environment.field.shadows_disabled.desc': 'Enable Sun / Moon Light to use environment shadows.',
+            'lightflow_environment.field.cast_shadows': 'Cast Shadows',
+            'lightflow_environment.field.shadows_disabled.desc': 'Turn on the environment light in the Lights tab to cast shadows.',
             'lightflow_environment.field.shadow_auto_fit': 'Fixed Shadow Region',
             'lightflow_environment.field.show_shadow_gizmo': 'Show Editable Shadow Box',
             'lightflow_environment.field.shadow_area': 'Shadow Capture Area',
@@ -10637,7 +10778,7 @@ void main() {
             'lightflow_environment.undo.import_preset': 'Import sky preset',
             'lightflow_environment.undo.delete_preset': 'Delete sky preset',
             'lightflow_environment.message.light_manager_required': 'Lightflow Environment requires Light Manager 1.8.0 or newer.',
-            'lightflow_environment.field.shadow_scene_fit': 'Automatically cover the whole scene',
+            'lightflow_environment.field.shadow_scene_fit': 'Cover Entire Scene',
             'lightflow_environment.field.shadow_region_locked': 'Lock shadow region in world space',
             'lightflow_environment.info.quick_preset': 'Time, cycle speed and quick lighting or shadow changes affect this project. Advanced edits create an editable copy.',
             'lightflow_environment.info.native_preset_locked': 'Global Sky Preset · Quick Adjustments',
@@ -10811,7 +10952,7 @@ void main() {
             'lightflow_environment.field.cubemap_fallback': 'Color de respaldo',
             'lightflow_environment.field.show_celestials': 'Mostrar sol y luna',
             'lightflow_environment.field.light_elevation': 'Elevación de la luz',
-            'lightflow_environment.field.light_enabled': 'Luz principal',
+            'lightflow_environment.field.light_enabled': 'Luz direccional',
             'lightflow_environment.field.light_intensity': 'Intensidad de la luz',
             'lightflow_environment.field.light_color': 'Color de la luz',
             'lightflow_environment.field.cubemap_yaw': 'Giro del cubemap',
@@ -10906,7 +11047,10 @@ void main() {
             'lightflow_environment.field.distance_grade_contrast': 'Contraste lejano',
             'lightflow_environment.field.distance_grade_tint': 'Tinte lejano',
             'lightflow_environment.field.distance_grade_tint_strength': 'Intensidad del tinte lejano',
-            'lightflow_environment.field.sun_enabled': 'Luz principal (sol / luna)',
+            'lightflow_environment.field.sun_enabled': 'Iluminación solar y lunar',
+            'lightflow_environment.field.sun_key_light_enabled': 'Key Light de RenderCraft',
+            'lightflow_environment.field.sun_key_light_enabled.desc': 'Usa la luz del entorno para dirigir Glow y Rim en RenderCraft.',
+            'lightflow_environment.field.sun_key_light_weight': 'Influencia de Key Light',
             'lightflow_environment.field.sun_intensity': 'Intensidad del sol',
             'lightflow_environment.field.sun_light_color_mode': 'Color de la luz solar',
             'lightflow_environment.option.sun_light_follow_disc': 'Seguir el disco solar',
@@ -11079,8 +11223,8 @@ void main() {
             'lightflow_environment.field.moon_bloom_contribution': 'Aporte de la luna al Bloom',
             'lightflow_environment.field.star_bloom_contribution': 'Aporte de estrellas al Bloom',
             'lightflow_environment.field.cloud_bloom_contribution': 'Aporte de nubes al Bloom',
-            'lightflow_environment.field.cast_shadows': 'Proyectar sombras solares',
-            'lightflow_environment.field.shadows_disabled.desc': 'Activa la luz del sol / luna para usar las sombras del entorno.',
+            'lightflow_environment.field.cast_shadows': 'Proyectar sombras',
+            'lightflow_environment.field.shadows_disabled.desc': 'Activa la luz del entorno en la pestaña Luces para proyectar sombras.',
             'lightflow_environment.field.shadow_auto_fit': 'Región fija de sombras',
             'lightflow_environment.field.show_shadow_gizmo': 'Mostrar caja de sombras editable',
             'lightflow_environment.field.shadow_area': 'Área de captura de sombras',
@@ -11125,7 +11269,7 @@ void main() {
             'lightflow_environment.undo.import_preset': 'Importar preset de cielo',
             'lightflow_environment.undo.delete_preset': 'Eliminar preset de cielo',
             'lightflow_environment.message.light_manager_required': 'Lightflow Environment requiere Light Manager 1.8.0 o posterior.',
-            'lightflow_environment.field.shadow_scene_fit': 'Abarcar toda la escena automáticamente',
+            'lightflow_environment.field.shadow_scene_fit': 'Cubrir toda la escena',
             'lightflow_environment.field.shadow_region_locked': 'Bloquear región de sombras en el mundo',
             'lightflow_environment.info.quick_preset': 'Los cambios rápidos de hora, ciclo, luz y sombras afectan al proyecto. Los ajustes avanzados crean una copia editable.',
             'lightflow_environment.info.native_preset_locked': 'Preset global · Ajustes rápidos',
@@ -11256,6 +11400,12 @@ void main() {
         lastFrameTime = 0;
         let lastParentCheck = 0;
         const tick = (timestamp = performance.now()) => {
+            if (window.document?.hidden) {
+                lastFrameTime = 0;
+                animationHandleType = 'frame';
+                animationFrame = requestAnimationFrame(tick);
+                return;
+            }
             if (!lastFrameTime) lastFrameTime = timestamp;
             const deltaSeconds = Math.min(0.1, Math.max(0, (timestamp - lastFrameTime) / 1000));
             lastFrameTime = timestamp;
@@ -11266,7 +11416,12 @@ void main() {
             const animateTime = !!settings.animate_time;
             const animateClouds = !!(cloudMesh?.visible && !settings.cloud_paused && Math.abs(settings.cloud_speed) > 0.000001);
             const animated = settings.enabled && isCycleSky() && !window.LightManagerStudioRenderSession && (animateTime || animateClouds);
-            if (animated && animateTime) {
+            if (!animated) {
+                animationHandleType = 'timeout';
+                animationFrame = setTimeout(() => tick(performance.now()), 250);
+                return;
+            }
+            if (animateTime) {
                 settings.time = mod(settings.time + deltaSeconds * 24000 / Math.max(settings.day_length_seconds, 1), 24000);
             }
             const cloudSpeed = Math.abs(finite(settings.cloud_speed, 0));
@@ -11284,7 +11439,7 @@ void main() {
                         : 33;
             const renderInterval = Math.round(cloudInterval / Math.max(frameQuality, 0.4));
             cloudRuntimeStats.lastAnimationIntervalMs = renderInterval;
-            if (animated && timestamp - lastRenderTime >= renderInterval) {
+            if (timestamp - lastRenderTime >= renderInterval) {
                 lastRenderTime = timestamp;
                 if (animateTime) {
                     syncEnvironmentPanel({ timeOnly: true });
@@ -11296,13 +11451,8 @@ void main() {
                 cloudRuntimeStats.requestedFrames++;
                 requestPreviewRender();
             }
-            if (animated) {
-                animationHandleType = 'frame';
-                animationFrame = requestAnimationFrame(tick);
-            } else {
-                animationHandleType = 'timeout';
-                animationFrame = setTimeout(() => tick(performance.now()), 250);
-            }
+            animationHandleType = 'frame';
+            animationFrame = requestAnimationFrame(tick);
         };
         ensureSunLightParent();
         animationHandleType = 'frame';
@@ -11322,10 +11472,10 @@ void main() {
         vanillaResourceDialog = null;
         vanillaResourceStatus = {state: 'missing', source: '', persisted: false, files: []};
         lensFlareMesh?.parent?.remove?.(lensFlareMesh);
-        lensFlareMesh?.geometry?.dispose?.();lensFlareMaterial?.dispose?.();lensVisibilityTarget?.dispose?.();
+        lensFlareMesh?.geometry?.dispose?.();lensFlareMaterial?.dispose?.();disposeLensVisibilityTargets();
         // Visibility proxies borrow the sky/cloud geometry and materials.
         lensVisibilityScene?.clear?.();
-        lensFlareMesh=null;lensFlareMaterial=null;lensVisibilityScene=null;lensVisibilityTarget=null;lensAlphaProbe=null;
+        lensFlareMesh=null;lensFlareMaterial=null;lensVisibilityScene=null;lensAlphaProbe=null;
         disposeSunShadowGizmo();
         if (sunLight) {
             if (window.three_lights?.[sunLight.uuid] === sunLight) delete window.three_lights[sunLight.uuid];

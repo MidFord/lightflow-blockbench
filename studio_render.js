@@ -267,9 +267,11 @@
     const studioRenderPreviewOwner = {
         preview: null,
         familyKey: '',
+        project: null,
         generation: 0,
         created: 0,
         retired: 0,
+        familyReuses: 0,
         lastRetireReason: ''
     };
     const publishedWindowBindings = new Map();
@@ -1457,7 +1459,15 @@
     }
 
     function isStudioPreviewContextLost(preview) {
-        try { return !!preview?.renderer?.getContext?.()?.isContextLost?.(); }
+        try {
+            const renderer = preview?.renderer;
+            // Three r129 replaces its properties registry on restoration even
+            // though getContext() still returns the same WebGL context object.
+            // An owned preview from that old generation must be retired.
+            return !!renderer?.getContext?.()?.isContextLost?.() ||
+                (!!preview?.sa_studio_renderer_properties &&
+                    preview.sa_studio_renderer_properties !== renderer?.properties);
+        }
         catch (error) { return true; }
     }
 
@@ -1471,8 +1481,10 @@
         const height = roundDimension(template?.height || templateSize?.y || 512);
         preview.width = width;
         preview.height = height;
-        renderer.setPixelRatio?.(templateRenderer.getPixelRatio?.() || 1);
-        renderer.setSize(width, height, false);
+        const pixelRatio = templateRenderer.getPixelRatio?.() || 1;
+        if (renderer.getPixelRatio?.() !== pixelRatio) renderer.setPixelRatio?.(pixelRatio);
+        const size = renderer.getSize?.(new THREE.Vector2());
+        if (!size || size.x !== width || size.y !== height) renderer.setSize(width, height, false);
 
         renderer.shadowMap.enabled = !!templateRenderer.shadowMap?.enabled;
         renderer.shadowMap.type = templateRenderer.shadowMap?.type;
@@ -1498,6 +1510,7 @@
         preview.sa_studio_owned_preview = true;
         preview.sa_studio_renderer_family = familyKey;
         preview.sa_studio_renderer_generation = generation;
+        preview.sa_studio_renderer_properties = preview.renderer?.properties;
         return preview;
     }
 
@@ -1563,14 +1576,37 @@
         }
         studioRenderPreviewOwner.preview = null;
         studioRenderPreviewOwner.familyKey = '';
+        studioRenderPreviewOwner.project = null;
         return retireOwnedStudioRenderPreview(preview, reason, options);
     }
 
     function acquireOwnedStudioRenderPreview(familyKey = getStudioRendererFamilyKey()) {
         const existing = studioRenderPreviewOwner.preview;
         const existingLost = isStudioPreviewContextLost(existing);
-        if (existing && !existingLost && studioRenderPreviewOwner.familyKey === familyKey) {
+        // Three r129 already shares a renderer across mode changes in the
+        // viewport. Rebuilding a second ANGLE context for each Studio material
+        // family throws away resident programs and forces cold compilation on
+        // the next photo. Reuse *only* in this project, after the previous
+        // Studio session ended, and while residency stays within a firm cap.
+        // Real project switches, context loss and large shader catalogs still
+        // retire the complete GL context to bound memory and stale resources.
+        const project = getActiveProject();
+        const sameProject = !!project && !!existing && studioRenderPreviewOwner.project === project;
+        const programCount = existing?.renderer?.info?.programs?.length;
+        const programBudgetSafe = Number.isFinite(programCount) && programCount <= 160;
+        const reuseFamily = existing && !existingLost && sameProject &&
+            !activeRenderSession && programBudgetSafe &&
+            !existing.sa_studio_intentional_context_retire;
+        if (reuseFamily) {
             copyStudioRendererTemplate(existing, getOffscreenPreview());
+            if (studioRenderPreviewOwner.familyKey !== familyKey) {
+                // Program residency belongs to the renderer, not the current
+                // family name. The next Studio preparation still validates and
+                // links every exact material variant before drawing a tile.
+                studioRenderPreviewOwner.familyKey = familyKey;
+                existing.sa_studio_renderer_family = familyKey;
+                studioRenderPreviewOwner.familyReuses += 1;
+            }
             return existing;
         }
 
@@ -1581,6 +1617,7 @@
         const previous = studioRenderPreviewOwner.preview;
         studioRenderPreviewOwner.preview = next;
         studioRenderPreviewOwner.familyKey = familyKey;
+        studioRenderPreviewOwner.project = project;
         studioRenderPreviewOwner.generation = next.sa_studio_renderer_generation;
         studioRenderPreviewOwner.created += 1;
         if (previous) {
@@ -2651,12 +2688,17 @@
         const state = getStudioTileSafetyState(renderer, workloadClass);
         const multiSample = Math.max(1, Number(sampleCount) || 1) > 1;
         // Multisample renders multiply the exact same heavy fragment work; do
-        // not exceed the currently certified single-sample tier.
+        // not exceed the currently certified single-sample tier. Native 2048 x
+        // 2560 Rendercraft-linked 8x + MRT Bloom exhausted the sample fence on
+        // tile tier 768 (113 fences before the watchdog); choose a smaller
+        // physical work unit instead of stretching the 9s GPU fence deadline.
+        // More 512px tiles preserve every output pixel, temporal sample and
+        // compositing rule without letting one tile monopolize ANGLE.
         const target = Math.min(
             getStudioWorkloadTileCeiling(workloadClass),
             Math.max(512, Number(state.target) || 768)
         );
-        return multiSample ? Math.min(target, 768) : target;
+        return multiSample ? Math.min(target, Number(sampleCount) >= 8 ? 512 : 768) : target;
     }
 
     function recordStudioTileSafetySuccess(renderer, session) {
@@ -3614,6 +3656,12 @@
         }
     }
 
+    function getSemanticAlphaTest(material) {
+        const semantic = material?.userData?.saSemanticAlphaTest;
+        return material?.isShaderMaterial && material.alphaTest === 0 && Number.isFinite(semantic)
+            ? semantic : material?.alphaTest;
+    }
+
     function getMaterialUniformValue(material, name, fallback) {
         const uniform = material?.uniforms?.[name];
         return uniform ? uniform.value : fallback;
@@ -3980,6 +4028,8 @@
         material.side = sourceMaterial.side !== undefined
             ? sourceMaterial.side
             : THREE.FrontSide;
+        // This is the native program parameter, not the authored discard
+        // threshold; the specialized pass already copies source uniforms.
         material.alphaTest = sourceMaterial.alphaTest || 0.01;
         material.depthTest = sourceMaterial.depthTest !== false;
         material.depthWrite = true;
@@ -4061,7 +4111,11 @@
                         vMapUv = uv;
                         vLocalUv = normalizedFaceUv;
                         vAutoTileBasis = autoTileBasis;
-                        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+                        vec4 localPosition = vec4(position, 1.0);
+                        #ifdef USE_INSTANCING
+                        localPosition = instanceMatrix * localPosition;
+                        #endif
+                        gl_Position = projectionMatrix * modelViewMatrix * localPosition;
                     }
                 `,
                 fragmentShader: `
@@ -4251,9 +4305,10 @@
         material.uniforms.uUseMERMap.value = !!state.useMERMap;
         material.uniforms.uEmissiveStrength.value = state.emissiveStrength;
         copyColorToVector(material.uniforms.uEmissiveColor.value, state.emissiveColor);
-        material.uniforms.uAlphaCutoff.value = Math.max(0.001, Number(sourceMaterial.alphaTest) || 0.01);
+        material.uniforms.uAlphaCutoff.value = Math.max(0.001, Number(getSemanticAlphaTest(sourceMaterial)) || 0.01);
         material.uniforms.uEmit.value = !!emissive;
         material.side = sourceMaterial.side !== undefined ? sourceMaterial.side : THREE.FrontSide;
+        window.ShaderEngine?.configureRenderBatchAtlasAuxMaterial?.(material, sourceMaterial);
         return material;
     }
 
@@ -4689,11 +4744,15 @@
             self.onmessage = async event => {
                 const payload = event.data || {};
                 try {
-                    const canvas = new OffscreenCanvas(payload.width, payload.height);
-                    const context = canvas.getContext('2d', { alpha: true });
-                    if (!context) throw new Error('Offscreen 2D context is unavailable.');
-                    context.drawImage(payload.bitmap, 0, 0);
-                    payload.bitmap.close?.();
+                    let canvas;
+                    try {
+                        canvas = new OffscreenCanvas(payload.width, payload.height);
+                        const context = canvas.getContext('2d', { alpha: true });
+                        if (!context) throw new Error('Offscreen 2D context is unavailable.');
+                        context.drawImage(payload.bitmap, 0, 0);
+                    } finally {
+                        payload.bitmap?.close?.();
+                    }
                     const blob = await canvas.convertToBlob({ type: 'image/png' });
                     self.postMessage({ ok: true, blob });
                 } catch (error) {
@@ -4710,25 +4769,25 @@
         }));
         let worker = null;
         let bitmap = null;
+        let timeout = null;
 
         try {
             bitmap = await createImageBitmap(canvas);
             return await new Promise((resolve, reject) => {
                 worker = new Worker(workerUrl);
-                const timeout = setTimeout(() => {
+                timeout = setTimeout(() => {
                     reject(new Error('Background PNG encoding timed out.'));
                 }, 120000);
 
                 worker.onmessage = event => {
-                    clearTimeout(timeout);
                     const payload = event.data || {};
                     if (payload.ok && payload.blob) resolve(payload.blob);
                     else reject(new Error(payload.message || 'Background PNG encoding failed.'));
                 };
                 worker.onerror = event => {
-                    clearTimeout(timeout);
                     reject(event.error || new Error(event.message || 'Background PNG worker failed.'));
                 };
+                worker.onmessageerror = () => reject(new Error('Background PNG worker returned an unreadable message.'));
                 worker.postMessage({
                     bitmap,
                     width: canvas.width,
@@ -4737,6 +4796,7 @@
                 bitmap = null;
             });
         } finally {
+            if (timeout !== null) clearTimeout(timeout);
             bitmap?.close?.();
             worker?.terminate?.();
             URL.revokeObjectURL(workerUrl);
@@ -4773,12 +4833,21 @@
     async function blobToDataUrl(blob) {
         if (!blob) return '';
         if (typeof FileReader === 'undefined') {
-            return URL.createObjectURL(blob);
+            // Native image export requires a data URL. A blob URL cannot be
+            // substituted here and would also have no owner to revoke it.
+            const bytes = new Uint8Array(await blob.arrayBuffer());
+            const chunks = [];
+            const chunkSize = 24576; // Multiple of 3; only the last chunk pads.
+            for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+                chunks.push(btoa(String.fromCharCode(...bytes.subarray(offset, offset + chunkSize))));
+            }
+            return `data:${blob.type || 'application/octet-stream'};base64,${chunks.join('')}`;
         }
         return new Promise((resolve, reject) => {
             const reader = new FileReader();
             reader.onload = () => resolve(String(reader.result || ''));
             reader.onerror = () => reject(reader.error || new Error('Could not read the encoded PNG.'));
+            reader.onabort = () => reject(new Error('Reading the encoded PNG was cancelled.'));
             reader.readAsDataURL(blob);
         });
     }
@@ -5409,26 +5478,52 @@
             const durationMs = Math.max(0, finishedAt - fenceStartedAt);
             session.gpuFenceCount = (session.gpuFenceCount || 0) + 1;
             session.maxGpuFenceMs = Math.max(Number(session.maxGpuFenceMs) || 0, durationMs);
+            // Include all waits, not just the largest one. A Studio run may
+            // spend most of its wall time in dozens of individually short
+            // fences, or in a single cold driver realization.
+            const stage = session.gpuFenceStage || 'unspecified';
+            const fenceStages = session.gpuFenceStages || (session.gpuFenceStages = {});
+            const stageStats = fenceStages[stage] || (fenceStages[stage] = {
+                count: 0, totalMs: 0, maxMs: 0
+            });
+            stageStats.count++;
+            stageStats.totalMs += durationMs;
+            stageStats.maxMs = Math.max(stageStats.maxMs, durationMs);
             session.lastGpuFenceOutcome = outcome || 'unknown';
+            session.lastGpuFenceStage = session.gpuFenceStage || 'unspecified';
+            session.lastGpuFenceTile = session.gpuFenceTile || 0;
+            session.lastGpuFenceSample = session.gpuFenceSample || 0;
             if (outcome === 'failed') session.gpuFenceFailures = (session.gpuFenceFailures || 0) + 1;
             if (outcome === 'timeout') session.gpuFenceTimeouts = (session.gpuFenceTimeouts || 0) + 1;
             if (window.LightflowStudioRenderDiagnostics) {
                 window.LightflowStudioRenderDiagnostics.gpuFenceCount = session.gpuFenceCount;
                 window.LightflowStudioRenderDiagnostics.maxGpuFenceMs = session.maxGpuFenceMs;
+                window.LightflowStudioRenderDiagnostics.gpuFenceStages = fenceStages;
                 window.LightflowStudioRenderDiagnostics.lastGpuFenceOutcome = session.lastGpuFenceOutcome;
                 window.LightflowStudioRenderDiagnostics.lastGpuFencePhase = session.gpuPreparationPending ? 'preparation' : 'sample';
+                window.LightflowStudioRenderDiagnostics.lastGpuFenceStage = session.lastGpuFenceStage;
+                window.LightflowStudioRenderDiagnostics.lastGpuFenceTile = session.lastGpuFenceTile;
+                window.LightflowStudioRenderDiagnostics.lastGpuFenceSample = session.lastGpuFenceSample;
                 window.LightflowStudioRenderDiagnostics.gpuFenceFailures = session.gpuFenceFailures || 0;
                 window.LightflowStudioRenderDiagnostics.gpuFenceTimeouts = session.gpuFenceTimeouts || 0;
             }
         };
         const gl = getRendererContext(renderer);
-        if (!gl || gl.isContextLost?.()) {
+        const rendererProperties = renderer?.properties;
+        const contextInvalid = () => !!session?.studioContextLost || !gl ||
+            !!gl.isContextLost?.() || renderer?.properties !== rendererProperties;
+        if (contextInvalid()) {
             quarantineStudioRenderSession(session, 'gpu_context_lost');
             if (session) session.studioContextLost = true;
             throw new Error('Studio Render WebGL context was lost while waiting for the GPU.');
         }
         if (typeof gl.fenceSync !== 'function' || typeof gl.clientWaitSync !== 'function') {
             await waitForFrame();
+            if (contextInvalid()) {
+                quarantineStudioRenderSession(session, 'gpu_context_lost');
+                if (session) session.studioContextLost = true;
+                throw new Error('Studio Render WebGL context was lost while waiting for the GPU.');
+            }
             finishFenceTelemetry('frame_fallback');
             return true;
         }
@@ -5452,14 +5547,14 @@
             const fenceNow = () => typeof performance !== 'undefined' ? performance.now() : Date.now();
             const fenceDeadline = fenceNow() + (preparing ? 45000 : maxFrames * 50);
             for (let frame = 0; fenceNow() < fenceDeadline && (offline || preparing || frame < maxFrames); frame++) {
+                if (contextInvalid()) {
+                    if (session) session.studioContextLost = true;
+                    throw new Error('Studio Render WebGL context was lost while the GPU was finishing a tile.');
+                }
                 if (session?.cancelled) {
                     finishFenceTelemetry('cancelled');
                     quarantineStudioRenderSession(session, 'cancelled_gpu_work_pending');
                     return false;
-                }
-                if (session?.studioContextLost || gl.isContextLost?.()) {
-                    if (session) session.studioContextLost = true;
-                    throw new Error('Studio Render WebGL context was lost while the GPU was finishing a tile.');
                 }
                 const status = gl.clientWaitSync(sync, 0, 0);
                 if (status === gl.ALREADY_SIGNALED || status === gl.CONDITION_SATISFIED) {
@@ -5479,6 +5574,10 @@
                     await new Promise(resolve => setTimeout(resolve, 1));
                 } else await waitForFrame();
             }
+            if (contextInvalid()) {
+                if (session) session.studioContextLost = true;
+                throw new Error('Studio Render WebGL context was lost while the GPU was finishing a tile.');
+            }
             finishFenceTelemetry('timeout');
             quarantineStudioRenderSession(session, 'gpu_fence_timeout');
             return false;
@@ -5486,7 +5585,7 @@
             quarantineStudioRenderSession(session, 'gpu_fence_exception');
             throw error;
         } finally {
-            if (sync && !gl.isContextLost?.()) {
+            if (sync && !contextInvalid()) {
                 try { gl.deleteSync(sync); } catch (error) {}
             }
         }
@@ -5495,7 +5594,10 @@
     async function requireStudioGpuFence(renderer, session = null, maxFrames = 180) {
         const completed = await waitForStudioGpuFence(renderer, session, maxFrames);
         if (!completed && !session?.cancelled) {
-            throw new Error('Studio Render GPU fence failed or timed out; refusing to read or reuse incomplete GPU work.');
+            const location = session?.lastGpuFenceTile
+                ? ` Tile ${session.lastGpuFenceTile}/${session.tileCount || '?'} sample ${session.lastGpuFenceSample || '?'}/${session.sampleCount || '?'} (${session.lastGpuFenceStage || 'GPU'}).`
+                : '';
+            throw new Error('Studio Render GPU fence failed or timed out; refusing to read or reuse incomplete GPU work.' + location);
         }
         return completed;
     }
@@ -5510,6 +5612,7 @@
 
     function createStudioGpuAccumulator(renderer, width, height, linearHDR, sampleCount = 1, premultiplied = false) {
         if (!probeStudioHalfFloatFramebuffer(renderer)) return null;
+        const rendererProperties = renderer.properties;
         const targetOptions = {
             minFilter: THREE.LinearFilter,
             magFilter: THREE.LinearFilter,
@@ -5721,6 +5824,8 @@
             dispose() {
                 if (disposed) return;
                 abandon();
+                if (renderer.properties !== rendererProperties ||
+                    isStudioPreviewContextLost({ renderer })) return;
                 averageTarget.dispose?.();
                 accumulationMaterial.dispose?.();
                 resolveMaterial.dispose?.();
@@ -5893,9 +5998,10 @@
             }
             for (const material of (Array.isArray(object.material) ? object.material : [object.material])) {
                 if (!material || material.visible === false) continue;
-                parts.push(material.uuid, material.version, material.opacity, material.alphaTest, material.side,
+                const alphaTest = getSemanticAlphaTest(material);
+                parts.push(material.uuid, material.version, material.opacity, alphaTest, material.side,
                     material.color?.getHex?.(), material.emissive?.getHex?.(), material.roughness, material.metalness);
-                if ((material.transparent && !(material.alphaTest > 0)) || material.opacity < 1 ||
+                if ((material.transparent && !(alphaTest > 0)) || material.opacity < 1 ||
                     (material.blending !== undefined && material.blending !== THREE.NormalBlending && material.blending !== THREE.NoBlending)) unsafe = 'transparency';
                 for (const name of ['map', 'alphaMap', 'normalMap', 'roughnessMap', 'emissiveMap']) {
                     const texture = material[name];
@@ -6295,6 +6401,7 @@
         constructor(renderer, preview = null) {
             this.renderer = renderer;
             this.preview = preview;
+            this.rendererProperties = renderer.properties;
             this.capabilities = window.LightflowRenderer?.getCapabilities?.(renderer, { probeHalfFloat: true }) || null;
             this.generation = Number(this.capabilities?.generation) || 0;
             this.useHalfFloat = !!(
@@ -6359,9 +6466,12 @@
             this.extractMaterial = new THREE.ShaderMaterial({
                 uniforms: {
                     tEmission: { value: null },
+                    uFrameRegion_tEmission: { value: new THREE.Vector4(1, 1, 0, 0) },
                     tScene: { value: null },
+                    uFrameRegion_tScene: { value: new THREE.Vector4(1, 1, 0, 0) },
                     tCompatibility: { value: null },
                     tDepth: { value: null },
+                    uFrameRegion_tDepth: { value: new THREE.Vector4(1, 1, 0, 0) },
                     uHasEmission: { value: 0 },
                     uHasScene: { value: 0 },
                     uHasCompatibility: { value: 0 },
@@ -6380,9 +6490,18 @@
                     precision highp float;
                     varying vec2 vUv;
                     uniform sampler2D tEmission;
+ uniform vec4 uFrameRegion_tEmission;
+ #define SA_FRAME_UV_tEmission(uv) clamp((uv)*uFrameRegion_tEmission.xy,uFrameRegion_tEmission.zw,uFrameRegion_tEmission.xy-uFrameRegion_tEmission.zw)
+
                     uniform sampler2D tScene;
+ uniform vec4 uFrameRegion_tScene;
+ #define SA_FRAME_UV_tScene(uv) clamp((uv)*uFrameRegion_tScene.xy,uFrameRegion_tScene.zw,uFrameRegion_tScene.xy-uFrameRegion_tScene.zw)
+
                     uniform sampler2D tCompatibility;
                     uniform sampler2D tDepth;
+ uniform vec4 uFrameRegion_tDepth;
+ #define SA_FRAME_UV_tDepth(uv) clamp((uv)*uFrameRegion_tDepth.xy,uFrameRegion_tDepth.zw,uFrameRegion_tDepth.xy-uFrameRegion_tDepth.zw)
+
                     uniform float uHasEmission;
                     uniform float uHasScene;
                     uniform float uHasCompatibility;
@@ -6420,10 +6539,10 @@
                         float coverage = 0.0;
                         float compatibilityCoverage = 0.0;
                         if (uHasDepth > 0.5) {
-                            coverage = 1.0 - step(0.99999, texture2D(tDepth, uv).x);
+                            coverage = 1.0 - step(0.99999, texture2D(tDepth, SA_FRAME_UV_tDepth(uv)).x);
                         }
                         if (uHasEmission > 0.5) {
-                            vec4 encoded = texture2D(tEmission, uv);
+                            vec4 encoded = texture2D(tEmission, SA_FRAME_UV_tEmission(uv));
                             float emissionCoverage = mix(1.0, encoded.a, uEmissionUsesCoverageAlpha);
                             emission = decodeBloomSignal(encoded.rgb) * uEmissiveStrength * emissionCoverage;
                             coverage = max(coverage, encoded.a * uEmissionUsesCoverageAlpha);
@@ -6437,10 +6556,10 @@
                         }
                         vec3 sceneSignal = vec3(0.0);
                         if (uHasScene > 0.5) {
-                            vec4 sceneSample = texture2D(tScene, uv);
+                            vec4 sceneSample = texture2D(tScene, SA_FRAME_UV_tScene(uv));
                             sceneSignal = srgbToLinear(sceneSample.rgb) * uHDRStrength * sceneSample.a;
                             if (uHasCompatibility > 0.5 && uHasDepth > 0.5) {
-                                float depth = texture2D(tDepth, uv).x;
+                                float depth = texture2D(tDepth, SA_FRAME_UV_tDepth(uv)).x;
                                 float background = step(0.99999, depth);
                                 sceneSignal *= 1.0 - background * clamp(compatibilityCoverage, 0.0, 1.0);
                             }
@@ -6817,6 +6936,12 @@
             uniforms.tScene.value = sceneTexture || fallbackTexture;
             uniforms.tCompatibility.value = compatibilityTexture || fallbackTexture;
             uniforms.tDepth.value = depthTexture || fallbackTexture;
+            for (const name of ['tEmission', 'tScene', 'tDepth']) {
+                const region = uniforms[name].value?.userData?.saFrameActiveRegion;
+                const u = uniforms['uFrameRegion_' + name].value;
+                if (region) u.set(region.uvScale[0], region.uvScale[1], region.halfTexel[0], region.halfTexel[1]);
+                else u.set(1, 1, 0, 0);
+            }
             uniforms.uHasEmission.value = emissionTexture ? 1 : 0;
             uniforms.uHasScene.value = sceneTexture ? 1 : 0;
             uniforms.uHasCompatibility.value = compatibilityTexture ? 1 : 0;
@@ -7546,6 +7671,10 @@
         }
 
         releaseStudioResources(options = {}) {
+            if (this.renderer?.properties !== this.rendererProperties) {
+                this.dispose({ contextLost: true });
+                return;
+            }
             if (options.contextLost !== true) {
                 this.studioGlobalTarget?.dispose?.();
                 this.studioSampleTarget?.dispose?.();
@@ -7570,7 +7699,7 @@
         dispose(options = {}) {
             if (this.disposed) return;
             this.disposed = true;
-            if (options.contextLost !== true) {
+            if (options.contextLost !== true && this.renderer?.properties === this.rendererProperties) {
                 [
                     this.sourceTarget,
                     this.compatibilityTarget,
@@ -7623,8 +7752,10 @@
         const capabilities = window.LightflowRenderer?.getCapabilities?.(renderer, { probeHalfFloat: true }) || null;
         const generation = Number(capabilities?.generation) || 0;
         let pipeline = BLOOM_PIPELINE_BY_RENDERER.get(renderer);
-        if (pipeline && (pipeline.disposed || pipeline.generation !== generation || capabilities?.lost)) {
-            pipeline.dispose({ contextLost: !!capabilities?.lost || pipeline.generation !== generation });
+        if (pipeline && (pipeline.disposed || pipeline.generation !== generation || capabilities?.lost ||
+            pipeline.rendererProperties !== renderer.properties)) {
+            pipeline.dispose({ contextLost: !!capabilities?.lost || pipeline.generation !== generation ||
+                pipeline.rendererProperties !== renderer.properties });
             BLOOM_PIPELINE_BY_RENDERER.delete(renderer);
             pipeline = null;
         }
@@ -8607,6 +8738,7 @@
             ownedPreviewGeneration: studioRenderPreviewOwner.generation,
             ownedPreviewCreated: studioRenderPreviewOwner.created,
             ownedPreviewRetired: studioRenderPreviewOwner.retired,
+            ownedPreviewFamilyReuses: studioRenderPreviewOwner.familyReuses,
             ownedPreviewLastRetireReason: studioRenderPreviewOwner.lastRetireReason || null,
             ownedPreviewPrograms: studioRenderPreviewOwner.preview?.renderer?.info?.programs?.length || 0,
             ownedPreviewContextLost: isStudioPreviewContextLost(studioRenderPreviewOwner.preview)
@@ -8824,6 +8956,42 @@
         }
     }
 
+    async function quiesceViewportWarmupForStudio(preflight) {
+        const engine = window.ShaderEngine;
+        if (!engine?.pauseViewportShaderWarmupForStudio) return { preempted: false, waitedMs: 0 };
+        const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        const preempted = engine.pauseViewportShaderWarmupForStudio() === true;
+        // KHR completion polling is cooperative, but submitting the last
+        // viewport program may already be inside ANGLE. Allow its callback to
+        // relinquish GPU ownership before starting an IndexedDB transaction;
+        // otherwise the transaction timer can fire while the renderer is busy.
+        const hasActiveJobs = () => !!engine.shaderWarmupCurrentTask ||
+            !!engine.shaderWarmupParallelTask ||
+            Number(engine.shaderWarmupParallelStats?.activeJobs) > 0;
+        let frames = 0;
+        while (hasActiveJobs() && !preflight?.cancelled) {
+            await waitForFrame();
+            frames++;
+            // Never run the recovery transaction concurrently with a stuck
+            // viewport compiler. Report the actual blocked stage rather than
+            // calling a busy IndexedDB transaction a checkpoint timeout.
+            if ((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt > 120000 && hasActiveJobs()) {
+                throw new Error('Studio Render could not quiesce the viewport shader compiler.');
+            }
+        }
+        if (preempted && !preflight?.cancelled) {
+            // Allow an async prepareSceneSources/submit callback that was
+            // already queued before preemption to observe its revoked owner.
+            await waitForFrame();
+            await waitForFrame();
+        }
+        return {
+            preempted,
+            waitedMs: Math.max(0, (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt),
+            frames
+        };
+    }
+
     async function checkpointStudioRenderProject(project, options = {}) {
         const db = window.AutoBackup?.db;
         if (!project || !db?.objectStoreNames?.contains('projects') ||
@@ -8915,6 +9083,21 @@
             samples: normalized.samples });
         let recoveryCheckpoint;
         try {
+            // The reservation above prevents NEW viewport jobs. Preempt a
+            // cooperative job that was already compiling before this click.
+            // Its task stays queued and resumes after Studio releases GPU
+            // ownership, including when checkpointing fails or is cancelled.
+            const warmupPause = await quiesceViewportWarmupForStudio(preflight);
+            journalStudioRenderAttempt('checkpoint_ready', {
+                viewportWarmupPreempted: warmupPause.preempted,
+                viewportWarmupQuiesceMs: warmupPause.waitedMs,
+                viewportWarmupQuiesceFrames: warmupPause.frames
+            });
+            if (preflight.cancelled || checkpointProject !== getActiveProject()) {
+                journalStudioRenderAttempt('cancelled', {active: false});
+                return { ok:false, cancelled:true, cancelReason: preflight.cancelReason || 'project_changed',
+                    delivered:false, consumed:false };
+            }
             recoveryCheckpoint = await checkpointStudioRenderProject(checkpointProject, options);
             if (preflight.cancelled || checkpointProject !== getActiveProject()) {
                 journalStudioRenderAttempt('cancelled', { active: false });
@@ -8980,6 +9163,9 @@
             contextListeners: [],
             gpuFenceCount: 0,
             maxGpuFenceMs: 0,
+            gpuFenceStages: {},
+            tileTimings: [],
+            sampleTimings: [],
             gpuPreparationPending: true,
             tileSize: 0,
             tileCount: 0,
@@ -9100,6 +9286,12 @@
             contextStatusMessages: [],
             gpuFenceCount: 0,
             maxGpuFenceMs: 0,
+            // Keep the same bounded collections as the live session. Timing
+            // samples are appended during tile rendering; a detached or absent
+            // diagnostic array would silently lose the per-sample evidence.
+            gpuFenceStages: renderSession.gpuFenceStages,
+            tileTimings: renderSession.tileTimings,
+            sampleTimings: renderSession.sampleTimings,
             gpuAccumulatorEnabled: false,
             gpuFenceCadence: 0,
             shaderPrepareMs: 0,
@@ -9370,6 +9562,7 @@
             const renderTiles = async () => {
                 for (let index = 0; index < tiles.length; index++) {
                     if (renderSession.cancelled) return;
+                    const tileStartedAt = performance.now();
                     const tile = tiles[index];
                     StudioRenderFrame.setTileProgress(index, 'rendering');
                     Blockbench.setStatusBarText(
@@ -9452,6 +9645,10 @@
                     try {
                         for (let sampleIndex = 0; sampleIndex < sampleCount; sampleIndex++) {
                             if (renderSession.cancelled) return;
+                            const sampleStartedAt = performance.now();
+                            renderSession.gpuFenceTile = index + 1;
+                            renderSession.gpuFenceSample = sampleIndex + 1;
+                            renderSession.gpuFenceStage = 'beauty';
                             if (index !== 0 || sampleIndex !== 0) prepareRendererForTile(
                                 renderPreview,
                                 cameraSourcePreview,
@@ -9479,6 +9676,7 @@
                                     );
                                 }
                             } : {}));
+                            const beautySubmittedAt = performance.now();
                             freezeStudioShadowMapAfterFirstTile(renderPreview, renderSession);
                             if (index === 0 && sampleIndex === 0) {
                                 // The first beauty submission also fills native
@@ -9487,6 +9685,7 @@
                                 await requireStudioGpuFence(renderPreview.renderer, renderSession);
                                 if (renderSession.cancelled) return;
                             }
+                            renderSession.gpuFenceStage = 'sample_post_effects';
                             compositeStudioRenderPostEffects(
                                 renderPreview,
                                 normalized,
@@ -9554,6 +9753,16 @@
                                 `tile ${index + 1}/${tiles.length} sample ${sampleIndex + 1}/${sampleCount}`,
                                 renderSession
                             );
+                            const sampleCompletedAt = performance.now();
+                            const sampleTimings = window.LightflowStudioRenderDiagnostics?.sampleTimings;
+                            if (Array.isArray(sampleTimings) && sampleTimings.length < 512) {
+                                sampleTimings.push({
+                                    tile: index + 1, sample: sampleIndex + 1,
+                                    beautySubmitMs: Math.max(0, beautySubmittedAt - sampleStartedAt),
+                                    postAndDrainMs: Math.max(0, sampleCompletedAt - beautySubmittedAt),
+                                    totalMs: Math.max(0, sampleCompletedAt - sampleStartedAt)
+                                });
+                            }
                             if (index === 0 && sampleIndex === 0) renderSession.gpuPreparationPending = false;
                             if (index === 0 && sampleIndex === 0 && renderSession.shaderBakeVisible) {
                                 window.ShaderArchitectFinishStudioRenderBake?.(true);
@@ -9566,6 +9775,7 @@
                             if (renderSession.progressUI && !renderSession.cancelled) renderSession.progressUI.label.textContent = `${Math.round(completedSamples / totalSamples * 100)}% · ${outputSize.width} × ${outputSize.height} px`;
                         }
                         let resolvedTileCanvas = accumulationCanvas || renderPreview.canvas;
+                        renderSession.gpuFenceStage = 'tile_resolve';
                         if (temporalTile) {
                             configureTileCamera(renderPreview, cameraSourcePreview, normalized, tile, null);
                             renderPreview.camera.updateMatrixWorld(true);
@@ -9607,6 +9817,10 @@
                         delete renderPreview.sa_studio_render_active;
                     }
                     StudioRenderFrame.setTileProgress(index, 'done');
+                    const tileTimings = window.LightflowStudioRenderDiagnostics?.tileTimings;
+                    if (Array.isArray(tileTimings) && tileTimings.length < 512) {
+                        tileTimings.push({tile: index + 1, totalMs: Math.max(0, performance.now() - tileStartedAt)});
+                    }
                     if (index % 3 === 0) {
                         if (options.cinematicOffline === true && typeof options.yieldForProgress === 'function') {
                             await options.yieldForProgress();

@@ -106,6 +106,21 @@
       ]
     },
     {
+      "id": "lightflow_skin_workshop",
+      "file": "lightflow_skin_workshop.js",
+      "title": "Lightflow Skin Workshop",
+      "description": "Find Minecraft Java skins and preview, convert, or export Wide and Slim variants.",
+      "description_es": "Busca skins de Minecraft Java y previsualiza, convierte o exporta variantes Wide y Slim.",
+      "version": "0.1.0",
+      "min_blockbench": "5.2.0",
+      "icon": "person",
+      "group": "creative",
+      "recommended": false,
+      "dependencies": [
+        "light_manager"
+      ]
+    },
+    {
       "id": "lightflow_cinematic",
       "file": "lightflow_cinematic.js",
       "title": "Lightflow Cinematic",

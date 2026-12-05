@@ -126,6 +126,7 @@
     const MODE_IDS = Object.freeze([
         'classic',
         'pbr_metallic_roughness',
+        'vibrant_visuals_pbr',
         'lightflow',
         'cinematic_craft'
     ]);
@@ -133,6 +134,7 @@
     const MODE_LABELS = Object.freeze({
         classic: 'Classic',
         pbr_metallic_roughness: 'CineFlow',
+        vibrant_visuals_pbr: 'Vibrant Visuals',
         lightflow: 'Lightflow',
         cinematic_craft: 'Rendercraft'
     });
@@ -1774,7 +1776,7 @@
         };
     }
 
-    async function waitForWarmupStable(config, recordMilestone) {
+    async function waitForWarmupStable(config, recordMilestone, isCurrent) {
         const timeoutMs = Math.max(1000, Number(config.warmupTimeoutMs) || DEFAULT_CONFIG.warmupTimeoutMs);
         const stableMs = Math.max(200, Number(config.warmupStableMs) || DEFAULT_CONFIG.warmupStableMs);
         const started = now();
@@ -1789,7 +1791,8 @@
         let lastPollAt = started;
         let maxPollGapMs = 0;
         while (now() - started < timeoutMs) {
-            if (activeRunner?.cancelled && !activeRunner.restoring) throw new Error('Lightflow Test Lab run cancelled.');
+            if (isCurrent && !isCurrent()) return { ok: false, cancelled: true, reason: 'project_load_cancelled' };
+            if (!isCurrent && activeRunner?.cancelled && !activeRunner.restoring) throw new Error('Lightflow Test Lab run cancelled.');
             const polledAt = now();
             maxPollGapMs = Math.max(maxPollGapMs, polledAt - lastPollAt);
             lastPollAt = polledAt;
@@ -1826,6 +1829,7 @@
             }
             await nextFrame();
         }
+        if (isCurrent && !isCurrent()) return { ok: false, cancelled: true, reason: 'project_load_cancelled' };
         const ended = now();
         maxPollGapMs = Math.max(maxPollGapMs, ended - lastPollAt);
         const durationMs = round(ended - started);
@@ -8147,6 +8151,7 @@
         };
         const reportJson = buildPortableReport(report);
         Object.entries(report.attachments || {}).forEach(([name, dataUrl]) => {
+            if (!/^[a-zA-Z0-9_-][a-zA-Z0-9._-]*\.png$/i.test(name)) return;
             if (typeof dataUrl !== 'string') return;
             const match = dataUrl.match(/^data:image\/png;base64,(.+)$/);
             if (!match) return;
@@ -8209,19 +8214,23 @@
 
     function triggerBrowserDownload(blob, name) {
         if (!root.document?.createElement || !root.URL?.createObjectURL) return false;
+        let url = null;
+        let anchor = null;
         try {
-            const url = root.URL.createObjectURL(blob);
-            const anchor = root.document.createElement('a');
+            url = root.URL.createObjectURL(blob);
+            anchor = root.document.createElement('a');
             anchor.href = url;
             anchor.download = name;
             anchor.style.display = 'none';
             root.document.body.appendChild(anchor);
             anchor.click();
-            anchor.remove();
             setTimeout(() => root.URL.revokeObjectURL(url), 3000);
             return true;
         } catch (error) {
+            if (url) root.URL.revokeObjectURL(url);
             return false;
+        } finally {
+            anchor?.remove();
         }
     }
 
@@ -8265,6 +8274,7 @@
     let projectLoadStartedAt = null;
     let projectLoadEvents = [];
     let armedLoadCapture = null;
+    let armedLoadProject = null;
 
     class ArmedLoadCapture {
         constructor() {
@@ -8287,17 +8297,18 @@
             if (this.running) return;
             this.running = true;
             ['warn', 'error'].forEach(level => {
-                const original = root.console?.[level]?.bind?.(root.console);
-                if (!original) return;
-                this.consoleOriginals[level] = original;
-                root.console[level] = (...args) => {
-                    this.console.push({
+                const original = root.console?.[level];
+                if (typeof original !== 'function') return;
+                const wrapper = (...args) => {
+                    if (this.running) this.console.push({
                         atMs: round(now() - this.startedAt),
                         level,
                         text: args.map(arg => typeof arg === 'string' ? arg : (arg?.message || safe(() => JSON.stringify(toSerializable(arg)), String(arg)))).join(' ')
                     });
-                    original(...args);
+                    original.apply(root.console, args);
                 };
+                this.consoleOriginals[level] = { original, wrapper };
+                root.console[level] = wrapper;
             });
             const boundCanvases = new Set();
             (root.Preview?.all || []).forEach(preview => {
@@ -8336,8 +8347,8 @@
             if (!this.running) return this.snapshot();
             this.running = false;
             if (this.rafId !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.rafId);
-            Object.entries(this.consoleOriginals).forEach(([level, original]) => {
-                if (original) root.console[level] = original;
+            Object.entries(this.consoleOriginals).forEach(([level, { original, wrapper }]) => {
+                if (root.console[level] === wrapper) root.console[level] = original;
             });
             this.consoleOriginals = {};
             this.contextBindings.forEach(binding => {
@@ -8357,6 +8368,7 @@
                 frameDeltasMs: this.frameDeltasMs.slice(),
                 diagnostics: this.diagnostics.slice(),
                 coldWarmup: toSerializable(this.coldWarmup),
+                postReadyTimedOut: this.postReadyTimedOut === true,
                 console: this.console.slice(),
                 contextEvents: this.contextEvents.slice()
             };
@@ -8370,6 +8382,7 @@
         activeRunner = new TestRunner(merged);
         const preLoadSnapshot = armedLoadCapture?.stop?.() || null;
         armedLoadCapture = null;
+        armedLoadProject = null;
         const report = await activeRunner.run();
         if (projectLoadEvents.length || preLoadSnapshot) {
             report.projectLoadCapture = {
@@ -8398,6 +8411,7 @@
     }
 
     function armNextProjectLoad(config = {}) {
+        disarmNextProjectLoad();
         const merged = normalizeConfig({ ...loadStoredConfig(), ...config });
         saveStoredConfig(merged);
         try { root.localStorage?.setItem?.(ARM_KEY, JSON.stringify({ armedAt: wallIso(), config: merged })); } catch (error) {}
@@ -8411,6 +8425,7 @@
         projectLoadStartedAt = null;
         armedLoadCapture?.stop?.();
         armedLoadCapture = null;
+        armedLoadProject = null;
     }
 
     function getArmedConfig() {
@@ -8438,39 +8453,48 @@
         const refs = [
             root.Blockbench.on('load_project', event => remember('load_project', event)),
             root.Blockbench.on('select_project', async event => {
+                if (armedLoadProject && armedLoadProject !== root.Project) disarmNextProjectLoad();
                 remember('select_project', event);
                 const config = getArmedConfig();
                 if (!config) return;
                 try { root.localStorage?.removeItem?.(ARM_KEY); } catch (error) {}
-                await frames(2);
-
-                // Keep the armed capture alive through the *actual* cold warm-up.
-                // v1 stopped it immediately before scenario 00, leaving many reports
-                // with a single RAF delta and no useful first-load distribution.
-                const coldWarmup = await waitForWarmupStable(config);
                 const capture = armedLoadCapture;
-                if (capture) capture.coldWarmup = toSerializable(coldWarmup);
-                const postReadyStartedAt = now();
-                const minPostReadyMs = Math.max(0, Number(config.coldLoadPostReadyMs) || 1200);
-                const minFrames = Math.max(2, Number(config.coldLoadMinFrames) || 60);
-                const startFrameCount = capture?.frameDeltasMs?.length || 0;
-                while (
-                    capture &&
-                    (
+                const project = root.Project;
+                armedLoadProject = project;
+                const isCurrent = () => !!project && capture?.running && armedLoadCapture === capture && root.Project === project;
+                let suiteStarted = false;
+                try {
+                    await frames(2);
+                    if (!isCurrent()) return;
+                    // Keep the capture alive through the actual cold warm-up.
+                    const coldWarmup = await waitForWarmupStable(config, undefined, isCurrent);
+                    if (!isCurrent()) return;
+                    capture.coldWarmup = toSerializable(coldWarmup);
+                    const postReadyStartedAt = now();
+                    const minPostReadyMs = Math.max(0, Number(config.coldLoadPostReadyMs ?? 1200));
+                    const minFrames = Math.max(2, Number(config.coldLoadMinFrames ?? 60));
+                    const startFrameCount = capture.frameDeltasMs.length;
+                    const deadline = postReadyStartedAt + Math.max(15000, minPostReadyMs + 10000, minFrames * 100);
+                    while (isCurrent() && now() < deadline && (
                         now() - postReadyStartedAt < minPostReadyMs ||
                         capture.frameDeltasMs.length - startFrameCount < minFrames
-                    )
-                ) {
-                    await frames(1);
+                    )) await frames(1);
+                    if (!isCurrent()) return;
+                    capture.postReadyTimedOut = capture.frameDeltasMs.length - startFrameCount < minFrames;
+                    suiteStarted = true;
+                    await runSuite(config);
+                } catch (error) {
+                    if (suiteStarted || isCurrent()) console.error('[Lightflow Test Lab] Armed project-load suite failed.', error);
+                } finally {
+                    if (armedLoadCapture === capture) disarmNextProjectLoad();
                 }
-                try { await runSuite(config); }
-                catch (error) { console.error('[Lightflow Test Lab] Armed project-load suite failed.', error); }
             })
         ];
         projectLoadListener = { delete() { refs.forEach(ref => safe(() => ref?.delete?.(), null)); } };
     }
 
     function removeProjectLoadAutomation() {
+        disarmNextProjectLoad();
         projectLoadListener?.delete?.();
         projectLoadListener = null;
     }

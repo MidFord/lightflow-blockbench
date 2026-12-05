@@ -754,7 +754,7 @@
     });
 
     function getNodeDefinition(type) {
-        return NODE_DEFINITIONS[type] || null;
+        return Object.prototype.hasOwnProperty.call(NODE_DEFINITIONS, type) ? NODE_DEFINITIONS[type] : null;
     }
 
     function getNodeDisplayTitle(node) {
@@ -855,7 +855,8 @@
 
     function normalizeNodeData(type, data = {}) {
         const defaults = getNodeDefinition(type)?.defaults || {};
-        const normalized = Object.assign({}, deepClone(defaults), deepClone(data || {}));
+        const normalized = { ...deepClone(defaults), ...deepClone(data || {}) };
+        delete normalized.__proto__;
         if (typeof normalized.name === 'string') normalized.name = normalized.name.slice(0, 96);
         if (type === 'color_parameter') {
             const rgb = typeof data?.hex === 'string'
@@ -1155,9 +1156,8 @@
     function glslFloat(value) {
         const number = Number(value);
         if (!Number.isFinite(number)) return '0.0';
-        if (Number.isInteger(number)) return `${number}.0`;
-        const fixed = Number(number.toFixed(8));
-        return String(fixed).includes('.') ? String(fixed) : `${fixed}.0`;
+        const literal = String(Number.isInteger(number) ? number : Number(number.toFixed(8)));
+        return /[.eE]/.test(literal) ? literal : `${literal}.0`;
     }
 
     function literalForType(value, type) {
@@ -1278,30 +1278,45 @@
         return node;
     }
 
-    function expandSubgraphs(graph, graphs, stack = []) {
+    function expandSubgraphs(graph, graphs, stack = [], budget = { instances: 4096, entries: 131072, characters: 64 * 1024 * 1024 }) {
+        if (stack.length >= 64) throw new Error('Sub Graph expansion exceeded the safe nesting limit.');
+        const charge = count => {
+            budget.entries -= count;
+            if (budget.entries < 0) throw new Error('Sub Graph expansion exceeded the safe work limit.');
+        };
+        const cloneForExpansion = value => {
+            const serialized = JSON.stringify(value);
+            budget.characters -= serialized.length;
+            if (budget.characters < 0) throw new Error('Sub Graph expansion exceeded the safe data limit.');
+            return JSON.parse(serialized);
+        };
+        if ((graph?.nodes?.length || 0) > MAX_GRAPH_NODES || (graph?.edges?.length || 0) > MAX_GRAPH_EDGES) throw new Error(tr('graph_too_large'));
+        charge((graph?.nodes?.length || 0) + (graph?.edges?.length || 0));
         const registry = graphRegistryMap(graphs);
-        const expanded = deepClone(graph);
+        const expanded = cloneForExpansion(graph);
         if (!expanded?.nodes?.some(node => node.type === 'subgraph_instance')) return expanded;
         const currentStack = stack.concat(graph.id || 'graph');
         let guard = 0;
         while (expanded.nodes.some(node => node.type === 'subgraph_instance')) {
             if (++guard > 256) throw new Error('Sub Graph expansion exceeded the safe nesting limit.');
+            if (--budget.instances < 0) throw new Error('Sub Graph expansion exceeded the safe work limit.');
             const instance = expanded.nodes.find(node => node.type === 'subgraph_instance');
             const targetId = instance.data?.targetGraphId;
             const target = registry.get(targetId);
             if (!target || target.settings?.graphKind !== 'subgraph') throw new Error(`Sub Graph "${instance.data?.targetGraphName || targetId || 'Unknown'}" is unavailable.`);
             if (currentStack.includes(target.id)) throw new Error(`Recursive Sub Graph dependency detected: ${currentStack.concat(target.id).join(' → ')}`);
-            const targetExpanded = expandSubgraphs(target, registry, currentStack);
+            const targetExpanded = expandSubgraphs(target, registry, currentStack, budget);
             const iface = getSubgraphInterface(targetExpanded);
             const inputByNode = new Map(iface.inputs.map(entry => [entry.nodeId, entry]));
             const outputByNode = new Map(iface.outputs.map(entry => [entry.nodeId, entry]));
             const internalNodes = targetExpanded.nodes.filter(node => !inputByNode.has(node.id) && !outputByNode.has(node.id));
+            if (expanded.nodes.length - 1 + internalNodes.length > MAX_GRAPH_NODES) throw new Error(tr('graph_too_large'));
             const idMap = new Map(internalNodes.map(node => [node.id, `${instance.id}__${node.id}`]));
             const parentIncoming = new Map(expanded.edges.filter(edge => edge.to.node === instance.id).map(edge => [String(edge.to.port || '').replace(/^in:/, ''), edge]));
             const parentOutgoing = expanded.edges.filter(edge => edge.from.node === instance.id);
             const additions = [];
             internalNodes.forEach(source => {
-                const clone = deepClone(source);
+                const clone = cloneForExpansion(source);
                 clone.id = idMap.get(source.id);
                 clone.x = instance.x + (Number(source.x) || 0) * 0.05;
                 clone.y = instance.y + (Number(source.y) || 0) * 0.05;
@@ -1352,8 +1367,10 @@
                 return source ? { id: edge.id, from: deepClone(source), to: deepClone(edge.to) } : null;
             }).filter(Boolean);
             expanded.nodes = expanded.nodes.filter(node => node.id !== instance.id);
-            expanded.nodes.push(...additions);
             expanded.edges = expanded.edges.filter(edge => edge.from.node !== instance.id && edge.to.node !== instance.id);
+            if (expanded.nodes.length + additions.length > MAX_GRAPH_NODES || expanded.edges.length + internalEdges.length + replacementOutgoing.length > MAX_GRAPH_EDGES) throw new Error(tr('graph_too_large'));
+            charge(additions.length + internalEdges.length + replacementOutgoing.length);
+            expanded.nodes.push(...additions);
             expanded.edges.push(...internalEdges, ...replacementOutgoing);
             expanded.groups = (expanded.groups || []).map(group => ({ ...group, nodeIds: group.nodeIds.filter(nodeId => nodeId !== instance.id) })).filter(group => group.nodeIds.length);
         }
@@ -4098,9 +4115,9 @@ void main() {
         return node;
     }
 
-    function graphGroupBounds(graph, group, materials = window.MaterialManager?.materials) {
+    function graphGroupBounds(graph, group, materials = window.MaterialManager?.materials, nodeIndex = null) {
         const ids = new Set(group?.nodeIds || []);
-        const nodes = (graph?.nodes || []).filter(node => ids.has(node.id));
+        const nodes = nodeIndex ? Array.from(ids, id => nodeIndex.get(id)).filter(Boolean) : (graph?.nodes || []).filter(node => ids.has(node.id));
         if (!nodes.length) return null;
         const left = Math.min(...nodes.map(node => node.x));
         const top = Math.min(...nodes.map(node => node.y));
@@ -4406,6 +4423,7 @@ void main() {
             },
             computed: {
                 graph() { return this.runtime.activeGraph; },
+                nodeById() { return new Map((this.graph?.nodes || []).map(node => [node.id, node])); },
                 transformStyle() {
                     if (!this.graph) return {};
                     return { transform: `translate(${this.graph.viewport.x}px, ${this.graph.viewport.y}px) scale(${this.graph.viewport.zoom})`, '--vsg-grid-size': `${clampNumber(this.graph.settings?.gridSize, 8, 64, 20)}px` };
@@ -4431,7 +4449,10 @@ void main() {
                 tr,
                 nodeDefinition(node) { return getNodeDefinition(node.type); },
                 nodeWidth(node) { return nodeVisualWidth(node); },
-                groupBounds(group) { return graphGroupBounds(this.graph, group, window.MaterialManager?.materials); },
+                groupEntries() {
+                    const materials = window.MaterialManager?.materials;
+                    return (this.graph?.groups || []).map(group => ({group, bounds: graphGroupBounds(this.graph, group, materials, this.nodeById)})).filter(entry => entry.bounds);
+                },
                 inputPorts(node) { return getNodeInputPorts(node, window.MaterialManager?.materials); },
                 outputPorts(node) { return getNodeOutputPorts(node); },
                 nodeRows(node) {
@@ -4595,6 +4616,9 @@ void main() {
                 cancelPointerGesture() {
                     this._pointerCleanup?.();
                     this._pointerCleanup = null;
+                    const rollback = this._pointerRollback;
+                    this._pointerRollback = null;
+                    rollback?.();
                     if (this.dragState) {
                         this.dragState.initial.forEach(({ node, x, y }) => { node.x = x; node.y = y; });
                         Undo.cancelEdit(false);
@@ -4657,6 +4681,7 @@ void main() {
                     this.cancelPointerGesture();
                     const startX = event.clientX;
                     const startWidth = nodeVisualWidth(node);
+                    const originalWidth = node.width;
                     const graph = this.graph;
                     const aspects = { [GRAPH_UNDO_ASPECT]: true };
                     Undo.initEdit(aspects);
@@ -4671,7 +4696,8 @@ void main() {
                     const stop = () => {
                         cleanup();
                         if (this._pointerCleanup === cleanup) this._pointerCleanup = null;
-                        if (!moved) return Undo.cancelEdit(false);
+                        this._pointerRollback = null;
+                        if (!moved) { node.width = originalWidth; return Undo.cancelEdit(false); }
                         node.width = Math.round(node.width / 4) * 4;
                         graph.updatedAt = Date.now();
                         Runtime.save({ cause: 'resize_node' });
@@ -4679,6 +4705,7 @@ void main() {
                         Runtime.markDirty('resize_node', { compile: false });
                     };
                     this._pointerCleanup = cleanup;
+                    this._pointerRollback = () => { node.width = originalWidth; Undo.cancelEdit(false); Runtime.refresh(); };
                     document.addEventListener('mousemove', move);
                     document.addEventListener('mouseup', stop);
                 },
@@ -4708,13 +4735,15 @@ void main() {
                     const stop = () => {
                         cleanup();
                         if (this._pointerCleanup === cleanup) this._pointerCleanup = null;
-                        if (!moved) return Undo.cancelEdit(false);
+                        this._pointerRollback = null;
+                        if (!moved) { initial.forEach(({ node, x, y }) => { node.x = x; node.y = y; }); return Undo.cancelEdit(false); }
                         graph.updatedAt = Date.now();
                         Runtime.save({ cause: 'move_group' });
                         Undo.finishEdit('Move shader node group', aspects);
                         Runtime.markDirty('move_group', { compile: false });
                     };
                     this._pointerCleanup = cleanup;
+                    this._pointerRollback = () => { initial.forEach(({ node, x, y }) => { node.x = x; node.y = y; }); Undo.cancelEdit(false); Runtime.refresh(); };
                     document.addEventListener('mousemove', move);
                     document.addEventListener('mouseup', stop);
                 },
@@ -4754,6 +4783,7 @@ void main() {
                         document.removeEventListener('mouseup', stop);
                         document.removeEventListener('touchmove', move);
                         document.removeEventListener('touchend', stop);
+                        document.removeEventListener('touchcancel', stop);
                     };
                     const stop = () => {
                         cleanup();
@@ -4768,6 +4798,7 @@ void main() {
                     document.addEventListener('mouseup', stop);
                     document.addEventListener('touchmove', move, { passive: false });
                     document.addEventListener('touchend', stop);
+                    document.addEventListener('touchcancel', stop);
                 },
                 zoomGraph(event) {
                     if (!this.graph) return;
@@ -4842,8 +4873,8 @@ void main() {
                     return true;
                 },
                 connectionPath(edge) {
-                    const source = this.graph.nodes.find(node => node.id === edge.from.node);
-                    const target = this.graph.nodes.find(node => node.id === edge.to.node);
+                    const source = this.nodeById.get(edge.from.node);
+                    const target = this.nodeById.get(edge.to.node);
                     if (!source || !target) return '';
                     const x1 = nodePortX(source, 'output');
                     const y1 = nodePortY(source, edge.from.port, 'output', window.MaterialManager?.materials);
@@ -4853,18 +4884,18 @@ void main() {
                     return `M ${x1} ${y1} C ${x1 + span} ${y1}, ${x2 - span} ${y2}, ${x2} ${y2}`;
                 },
                 edgeColor(edge) {
-                    const source = this.graph.nodes.find(node => node.id === edge.from.node);
+                    const source = this.nodeById.get(edge.from.node);
                     const output = source && this.outputPorts(source).find(port => port.id === edge.from.port);
                     return getPortTypeColor(output?.type);
                 },
                 edgeTypeLabel(edge) {
-                    const source = this.graph.nodes.find(node => node.id === edge.from.node);
+                    const source = this.nodeById.get(edge.from.node);
                     const output = source && this.outputPorts(source).find(port => port.id === edge.from.port);
                     return TYPE_META[output?.type]?.label || '';
                 },
                 edgeLabelPoint(edge) {
-                    const source = this.graph.nodes.find(node => node.id === edge.from.node);
-                    const target = this.graph.nodes.find(node => node.id === edge.to.node);
+                    const source = this.nodeById.get(edge.from.node);
+                    const target = this.nodeById.get(edge.to.node);
                     if (!source || !target) return { x: 0, y: 0 };
                     const x1 = nodePortX(source, 'output');
                     const y1 = nodePortY(source, edge.from.port, 'output', window.MaterialManager?.materials);
@@ -5147,10 +5178,10 @@ void main() {
                 exportGraph() { exportActiveGraph(); },
                 importGraph() { importGraphFile(); },
                 handleKey(event) {
+                    if (event.code === 'Space' && event.type === 'keyup') this.spacePressed = false;
                     if (window.Project?.mode !== 'shader_graph') return;
                     const interactive = event.target?.closest?.('input, textarea, select, button, .vsg-shared-field, [contenteditable="true"], [role="tab"], [role="menuitem"]');
                     const insideCanvas = !!event.target?.closest?.('.vsg-graph-viewport');
-                    if (event.code === 'Space' && event.type === 'keyup') this.spacePressed = false;
                     if (event.type === 'keyup' || !insideCanvas) return;
                     if (event.key === 'Escape' && this.connectionDraft) {
                         event.preventDefault();
@@ -5182,12 +5213,19 @@ void main() {
                 }
             },
             mounted() {
+                this._canvasDisposed = false;
                 Runtime.registerView(this);
                 this._keyDown = event => this.handleKey(event);
                 this._keyUp = event => this.handleKey(event);
                 window.addEventListener('keydown', this._keyDown);
                 window.addEventListener('keyup', this._keyUp);
+                this._windowBlur = () => {
+                    this.spacePressed = false;
+                    this.cancelPointerGesture();
+                };
+                window.addEventListener('blur', this._windowBlur);
                 this.$nextTick(() => {
+                    if (this._canvasDisposed) return;
                     this.frameNewGraph();
                     if (typeof ResizeObserver !== 'undefined') {
                         this._resizeObserver = new ResizeObserver(() => this.frameNewGraph());
@@ -5196,6 +5234,7 @@ void main() {
                 });
             },
             beforeDestroy() {
+                this._canvasDisposed = true;
                 this.cancelPointerGesture();
                 if (this.colorEditState) {
                     Undo.cancelEdit(false);
@@ -5205,6 +5244,7 @@ void main() {
                 Runtime.unregisterView(this);
                 window.removeEventListener('keydown', this._keyDown);
                 window.removeEventListener('keyup', this._keyUp);
+                window.removeEventListener('blur', this._windowBlur);
                 this._resizeObserver?.disconnect?.();
                 this._resizeObserver = null;
                 if (this._zoomSave) clearTimeout(this._zoomSave);
@@ -5243,8 +5283,8 @@ void main() {
                         @mousedown="beginPan" @touchstart="beginPan" @wheel="zoomGraph" @contextmenu="openCanvasMenu">
                         <p id="vsg_keyboard_instructions" class="vsg-sr-only">{{ tr('keyboard_help') }} {{ tr('move_node_help') }}</p>
                         <div class="vsg-graph-world" :style="transformStyle">
-                            <div v-for="group in graph.groups" :key="group.id" v-if="groupBounds(group)" class="vsg-node-group" :style="{left: groupBounds(group).x + 'px', top: groupBounds(group).y + 'px', width: groupBounds(group).width + 'px', height: groupBounds(group).height + 'px'}">
-                                <div class="vsg-node-group-title" @mousedown="beginGroupDrag(group, $event)"><i class="material-icons">folder_open</i><span>{{ group.title }}</span></div>
+                            <div v-for="entry in groupEntries()" :key="entry.group.id" class="vsg-node-group" :style="{left: entry.bounds.x + 'px', top: entry.bounds.y + 'px', width: entry.bounds.width + 'px', height: entry.bounds.height + 'px'}">
+                                <div class="vsg-node-group-title" @mousedown="beginGroupDrag(entry.group, $event)"><i class="material-icons">folder_open</i><span>{{ entry.group.title }}</span></div>
                             </div>
                             <svg class="vsg-connections" aria-hidden="true">
                                 <path v-for="edge in visibleEdges" :key="edge.id" class="vsg-connection-hit" :d="connectionPath(edge)" @click="selectEdge(edge, $event)" @contextmenu="openEdgeMenu(edge, $event)"></path>

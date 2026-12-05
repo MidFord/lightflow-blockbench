@@ -1,4 +1,4 @@
-﻿/**
+/**
  * @typedef {Object} IconOptions
  * @property {string} [fontFamily='Material Icons'] - The CSS font-family name for the icons.
  * @property {string}[color='rgba(0, 0, 0, 1)'] - CSS color string (hex, rgb, rgba).
@@ -2961,10 +2961,7 @@ function disposeLightManagerThreeLightObject(light) {
     if (!light) return;
     if (light.parent) light.parent.remove(light);
     if (light.target?.parent) light.target.parent.remove(light.target);
-    if (light.shadow?.map) {
-        light.shadow.map.dispose?.();
-        light.shadow.map = null;
-    }
+    if (light.shadow?.map || light.shadow?.mapPass) disposeLightManagerShadowTargets(light.shadow);
     light.dispose?.();
 }
 
@@ -2980,19 +2977,16 @@ function retireLightManagerThreeLight(light) {
 
     light.userData = light.userData || {};
     light.userData.lightManagerRetired = true;
-    light.visible = true;
+    light.visible = false;
     light.intensity = 0;
+    light.castShadow = false;
 
     const shadowAutoUpdate = light.shadow?.autoUpdate;
     if (light.shadow) {
         light.shadow.autoUpdate = false;
         light.shadow.needsUpdate = false;
-        // The shader topology depends on castShadow, not on retaining a large
-        // GPU target. Release the map while the zero-intensity slot is parked.
-        if (light.shadow.map) {
-            light.shadow.map.dispose?.();
-            light.shadow.map = null;
-        }
+        // Park the allocation, never a visible native light or shadow slot.
+        if (light.shadow.map || light.shadow.mapPass) disposeLightManagerShadowTargets(light.shadow);
     }
 
     LIGHT_MANAGER_RETIRED_LIGHT_STATE.entries.push({
@@ -3068,7 +3062,10 @@ function markLightManagerShadowsDirty(options = {}) {
     LightManagerCameraShadows.invalidate(options);
     LIGHT_MANAGER_SHADOW_STATE.dirty = true;
     LIGHT_MANAGER_SHADOW_STATE.dirtyRenderers.clear();
-    if (options.scene) LIGHT_MANAGER_SHADOW_STATE.sceneDirty = true;
+    if (options.scene) {
+        LIGHT_MANAGER_SHADOW_STATE.sceneDirty = true;
+        window.LightManagerShadowRegions?.invalidate();
+    }
     const elements = Array.isArray(options.elements)
         ? options.elements.filter(element => element?.uuid)
         : (options.element?.uuid ? [options.element] : []);
@@ -3213,12 +3210,8 @@ function applyLightManagerPreviewShadowBudget(options = {}, changesOut = null) {
             light.userData.lightManagerPreviewShadowSuppressed = budgetSuppressed;
             changed = true;
         }
-        // Use the same retained-slot policy as the flag synchronizer below.
-        // Otherwise an authored on -> off transition flips castShadow false/true
-        // on every prepare, repeatedly reporting a repaired light topology.
-        const desiredCastShadow = !!light.shadow && !budgetSuppressed && (
-            element.has_shadow !== false || light.userData.lightManagerRetainShadowSlot === true
-        );
+        // Both flag owners use actual authored visibility and shadow intent.
+        const desiredCastShadow = !!light.shadow && !budgetSuppressed && requested;
         if (light.castShadow !== desiredCastShadow) {
             light.castShadow = desiredCastShadow;
             changed = true;
@@ -3281,22 +3274,33 @@ function lightManagerShadowVector(values = []) {
 function getLightManagerShadowSignatures() {
     const elements = window.LightElement && Array.isArray(LightElement.all) ? LightElement.all : [];
     const signatures = new Map();
+    const position = new THREE.Vector3();
+    const quaternion = new THREE.Quaternion();
+    const scale = new THREE.Vector3();
+    const euler = new THREE.Euler();
     elements.forEach(element => {
         if (!element) return null;
 
         const mesh = element.mesh;
-        const position = new THREE.Vector3();
-        const quaternion = new THREE.Quaternion();
 
         if (mesh) {
-            mesh.updateMatrixWorld?.(true);
-            mesh.getWorldPosition(position);
-            mesh.getWorldQuaternion(quaternion);
+            if (mesh.isObject3D && mesh.updateWorldMatrix && mesh.matrixWorld?.decompose) {
+                // The signature needs only this light's world transform. The
+                // two Three getters each update its ancestors, and a forced
+                // updateMatrixWorld also walks every preview gizmo child.
+                mesh.updateWorldMatrix(true, false);
+                mesh.matrixWorld.decompose(position, quaternion, scale);
+            } else {
+                mesh.updateMatrixWorld?.(true);
+                mesh.getWorldPosition(position);
+                mesh.getWorldQuaternion(quaternion);
+            }
         } else {
             position.fromArray(Array.isArray(element.position) ? element.position : [0, 0, 0]);
             const rotation = Array.isArray(element.render_rotation) ? element.render_rotation : element.rotation;
+            quaternion.identity();
             if (Array.isArray(rotation)) {
-                const euler = new THREE.Euler(
+                euler.set(
                     THREE.MathUtils.degToRad(rotation[0] || 0),
                     THREE.MathUtils.degToRad(rotation[1] || 0),
                     THREE.MathUtils.degToRad(rotation[2] || 0)
@@ -4041,9 +4045,17 @@ window.three_lights = window.three_lights || {};
 const LightManagerCameraShadows = {
     renderers: new Map(),
     materials: new Map(),
+    // Copied callbacks can outlive their donor's material registration. Weak
+    // metadata identifies our own hooks without retaining disposed materials.
+    materialHookOrigins: new WeakMap(),
     revision: 0,
+    // Changing caster positions changes depth targets, not receiver programs.
+    // Keep a separate generation for receiver discovery/structural materials;
+    // otherwise each pose tick traverses every receiver on the main thread.
+    materialRevision: 0,
     lightRevisions: new Map(),
     uniforms: null,
+    cameraUniformState: null,
     // Developer-only A/B: moment mipmaps for the principal directional map.
     // Disabled by default; never changes the authored shadow style or projects.
     momentLODEnabled: false,
@@ -4069,11 +4081,12 @@ const LightManagerCameraShadows = {
             gl?.getExtension?.('OES_texture_float_linear'));
     },
     releaseMomentLOD(state) {
+        const texture = state.momentLOD?.target?.texture;
         state.momentLOD?.target?.dispose();
         state.momentLOD?.quad?.geometry?.dispose();
         state.momentLOD?.quad?.material?.dispose();
         state.momentLOD = null;
-        if (this.uniforms) {
+        if (texture && this.uniforms?.lfMomentShadowMap.value === texture) {
             this.uniforms.lfMomentShadowReady.value = 0;
             this.uniforms.lfMomentShadowMap.value = null;
         }
@@ -4125,7 +4138,7 @@ const LightManagerCameraShadows = {
         return renderer.getContext().getError() === renderer.getContext().NO_ERROR;
     },
     getFilterFeatures() {
-        // A retained native shadow slot must keep its filter family at zero intensity.
+        // Keep authored filter families stable across intensity edits.
         const environment = typeof window !== 'undefined' ? window.LightflowEnvironment?.getVirtualLight?.({ includeInactiveShadowSlot: true }) : null;
         const elements = typeof window !== 'undefined' ? window.LightElement?.all || [] : [];
         let features = 0;
@@ -4142,6 +4155,7 @@ const LightManagerCameraShadows = {
         const lights = options.elements || (options.element ? [options.element] : []);
         if (!lights.length || options.scene || options.all) this.revision++;
         else lights.forEach(light => this.lightRevisions.set(light.uuid, (this.lightRevisions.get(light.uuid) || 0) + 1));
+        if (options.materials || options.scene || options.all) this.materialRevision++;
         // Material/scene editing over hours can create thousands of temporary
         // light UUIDs; a full invalidation is a safe point to discard removed
         // revisions without touching those still referenced by live elements.
@@ -4351,7 +4365,7 @@ float lfGetArtisticPointShadow(sampler2D shadowMap, vec2 shadowMapSize, float sh
 #endif
 #endif
 `,
-    patchFragment(fragment, cameraDetail = true, momentLOD = false) {
+    patchFragment(fragment, cameraDetail = true, momentLOD = false, stripUnusedDetail = false) {
         // A copied material may inherit the camera-shadow onBeforeCompile hook
         // and then acquire another one. Its first hook already injected the
         // complete receiver module, so running this pass again would duplicate
@@ -4365,7 +4379,8 @@ float lfGetArtisticPointShadow(sampler2D shadowMap, vec2 shadowMapSize, float sh
         });
         const distanceFilter = fragment.includes('float lfGetProjectedDistanceShadow(');
         let distanceModule = '';
-        if (distanceFilter) {
+        const stripDetail = !cameraDetail && stripUnusedDetail;
+        if (distanceFilter && !stripDetail) {
             const from = fragment.indexOf('float lfGetProjectedDistanceShadow(');
             const body = fragment.indexOf('{', from);
             let end = body + 1, depth = 1;
@@ -4378,24 +4393,27 @@ float lfGetArtisticPointShadow(sampler2D shadowMap, vec2 shadowMapSize, float sh
             distanceModule = fragment.slice(from, end)
                 .replace('lfGetProjectedDistanceShadow(', 'lfCameraDistanceShadow(')
                 .replace(/float sourceScale\s*\)/, 'float sourceScale, vec2 receiverSlope)')
-                .replace('lfShadowStoredDepth(shadowMap, centerUv)', 'lfCameraPlaneDepth(shadowMap, centerUv, centerUv, shadowMapSize.x, receiverSlope)')
+                .replace(/lfShadowStoredDepth\(\s*shadowMap\s*,\s*centerUv\s*\)/g, 'lfCameraPlaneDepth(shadowMap, centerUv, centerUv, shadowMapSize.x, receiverSlope)')
                 .replace(/lfAccumulateProjectedBlocker\(/g, 'lfCameraAccumulatePlaneBlocker(')
                 .replace(/compareDepth,\s*blockerDepthSum,\s*blockerCount\)/g, 'compareDepth, blockerDepthSum, blockerCount, centerUv, shadowMapSize.x, receiverSlope)')
                 .replace(/texture2DCompare\(/g, 'lfCameraPlaneCompare(')
                 .replace(/,\s*compareDepth\)/g, ', compareDepth, centerUv, shadowMapSize.x, receiverSlope)')
-                .replaceAll('lfArtisticProjectedCompare(shadowMap, centerUv, shadowMapSize, compareDepth, true)',
+                .replace(/lfArtisticProjectedCompare\(\s*shadowMap\s*,\s*centerUv\s*,\s*shadowMapSize\s*,\s*compareDepth\s*,\s*true\s*\)/g,
                     'lfCameraArtisticCompare(shadowMap, centerUv, shadowMapSize, compareDepth, true, centerUv, receiverSlope)');
             const constants = new Map(Array.from(fragment.matchAll(/^#define\s+(LF_SHADOW_\w+)\s+([^\r\n]+)/gm), match => [match[1], match[2]]));
             distanceModule = distanceModule.replace(/\bLF_SHADOW_\w+\b/g, name => constants.get(name) || name);
             // lfCameraFilter dispatches authored styles before entering this
             // positive-source distance path; do not clone the artistic call graph.
-            distanceModule = distanceModule.replace(/if \(sourceScale <= -2\.0 \|\| sourceScale == 0\.0\)\s*return lfGetArtisticProjectedShadow\([^;]+;/, '');
+            distanceModule = distanceModule.replace(
+                /if\s*\(\s*sourceScale\s*<=\s*-2\.0\s*\|\|\s*sourceScale\s*==\s*0\.0\s*\)\s*(?:\{\s*)?return lfGetArtisticProjectedShadow\([^;]+;(?:\s*\}\s*else)?/,
+                ''
+            );
         }
         // Specialize the shared artistic filter to the detail map receiver plane.
         // All four bilinear comparisons use the original receiver's plane.
         const artisticProjected = this.artisticModule.slice(
             this.artisticModule.indexOf('float lfArtisticProjectedCompare('),
-            this.artisticModule.indexOf('// Offset in a tangent frame'))
+            this.artisticModule.indexOf(stripDetail ? '// Stable rotation in shadow space' : '// Offset in a tangent frame'))
             .replaceAll('lfArtisticProjectedCompare', 'lfCameraArtisticCompare')
             .replaceAll('lfArtisticRotation', 'lfCameraArtisticRotation')
             .replaceAll('lfGetArtisticProjectedShadow', 'lfCameraArtisticProjectedShadow')
@@ -4703,6 +4721,19 @@ float lfNativePointPixelShadow(float style, sampler2D map, vec2 size, float bias
                 'return lfCameraBaseShadow(baseMap, baseSize, baseBias, baseRadius, coord, sourceScale); }' +
                 module.slice(end);
         }
+        if (stripDetail) {
+            // These functions are unreachable from the base-only wrapper.
+            // Keep plane comparisons and crisp base AA (also used by owned
+            // receivers), native artistic/legacy filters and moment LOD.
+            const omit = (first, next) => {
+                const from = module.indexOf(first), to = module.indexOf(next, from);
+                if (from >= 0 && to > from) module = module.slice(0, from) + module.slice(to);
+            };
+            omit('vec3 lfCameraNearDx,', distanceFilter ? 'float lfGetProjectedDistanceShadow(' : 'float lfCameraPlaneDepth(');
+            omit('void lfCameraAccumulatePlaneBlocker(', 'float lfCameraArtisticCompare(');
+            omit('float lfCameraFilter(', 'float lfCameraRawProjectedShadow(');
+            omit('// Keep the two shared detail samplers', 'float lfCameraDirectionalShadow(');
+        }
         return fragment
             .replace('#include <shadowmap_pars_fragment>', () => '#include <shadowmap_pars_fragment>\n' + module)
             .replace(/void\s+main\s*\(\s*\)\s*\{/, cameraDetail ? '$&\n#ifdef USE_SHADOWMAP\n    lfPrepareCameraShadowDerivatives();\n#endif\n' : '$&\n#ifdef USE_SHADOWMAP\n    lfPrepareShadowEdgeDerivatives();\n#endif\n');
@@ -4718,8 +4749,9 @@ float lfNativePointPixelShadow(float style, sampler2D map, vec2 size, float bias
             'varying vec3 lfCameraShadowWorldPosition;',
             'varying vec3 lfCameraShadowWorldNormal;'
         ].filter(line => !vertex.includes(line)).join('\n') + '\n';
-        if (vertex.includes('lfVPixelatedShadowFaceUv = normalizedFaceUv;')) {
-            return declarations + vertex.replace('lfVPixelatedShadowFaceUv = normalizedFaceUv;',
+        const faceUVAnchor = /lfVPixelatedShadowFaceUv\s*=\s*normalizedFaceUv;/;
+        if (faceUVAnchor.test(vertex)) {
+            return declarations + vertex.replace(faceUVAnchor,
                 'lfCameraShadowWorldNormal = lfSafeShadowNormal(worldNormal); lfCameraShadowWorldPosition = worldPosition.xyz + lfCameraShadowWorldNormal * lfCameraShadowNormalBias;\n    lfVPixelatedShadowFaceUv = normalizedFaceUv;');
         }
         if (vertex.includes('#include <shadowmap_vertex>')) return declarations + vertex.replace('#include <shadowmap_vertex>',
@@ -4746,10 +4778,15 @@ float lfNativePointPixelShadow(float style, sampler2D map, vec2 size, float bias
         return styled ? { light: styled, mode: 'receiver_filter' } : null;
     },
     prepareSceneMaterials(scene) {
+        const prepared = new Set();
         scene.traverseVisible?.(object => {
             if (!object.receiveShadow) return;
             (Array.isArray(object.material) ? object.material : [object.material])
-                .forEach(material => this.patchMaterial(material));
+                .forEach(material => {
+                    if (!material || prepared.has(material)) return;
+                    prepared.add(material);
+                    this.patchMaterial(material);
+                });
         });
     },
     patchMaterial(material) {
@@ -4765,8 +4802,17 @@ float lfNativePointPixelShadow(float style, sampler2D map, vec2 size, float bias
             if (existing.features !== features) { existing.features = features; material.needsUpdate = true; }
             return;
         }
-        const original = material.onBeforeCompile;
-        const originalKey = existing && material.customProgramCacheKey === existing.key ? existing.originalKey : material.customProgramCacheKey;
+        let original = material.onBeforeCompile;
+        let originalKey = existing && material.customProgramCacheKey === existing.key ? existing.originalKey : material.customProgramCacheKey;
+        // Rebind a directly inherited camera hook to this receiver. Reusing
+        // the donor closure would count its textures and append its cache-key
+        // suffix a second time. Only unwrap known identities; never rewrite
+        // foreign observer chains or infer ownership from a key string.
+        const inherited = this.materialHookOrigins.get(original);
+        if (inherited) {
+            original = inherited.original;
+            if (originalKey === inherited.key) originalKey = inherited.originalKey;
+        }
         const manager = this;
         const hook = function (shader, renderer) {
             original?.call(this, shader, renderer);
@@ -4782,8 +4828,15 @@ float lfNativePointPixelShadow(float style, sampler2D map, vec2 size, float bias
             }, 0) : ['map', 'alphaMap', 'lightMap', 'aoMap', 'emissiveMap', 'bumpMap', 'normalMap', 'displacementMap', 'roughnessMap', 'metalnessMap', 'envMap', 'specularMap', 'clearcoatMap', 'clearcoatNormalMap', 'clearcoatRoughnessMap', 'transmissionMap'].filter(name => material[name]?.isTexture).length;
             const momentLOD = manager.momentLODSupported(renderer) &&
                 nativeMaps + customMaps + 1 <= (renderer?.capabilities?.maxTextures || 16);
-            const cameraDetail = nativeMaps + customMaps + 2 + (momentLOD ? 1 : 0) <= (renderer?.capabilities?.maxTextures || 16);
-            let fragment = manager.patchFragment(shader.fragmentShader, cameraDetail, momentLOD);
+            // Three r129 includes the exact directional shadow count in its
+            // native program key. With zero directional maps no camera owner
+            // can be sampled; enabling one selects a different native key.
+            // Unknown counts and nonzero counts retain the conservative path.
+            const cameraDetail = shader.numDirLightShadows !== 0 &&
+                nativeMaps + customMaps + 2 + (momentLOD ? 1 : 0) <= (renderer?.capabilities?.maxTextures || 16);
+            // The owned-receiver builder consumes the original function
+            // template separately; prune only the final native hook output.
+            let fragment = manager.patchFragment(shader.fragmentShader, cameraDetail, momentLOD, true);
             fragment = fragment.replace(/^#define LF_(?:ARTISTIC|DISTANCE|LEGACY)_FILTER_ENABLED [01]\s*$/gm, '');
             const activeFeatures = manager.getFilterFeatures();
             fragment = `#define LF_ARTISTIC_FILTER_ENABLED ${activeFeatures & 1 ? 1 : 0}\n#define LF_DISTANCE_FILTER_ENABLED ${activeFeatures & 2 ? 1 : 0}\n#define LF_LEGACY_FILTER_ENABLED ${activeFeatures & 4 ? 1 : 0}\n` + fragment;
@@ -4798,6 +4851,7 @@ float lfNativePointPixelShadow(float style, sampler2D map, vec2 size, float bias
                 // Do not put manager-owned textures in ShaderMaterial.uniforms:
                 // UniformsUtils.clone would duplicate them when SA builds slots.
                 shader.uniforms = { ...shader.uniforms, ...manager.getUniforms() };
+                material.saRenderBatchAtlasTrackCompiledUniforms?.(shader);
             }
         };
         const key = function () {
@@ -4810,6 +4864,7 @@ float lfNativePointPixelShadow(float style, sampler2D map, vec2 size, float bias
             manager.materials.delete(material);
         };
         if (existing) material.removeEventListener?.('dispose', existing.dispose);
+        this.materialHookOrigins.set(hook, { original, originalKey, key });
         this.materials.set(material, { original, originalKey, hook, key, dispose, features, derivatives: material.extensions?.derivatives });
         hook.lightflowPreviousOnBeforeCompile = original;
         material.onBeforeCompile = hook;
@@ -4842,7 +4897,20 @@ float lfNativePointPixelShadow(float style, sampler2D map, vec2 size, float bias
         const original = renderer.shadowMap.render;
         const state = { original, shadowMap: renderer.shadowMap, cascades: [], signature: '', redraws: 0, owner: null, contextLost: false, materialRevision: -1, restoreNative: false, momentLOD: null };
         const manager = this;
+        // Route only the final beauty draw; shadow/depth, native materials and
+        // unsupported contexts keep their original material. Install outside
+        // the transient MRT routing scope so those wrappers can unwind safely.
+        state.originalDirect = renderer.renderBufferDirect;
+        if (typeof state.originalDirect === 'function') {
+            state.ownedDirect = function (camera, scene, geometry, material, object, group) {
+                const owned = state.ownedReady && state.ownedBindings?.getLiveReceiver(renderer, scene, material, object);
+                return owned ? state.originalDirect.call(this, camera, scene, geometry, owned, object, group) : state.originalDirect.apply(this, arguments);
+            };
+            renderer.renderBufferDirect = state.ownedDirect;
+        }
         state.hook = function (lights, scene, camera) {
+            state.ownedReady = false;
+            state.ownedBindings?.clearLiveFrame(renderer);
             // First-frame telemetry only. Shadow-map atlas allocation/raster
             // happens inside Three's private WebGLShadowMap.render(), not in
             // renderer.compile(). Keep normal frames on the unchanged path.
@@ -4851,15 +4919,34 @@ float lfNativePointPixelShadow(float style, sampler2D map, vec2 size, float bias
             const traceShadow = (label, callback) => firstDrawEngine
                 ? firstDrawEngine.measureFirstPreviewDrawPhase(label, callback)
                 : callback();
-            LightManagerGroundShadows.updateLights(lights);
             // Auxiliary depth/normal scenes and foreign cameras must not retarget
             // the maps while Studio owns the shared light state.
             const studioPreview = window.LightManagerStudioRenderPreview;
             const foreign = window.LightManagerStudioRenderSession && studioPreview && renderer !== studioPreview.renderer;
             if (foreign && manager.uniforms) manager.uniforms.lfCameraShadowOwner.value = -1;
-            if (scene !== window.Canvas?.scene || scene.overrideMaterial || foreign || !this.enabled || state.contextLost) {
+            if (scene !== window.Canvas?.scene || scene.overrideMaterial || foreign || state.contextLost) {
                 return traceShadow('native_shadows.render', () => original.apply(this, arguments));
             }
+            const engine = window.ShaderEngine;
+            const ownedBindings = engine?.ownedShadowReceiversEnabled
+                ? engine.ownedShadowReceiverBindings : null;
+            const ownedSlots = ownedBindings && engine.lightUniformScratch?.ownedShadowSlots;
+            if (!this.enabled) {
+                const result = traceShadow('native_shadows.render', () => original.apply(this, arguments));
+                // A genuinely empty shadow packet can use the resident
+                // topology-free receiver without allocating any depth maps.
+                if (ownedSlots && !ownedSlots.some(Boolean) && state.ownedDirect) {
+                    state.ownedBindings = ownedBindings;
+                    state.ownedReady = ownedBindings.prepareLiveFrame(renderer, scene, lights, ownedSlots, null, {
+                        manager, allowColdCompile: engine.ownedShadowAllowColdCompile === true
+                    });
+                } else state.ownedBindings?.suspend(renderer);
+                return result;
+            }
+            // The shadow-only auxiliary scenes have no Lightflow ground receiver.
+            // Constructing masks for their light lists (~7 calls per edit) cannot
+            // change the final ground shadow, which only draws in Canvas.scene.
+            LightManagerGroundShadows.updateLights(lights);
             if (state.restoreNative) {
                 lights.forEach(light => { if (light.shadow) light.shadow.needsUpdate = true; });
                 this.needsUpdate = true;
@@ -4868,18 +4955,47 @@ float lfNativePointPixelShadow(float style, sampler2D map, vec2 size, float bias
             const owner = manager.chooseOwner(lights);
             const uniforms = manager.getUniforms();
             const authoredStyles = manager.updateNativeStyles(lights);
+            const ownedOptions = ownedSlots && {
+                manager, cameraOwner: owner?.light, cameraDetail: !!owner && owner.mode !== 'off',
+                studio: !!window.LightManagerStudioRenderSession,
+                allowColdCompile: engine.ownedShadowAllowColdCompile === true,
+                experimental: engine.ownedShadowExperimentalFamilies === true
+            };
+            const ownedPlan = ownedSlots && state.ownedDirect && ownedBindings.admission(renderer, lights, ownedSlots, {
+                ...ownedOptions, experimental: ownedOptions.experimental || ownedOptions.allowColdCompile
+            });
+            const prepareOwned = dirty => {
+                if (ownedPlan) {
+                    state.ownedBindings = ownedBindings;
+                    state.ownedReady = ownedBindings.prepareLiveFrame(renderer, scene, lights, ownedSlots, dirty, {
+                        ...ownedOptions, plan: ownedPlan
+                    });
+                } else if (ownedBindings) {
+                    // A temporary budget or unsupported filter fallback releases
+                    // packed depth without retiring context-resident programs.
+                    ownedBindings.suspend(renderer);
+                } else {
+                    (state.ownedBindings || engine?.ownedShadowReceiverBindings)?.release(renderer);
+                    state.ownedBindings = null;
+                }
+            };
             uniforms.lfCameraShadowOwner.value = -1;
             if ((authoredStyles || (owner && owner.mode !== 'off')) &&
-                (state.materialRevision !== manager.revision || !state.receiversPrepared || state.filterFeatures !== manager.getFilterFeatures())) {
+                (state.materialRevision !== manager.materialRevision || !state.receiversPrepared || state.filterFeatures !== manager.getFilterFeatures())) {
                 manager.prepareSceneMaterials(scene);
-                state.materialRevision = manager.revision;
+                state.materialRevision = manager.materialRevision;
                 state.receiversPrepared = true;
                 state.filterFeatures = manager.getFilterFeatures();
             }
             if (!owner || owner.mode === 'off' || this.type === THREE.VSMShadowMap) {
                 manager.releaseMaps(state);
+                manager.clearCameraUniforms();
                 uniforms.lfMomentShadowReady.value = 0;
-                return traceShadow('native_shadows.render', () => original.apply(this, arguments));
+                uniforms.lfMomentShadowMap.value = null;
+                const dirty = ownedPlan && ownedBindings.dirtyMaps(this, lights);
+                const result = traceShadow('native_shadows.render', () => original.apply(this, arguments));
+                prepareOwned(dirty);
+                return result;
             }
             const helpers = traceShadow('native_shadows.fit_cascades',
                 () => manager.fit(state, owner, camera, renderer));
@@ -4887,6 +5003,7 @@ float lfNativePointPixelShadow(float style, sampler2D map, vec2 size, float bias
             const baseShadow = owner.light.shadow;
             const shadowWillUpdate = !!(this.autoUpdate || this.needsUpdate ||
                 baseShadow?.autoUpdate || baseShadow?.needsUpdate || !baseShadow?.map);
+            const ownedDirty = ownedPlan && ownedBindings.dirtyMaps(this, lights);
             const result = traceShadow('native_shadows.render', () => original.call(
                 this,
                 lights.concat(helpers.filter(light => light.userData.cameraShadowUseful)),
@@ -4913,6 +5030,7 @@ float lfNativePointPixelShadow(float style, sampler2D map, vec2 size, float bias
                 state.momentLOD.target.width / Math.max(1, baseShadow.mapSize.x) : 1;
             const directional = lights.filter(light => light.isDirectionalLight);
             if (helpers.length === 2 && helpers.every(light => !light.userData.cameraShadowUseful || light.shadow.map)) {
+                manager.cameraUniformState = state;
                 uniforms.lfCameraShadowOwner.value = directional.indexOf(owner.light);
                 uniforms.lfCameraShadowNormalBias.value = owner.light.shadow.normalBias;
                 uniforms.lfCameraShadowDetailNormalBias.value.set(...helpers.map(light => light.userData.cameraShadowNormalBias));
@@ -4934,11 +5052,14 @@ float lfNativePointPixelShadow(float style, sampler2D map, vec2 size, float bias
                     const scale = (range / (base.camera.far - base.camera.near)) * baseWidth / (2 * light.userData.cameraShadowRadius) * light.shadow.mapSize.x / base.mapSize.x;
                     uniforms['lfCameraShadowParams' + index].value.set(light.shadow.mapSize.x, bias, base.radius, scale);
                 });
-            }
+            } else manager.clearCameraUniforms();
+            prepareOwned(ownedDirty);
             return result;
         };
         state.lost = () => {
             state.contextLost = true;
+            state.ownedReady = false;
+            (state.ownedBindings || window.ShaderEngine?.ownedShadowReceiverBindings)?.release(renderer);
             // Release context-owned targets while GL is lost. Disposing old
             // handles after restoration can delete objects from a dead context.
             manager.releaseMaps(state);
@@ -4965,22 +5086,52 @@ float lfNativePointPixelShadow(float style, sampler2D map, vec2 size, float bias
         renderer.dispose = state.disposeHook;
         this.renderers.set(renderer, state);
     },
+    getFullCameraProjection(state, camera, renderer) {
+        const preview = window.LightManagerStudioRenderPreview;
+        const studioFullProjection = preview?.renderer === renderer && preview.camera === camera
+            ? preview.lightflow_shadow_full_projection : null;
+        if (studioFullProjection) return studioFullProjection;
+
+        // Native Three cameras need only their projection parameters. Cloning
+        // the live camera every shadow hook also cloned its entire child tree
+        // and userData, even when the cascade signature was unchanged.
+        const perspective = camera.constructor === THREE.PerspectiveCamera;
+        const orthographic = camera.constructor === THREE.OrthographicCamera;
+        if (!perspective && !orthographic) {
+            // Keep custom projection implementations on the original path.
+            const copy = camera.clone();
+            if (copy.view) copy.view.enabled = false;
+            copy.updateProjectionMatrix();
+            return copy.projectionMatrix;
+        }
+        let scratch = state.fullProjectionCamera;
+        if (!scratch || scratch.constructor !== camera.constructor) {
+            scratch = state.fullProjectionCamera = new camera.constructor();
+        }
+        scratch.near = camera.near;
+        scratch.far = camera.far;
+        scratch.zoom = camera.zoom;
+        if (perspective) {
+            scratch.fov = camera.fov;
+            scratch.aspect = camera.aspect;
+            scratch.filmGauge = camera.filmGauge;
+            scratch.filmOffset = camera.filmOffset;
+        } else {
+            scratch.left = camera.left;
+            scratch.right = camera.right;
+            scratch.top = camera.top;
+            scratch.bottom = camera.bottom;
+        }
+        scratch.updateProjectionMatrix();
+        return scratch.projectionMatrix;
+    },
     fit(state, owner, camera, renderer) {
         const base = owner.light.shadow;
         if (!camera?.isPerspectiveCamera && !camera?.isOrthographicCamera) return [];
         if (state.owner !== owner.light) { this.releaseMaps(state); state.owner = owner.light; }
         // Use the unjittered full frame, not the current Studio tile. All samples
         // and tiles then share exactly the same light-space coverage.
-        const preview = window.LightManagerStudioRenderPreview;
-        const studioFullProjection = preview?.renderer === renderer && preview.camera === camera
-            ? preview.lightflow_shadow_full_projection : null;
-        const fullCamera = camera.clone();
-        if (studioFullProjection) fullCamera.projectionMatrix.copy(studioFullProjection);
-        else {
-            if (fullCamera.view) fullCamera.view.enabled = false;
-            fullCamera.updateProjectionMatrix();
-        }
-        fullCamera.matrixWorld.copy(camera.matrixWorld);
+        const fullProjection = this.getFullCameraProjection(state, camera, renderer);
         // Empty space before the first receiver must not consume both detail maps.
         let near = Math.max(0.001, camera.near);
         const receiverBounds = window.LightManagerShadowRegions?.sceneBox?.();
@@ -4994,7 +5145,7 @@ float lfNativePointPixelShadow(float style, sampler2D map, vec2 size, float bias
         const cap = owner.mode === 'high' ? (studio ? 8192 : 4096) : 2048;
         const resolution = Math.max(128, Math.min(maxSize, cap));
         const signature = [this.revision, this.lightRevisions.get(owner.light.userData?.lightManagerElementUuid || owner.light.uuid) || 0, owner.light.uuid, owner.style, resolution, near, distance,
-        ...fullCamera.projectionMatrix.elements, ...camera.matrixWorld.elements,
+        ...fullProjection.elements, ...camera.matrixWorld.elements,
         ...owner.light.matrixWorld.elements, ...owner.light.target.matrixWorld.elements,
         base.camera.left, base.camera.right, base.camera.top, base.camera.bottom, base.camera.near, base.camera.far,
         camera.layers.mask].join('|');
@@ -5003,7 +5154,7 @@ float lfNativePointPixelShadow(float style, sampler2D map, vec2 size, float bias
             return state.cascades;
         }
         base.updateMatrices(owner.light);
-        const inverseProjection = fullCamera.projectionMatrix.clone().invert();
+        const inverseProjection = fullProjection.clone().invert();
         const lightWorld = base.camera.matrixWorld;
         const lightView = base.camera.matrixWorldInverse;
         const splits = [near + Math.max(0.0025, distance * 0.25), near + distance];
@@ -5088,15 +5239,20 @@ float lfNativePointPixelShadow(float style, sampler2D map, vec2 size, float bias
                 ? Math.min(base.normalBias, Math.max(0.00025, texel * 0.5)) : base.normalBias;
         }
     },
-    releaseMaps(state) {
-        this.releaseMomentLOD(state);
-        const textures = new Set(state.cascades.map(light => light.shadow.map?.texture).filter(Boolean));
-        if (this.uniforms && [0, 1].some(index => textures.has(this.uniforms['lfCameraShadowMap' + index].value))) {
+    clearCameraUniforms() {
+        this.cameraUniformState = null;
+        if (this.uniforms) {
             this.uniforms.lfCameraShadowOwner.value = -1;
             this.uniforms.lfCameraShadowEnabled.value.set(0, 0);
             this.uniforms.lfCameraShadowMap0.value = null;
             this.uniforms.lfCameraShadowMap1.value = null;
         }
+    },
+    releaseMaps(state) {
+        this.releaseMomentLOD(state);
+        // Even when both detail regions are useless their samplers can hold
+        // the authored base map. Track the publisher, not texture identity.
+        if (this.cameraUniformState === state) this.clearCameraUniforms();
         state.cascades.forEach(light => { light.shadow.map?.dispose(); light.shadow.mapPass?.dispose(); });
         state.cascades.length = 0;
         state.signature = '';
@@ -5113,6 +5269,9 @@ float lfNativePointPixelShadow(float style, sampler2D map, vec2 size, float bias
     },
     releaseRenderer(renderer, state) {
         if (state.shadowMap.render === state.hook) state.shadowMap.render = state.original;
+        state.ownedReady = false;
+        (state.ownedBindings || window.ShaderEngine?.ownedShadowReceiverBindings)?.release(renderer);
+        if (state.ownedDirect && renderer.renderBufferDirect === state.ownedDirect) renderer.renderBufferDirect = state.originalDirect;
         if (renderer.dispose === state.disposeHook) renderer.dispose = state.originalDispose;
         renderer.domElement?.removeEventListener('webglcontextlost', state.lost);
         renderer.domElement?.removeEventListener('webglcontextrestored', state.restored);
@@ -5121,7 +5280,15 @@ float lfNativePointPixelShadow(float style, sampler2D map, vec2 size, float bias
     },
     restoreMaterial(material, state) {
         if (material.onBeforeCompile === state.hook) material.onBeforeCompile = state.original;
+        else if (material.saRenderBatchAtlasTrackCompiledUniforms &&
+            material.onBeforeCompile?.lightflowPreviousOnBeforeCompile === state.hook) {
+            material.onBeforeCompile.lightflowPreviousOnBeforeCompile = state.original;
+        }
         if (material.customProgramCacheKey === state.key) material.customProgramCacheKey = state.originalKey;
+        else if (material.saRenderBatchAtlasTrackCompiledUniforms &&
+            material.customProgramCacheKey?.lightflowPreviousCustomProgramCacheKey === state.key) {
+            material.customProgramCacheKey.lightflowPreviousCustomProgramCacheKey = state.originalKey;
+        }
         if (material.extensions) material.extensions.derivatives = state.derivatives;
         material.removeEventListener?.('dispose', state.dispose);
         material.needsUpdate = true;
@@ -5132,6 +5299,7 @@ float lfNativePointPixelShadow(float style, sampler2D map, vec2 size, float bias
         });
         this.materials.forEach((state, material) => this.restoreMaterial(material, state));
         this.renderers.clear(); this.materials.clear(); this.lightRevisions.clear(); this.uniforms = null;
+        this.cameraUniformState = null;
         this.momentLODEnabled = false;
     }
 };
@@ -5150,6 +5318,12 @@ function configureLightManagerRendererShadows(renderer) {
     }
 
     if (!hasShadowLights) {
+        // This is authored shadow intent, unlike temporary renderer disable
+        // during shader warmup. Retire idle private targets here.
+        const state = LightManagerCameraShadows.renderers.get(renderer);
+        if (state && (state.owner || state.cascades.length || state.momentLOD)) {
+            LightManagerCameraShadows.releaseMaps(state);
+        }
         if (changed) markLightManagerShadowsDirty();
         return changed;
     }
@@ -5827,14 +6001,22 @@ function syncLightManagerThreeLightShadowFlags(options = {}) {
 
         light.userData = light.userData || {};
         const requestedCastShadow = element.has_shadow !== false;
-        if (requestedCastShadow) light.userData.lightManagerRetainShadowSlot = true;
-        const desiredVisible = true;
+        const authoredVisible = isLightManagerElementHierarchyVisible(element);
+        // Shader Architect deliberately removes non-shadow-casting native
+        // lights from the Lightflow preview program topology. Respect that
+        // reversible ownership while the Lightflow view is active; otherwise
+        // each native frame repairs their visibility back to true, only for
+        // Shader Architect to hide them again on the next synchronization.
+        // Studio and other view modes still restore authored visibility.
         const previewShadowSuppressed = light.userData.lightManagerPreviewShadowSuppressed === true;
-        const desiredCastShadow = !!light.shadow && !previewShadowSuppressed && (
-            requestedCastShadow || light.userData.lightManagerRetainShadowSlot === true
-        );
+        const desiredCastShadow = !!light.shadow && !previewShadowSuppressed && requestedCastShadow && authoredVisible;
+        const shaderPreviewOwnsVisibility = !normalizeLightManagerUpdateOptions(options).studio &&
+            window.Project?.view_mode === 'lightflow' &&
+            window.ShaderEngine?.nativePreviewLightsState?.suppressed?.has?.(light) === true &&
+            !desiredCastShadow;
+        const desiredVisible = authoredVisible && !shaderPreviewOwnsVisibility;
         const activeIntensity = Number(light.userData.lightManagerActiveIntensity);
-        const desiredIntensity = !isLightManagerElementHierarchyVisible(element)
+        const desiredIntensity = !authoredVisible
             ? 0
             : Math.max(0, Number.isFinite(activeIntensity) ? activeIntensity : light.intensity);
         const before = {
@@ -5866,7 +6048,7 @@ function syncLightManagerThreeLightShadowFlags(options = {}) {
             repaired = true;
         }
 
-        if (light.shadow && !requestedCastShadow && desiredCastShadow) {
+        if (light.shadow && !desiredCastShadow) {
             light.shadow.autoUpdate = false;
             light.shadow.needsUpdate = false;
         }
@@ -8951,20 +9133,24 @@ function runLightManagerElementUpdate(options = LIGHT_MANAGER_DEFAULT_UPDATE_OPT
             // Keep the signed authored value for Lightflow shaders. Three's
             // native light pipeline must never emit positive radiance for a
             // negative light (its shadow map can still be sampled separately).
-            light.intensity = isLightManagerElementHierarchyVisible(element) ? Math.max(0, activeIntensity) : 0;
-            light.visible = true;
+            const hierarchyVisible = isLightManagerElementHierarchyVisible(element);
+            light.intensity = hierarchyVisible ? Math.max(0, activeIntensity) : 0;
+            light.visible = hierarchyVisible;
 
             const requestedCastShadow = element.has_shadow !== false;
-            if (requestedCastShadow) light.userData.lightManagerRetainShadowSlot = true;
             // Three.js r129 uploads shadowBias from its native shadow object
             // whenever castShadow is true. A missing object must never occupy
             // a shadow slot or the uniform uploader receives undefined.
-            light.castShadow = !!light.shadow && (
-                requestedCastShadow || light.userData.lightManagerRetainShadowSlot === true
-            );
-            if (light.shadow && light.castShadow) {
+            const wasCasting = light.castShadow === true;
+            light.castShadow = !!light.shadow && hierarchyVisible && requestedCastShadow &&
+                (updateOptions.studio || light.userData.lightManagerPreviewShadowSuppressed !== true);
+            if (light.shadow) {
                 light.shadow.autoUpdate = false;
-                if (!requestedCastShadow) light.shadow.needsUpdate = false;
+                if (!light.castShadow) light.shadow.needsUpdate = false;
+                else if (!wasCasting) {
+                    light.shadow.needsUpdate = true;
+                    repairedShadowMapElements.push(element);
+                }
             }
 
             // Sync dynamic shadow properties
@@ -8996,7 +9182,7 @@ function runLightManagerElementUpdate(options = LIGHT_MANAGER_DEFAULT_UPDATE_OPT
                     ...updateOptions,
                     shadowMapChanges: repairedShadowMapElements
                 });
-                if (!requestedCastShadow && light.castShadow) {
+                if (!light.castShadow) {
                     light.shadow.autoUpdate = false;
                     light.shadow.needsUpdate = false;
                 }
@@ -9429,7 +9615,47 @@ function installLightflowSkinPoses() {
     const available = (project, target) => target ? !disposed && Project === project && target.active() : alive(project);
     const error = reason => { if (!disposed) Blockbench.showMessageBox({title: text('Pose library', 'Biblioteca de poses'), message: String(reason.message || reason)}); };
     const protect = callback => function(...args) { try { return callback.apply(this, args); } catch (reason) { error(reason); } };
-    const poseSignature = value => JSON.stringify(Object.entries(core.data(value)).map(([bone, entry]) => {
+    function linkedBoneRotation(rotation, order) {
+        if (order === 'ZYX' || typeof THREE === 'undefined') return rotation.slice();
+        const rad = Math.PI / 180;
+        return new THREE.Euler(rotation[0] * rad, rotation[1] * rad, rotation[2] * rad, order)
+            .reorder('ZYX').toArray().slice(0, 3).map(angle => angle / rad);
+    }
+    function resolveLinkedSkinPose(value) {
+        const pose = core.data(value);
+        const byPath = new Map(pose.bones.map(bone => [JSON.stringify(bone.path), bone]));
+        const worldOffsets = new Map();
+        const offsetFor = path => {
+            const key = JSON.stringify(path);
+            if (worldOffsets.has(key)) return worldOffsets.get(key);
+            const bone = byPath.get(key);
+            const parent = path.length > 1 ? offsetFor(path.slice(0, -1)) : [0, 0, 0];
+            const total = bone ? bone.offset.map((v, i) => v + parent[i]) : parent;
+            worldOffsets.set(key, total);
+            return total;
+        };
+        const entries = pose.bones.map(bone => ({
+            path: bone.path,
+            rotation: linkedBoneRotation(bone.rotation, pose.order),
+            offset: offsetFor(bone.path)
+        }));
+        const byName = {}, nameCounts = new Map();
+        for (const entry of entries) {
+            const leaf = entry.path.at(-1);
+            nameCounts.set(leaf, (nameCounts.get(leaf) || 0) + 1);
+        }
+        for (const entry of entries) {
+            const leaf = entry.path.at(-1);
+            if (nameCounts.get(leaf) === 1) byName[leaf] = {rotation: entry.rotation, offset: entry.offset};
+        }
+        return {byPath: new Map(entries.map(entry => [JSON.stringify(entry.path), entry])), byName};
+    }
+    function groupPath(group) {
+        const path = [];
+        for (let node = group; node && typeof node === 'object' && node.name; node = node.parent) path.unshift(node.name);
+        return path;
+    }
+    const poseSignature = value => JSON.stringify(Object.entries(core.isLinkedPose(value) ? resolveLinkedSkinPose(value).byName : core.data(value)).map(([bone, entry]) => {
         const rotation = Array.isArray(entry) ? entry : entry.rotation, offset = Array.isArray(entry) ? [0, 0, 0] : entry.offset;
         return [bone.replace(/\s/g, ''), rotation, offset];
     }).filter(([, rotation, offset]) => [...rotation, ...offset].some(value => value !== 0)).sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
@@ -9444,7 +9670,7 @@ function installLightflowSkinPoses() {
         const library = read(Project);
         const poses = [
             ...(StateMemory.get('skin_poses') || []).map((pose, index) => ({...pose, id: null, _lightflowNavigationKey: 'global:' + index})),
-            ...[null, ...library.groups.map(group => group.id)].flatMap(group => library.poses.filter(pose => pose.group === group && !core.isLinkedPose(pose.data)).map(pose => ({...pose, _lightflowNavigationKey: 'project:' + pose.id})))
+            ...[null, ...library.groups.map(group => group.id)].flatMap(group => library.poses.filter(pose => pose.group === group).map(pose => ({...pose, _lightflowNavigationKey: 'project:' + pose.id})))
         ];
         if (!poses.length) return;
         const active = Project[activeKey];
@@ -9467,7 +9693,7 @@ function installLightflowSkinPoses() {
             name = preset && preset !== 'default' ? tl('panel.skin_pose.' + preset) : text('Custom pose', 'Pose personalizada');
         }
         poseName.set(name);
-        const noPoses = !(Project[key]?.poses?.some(pose => !core.isLinkedPose(pose?.data)) || (StateMemory.get('skin_poses') || []).length);
+        const noPoses = !(Project[key]?.poses?.length || (StateMemory.get('skin_poses') || []).length);
         for (const action of poseNavigation) for (const node of new Set([action.node, ...action.nodes])) if (node) {
             node.classList.toggle('disabled', noPoses); node.setAttribute('aria-disabled', String(noPoses));
         }
@@ -9553,13 +9779,14 @@ function installLightflowSkinPoses() {
     }
     function apply(project, pose) {
         if (!alive(project)) return;
-        if (core.isLinkedPose(pose.data)) throw Error(text('Select a Scene Link to apply this pose.', 'Selecciona una escena vinculada para aplicar esta pose.'));
-        const data = core.data(pose.data);
+        const linked = core.isLinkedPose(pose.data) ? resolveLinkedSkinPose(pose.data) : null;
+        const data = linked ? linked.byName : core.data(pose.data);
         Undo.initEdit({elements: Cube.all, groups: Group.all, lightflow_skin_pose_state: true});
         // Match native applyPose: move cube coordinates with the pivot, then update the entire rig.
         for (const group of Group.all) {
             if (!group.skin_original_origin) continue;
-            const entry = data[group.name] || data[group.name.replace(/\s/g, '')] || [0, 0, 0];
+            const pathEntry = linked?.byPath.get(JSON.stringify(groupPath(group)));
+            const entry = pathEntry || data[group.name] || data[group.name.replace(/\s/g, '')] || [0, 0, 0];
             const rotation = Array.isArray(entry) ? entry : entry.rotation;
             const offset = Array.isArray(entry) ? [0, 0, 0] : entry.offset;
             const delta = group.origin.map((value, i) => group.skin_original_origin[i] + offset[i] - value);
@@ -9724,7 +9951,7 @@ function installLightflowSkinPoses() {
                     filter(id) { this.group = id; this.selection = []; },
                     selectAll(event) { this.selection = event.target.checked ? this.visible.map(pose => pose.id) : []; },
                     selectDestination(event) { const view = this; openPoseMenu([{id: 'none', name: text('Ungrouped', 'Sin grupo')}, ...this.library.groups].map(group => ({id: group.id, name: group.name, icon: 'folder', click: () => { if (active()) view.destination = group.id; }})), event.currentTarget); },
-                    canApply(pose) { return !!target || !core.isLinkedPose(pose.data); },
+                    canApply() { return true; },
                     applyPose(pose) { return poseItem(project, pose, target).click(); },
                     poseMenu(pose, event) { menuAt(poseItem(project, pose, target).children, event); },
                     groupMenu(group, event) { menuAt([
@@ -9789,7 +10016,7 @@ function installLightflowSkinPoses() {
         const globalPoses = result.filter(item => item && typeof item === 'object');
         return [
         ...(globalPoses.length ? [new MenuSeparator('lightflow_skin_pose_global', text('Global poses', 'Poses globales')), ...globalPoses] : []),
-        ...groupedItems({...library, poses: library.poses.filter(pose => !core.isLinkedPose(pose.data))}, pose => poseItem(project, pose)),
+        ...groupedItems(library, pose => poseItem(project, pose)),
         '_', 'add_custom_skin_pose',
         {id: 'lightflow_skin_pose_manage', always_show: true, name: text('Manage poses and groups…', 'Gestionar poses y grupos…'), icon: 'folder_open', click: protect(() => showLibrary(project))},
         {id: 'lightflow_skin_pose_export', always_show: true, name: text('Export poses / range JSON…', 'Exportar poses / rango JSON…'), icon: 'save', condition: library.poses.length > 0, click: protect(() => { if (alive(project)) { const library = read(project); choose(library, false, ids => { if (alive(project)) exportPoses(library, ids); }); } })},
@@ -11534,6 +11761,8 @@ function initializeLightManagerPlugin() {
         const originalUpdateGeometry = controller.updateGeometry;
         const originalUpdateFaces = controller.updateFaces;
         const originalUpdateUV = controller.updateUV;
+        const originalRemove = controller.remove;
+        const hadOwnRemove = Object.prototype.hasOwnProperty.call(controller, 'remove');
         const originalTextureApply = window.Texture?.prototype?.apply;
         const textureAnimator = window.TextureAnimator;
         const originalTextureAnimatorUpdate = textureAnimator?.update;
@@ -11550,6 +11779,7 @@ function initializeLightManagerPlugin() {
         let patchedUpdateGeometry = null;
         let patchedUpdateFaces = null;
         let patchedUpdateUV = null;
+        let patchedRemove = null;
         let patchedTextureApply = null;
         let patchedTextureAnimatorUpdate = null;
         let patchedTextureAnimatorReset = null;
@@ -11658,19 +11888,51 @@ function initializeLightManagerPlugin() {
             }
             const baseUV = geometry.userData.lightflowTextureMeshBaseUV;
             const frameBottom = 1 - ((info.frame + 1) / info.frameCount);
+            let changed = false;
             for (let index = 1; index < uv.array.length; index += 2) {
-                uv.array[index - 1] = baseUV[index - 1];
-                uv.array[index] = frameBottom + (baseUV[index] / info.frameCount);
+                const u = baseUV[index - 1];
+                const v = Math.fround(frameBottom + (baseUV[index] / info.frameCount));
+                if (uv.array[index - 1] !== u || uv.array[index] !== v) {
+                    uv.array[index - 1] = u;
+                    uv.array[index] = v;
+                    changed = true;
+                }
             }
-            uv.needsUpdate = true;
-            geometry.userData.lightflowTextureMeshFlipbook = {
-                texture: sourceTexture?.uuid || '',
-                frame: info.frame,
-                frameCount: info.frameCount,
-                frameBottom,
-                frameTop: frameBottom + (1 / info.frameCount)
-            };
+            if (changed) uv.needsUpdate = true;
+            const textureId = sourceTexture?.uuid || '';
+            const state = geometry.userData.lightflowTextureMeshFlipbook;
+            if (!state || state.texture !== textureId || state.frame !== info.frame || state.frameCount !== info.frameCount) {
+                geometry.userData.lightflowTextureMeshFlipbook = {
+                    texture: textureId,
+                    frame: info.frame,
+                    frameCount: info.frameCount,
+                    frameBottom,
+                    frameTop: frameBottom + (1 / info.frameCount)
+                };
+            }
             return true;
+        };
+        const releaseFlipbookRenderGuard = (mesh, restoreUV = false, retainWrapped = false) => {
+            const record = flipbookRenderGuards.get(mesh);
+            if (!record) return;
+            // Another render wrapper may hold our callback. Preserve its
+            // identity on a static-texture switch so re-animation cannot stack
+            // additional guards around that wrapper.
+            if (!retainWrapped || mesh.onBeforeRender === record.guard) {
+                flipbookRenderGuards.delete(mesh);
+                if (mesh.onBeforeRender === record.guard) mesh.onBeforeRender = record.previous;
+            }
+            const geometry = mesh.geometry;
+            const baseUV = geometry?.userData?.lightflowTextureMeshBaseUV;
+            const uv = geometry?.getAttribute?.('uv') || geometry?.attributes?.uv;
+            if (restoreUV && baseUV instanceof Float32Array && uv?.array?.length === baseUV.length) {
+                uv.array.set(baseUV);
+                uv.needsUpdate = true;
+            }
+            if (geometry?.userData) {
+                delete geometry.userData.lightflowTextureMeshBaseUV;
+                delete geometry.userData.lightflowTextureMeshFlipbook;
+            }
         };
         const installFlipbookRenderGuard = element => {
             const mesh = element?.mesh;
@@ -11680,6 +11942,7 @@ function initializeLightManagerPlugin() {
                 const previousResult = typeof previous === 'function'
                     ? previous.apply(this, args)
                     : undefined;
+                if (flipbookRenderGuards.get(mesh)?.guard !== guard) return previousResult;
                 const texture = resolveTexture(element, false);
                 const info = getFlipbookFrame(texture);
                 if (info) applyFlipbookUV(element, texture, info, false);
@@ -11866,6 +12129,7 @@ function initializeLightManagerPlugin() {
                 }
                 applyFlipbookUV(element, sourceTexture, frameSource.info, true);
                 if (frameSource.info) installFlipbookRenderGuard(element);
+                else releaseFlipbookRenderGuard(element?.mesh, false, true);
                 if (deferredGeometryEvent && typeof nativeDispatchEvent === 'function') {
                     nativeDispatchEvent.call(this, 'update_geometry', {
                         ...deferredGeometryEvent,
@@ -11908,6 +12172,14 @@ function initializeLightManagerPlugin() {
             return element;
         };
         controller.updateUV = patchedUpdateUV;
+
+        if (typeof originalRemove === 'function') {
+            patchedRemove = function lightManagerTextureMeshRemove(element, ...args) {
+                releaseFlipbookRenderGuard(element?.mesh);
+                return originalRemove.call(this, element, ...args);
+            };
+            controller.remove = patchedRemove;
+        }
 
         if (textureAnimator && typeof originalTextureAnimatorUpdate === 'function') {
             patchedTextureAnimatorUpdate = function lightManagerTextureAnimatorUpdate(animatedTextures) {
@@ -12083,6 +12355,11 @@ function initializeLightManagerPlugin() {
         listeners.push(Blockbench.on('load_project', scheduleRefresh));
         listeners.push(Blockbench.on('select_project', scheduleRefresh));
         listeners.push(Blockbench.on('add_texture', scheduleRefresh));
+        listeners.push(Blockbench.on('close_project', ({ project } = {}) => {
+            for (const mesh of Object.values(project?.nodes_3d || window.Project?.nodes_3d || {})) {
+                releaseFlipbookRenderGuard(mesh);
+            }
+        }));
         scheduleRefresh();
 
         return {
@@ -12098,21 +12375,7 @@ function initializeLightManagerPlugin() {
                     if (index >= 0) menuStructure.splice(index, 1);
                 }
                 propertiesAction?.delete?.();
-                flipbookRenderGuards.forEach(({ previous, guard }, mesh) => {
-                    if (mesh?.onBeforeRender === guard) mesh.onBeforeRender = previous;
-                    const geometry = mesh?.geometry;
-                    const baseUV = geometry?.userData?.lightflowTextureMeshBaseUV;
-                    const uv = geometry?.getAttribute?.('uv') || geometry?.attributes?.uv;
-                    if (baseUV instanceof Float32Array && uv?.array?.length === baseUV.length) {
-                        uv.array.set(baseUV);
-                        uv.needsUpdate = true;
-                    }
-                    if (geometry?.userData) {
-                        delete geometry.userData.lightflowTextureMeshBaseUV;
-                        delete geometry.userData.lightflowTextureMeshFlipbook;
-                    }
-                });
-                flipbookRenderGuards.clear();
+                for (const mesh of flipbookRenderGuards.keys()) releaseFlipbookRenderGuard(mesh, true);
                 patchedSizeSliders.forEach(({ slider, nativeOnBefore, patchedOnBefore }) => {
                     if (slider.onBefore === patchedOnBefore) slider.onBefore = nativeOnBefore;
                 });
@@ -12122,6 +12385,10 @@ function initializeLightManagerPlugin() {
                 }
                 if (controller.updateGeometry === patchedUpdateGeometry) controller.updateGeometry = originalUpdateGeometry;
                 if (controller.updateFaces === patchedUpdateFaces) controller.updateFaces = originalUpdateFaces;
+                if (controller.remove === patchedRemove) {
+                    if (hadOwnRemove) controller.remove = originalRemove;
+                    else delete controller.remove;
+                }
                 if (controller.updateUV === patchedUpdateUV) {
                     if (originalUpdateUV) controller.updateUV = originalUpdateUV;
                     else delete controller.updateUV;
@@ -14800,7 +15067,7 @@ function initializeLightManagerPlugin() {
             #right_bar.lightflow-right-workspace .lightflow-outliner-filters button > span { min-width: 0; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
             #right_bar.lightflow-right-workspace .lightflow-outliner-filters button.selected { background: var(--color-selected); color: var(--color-text); }
             #right_bar.lightflow-right-workspace .lightflow-outliner-filters button:hover { background: var(--color-button); color: var(--color-text); }
-            #right_bar.lightflow-right-workspace .lightflow-right-inspector .light_manager_panel_search_bar { position: sticky; top: 0; z-index: 4; background: var(--color-ui) !important; padding: 4px !important; }
+            #right_bar.lightflow-right-workspace .lightflow-right-inspector .light_manager_panel_search_bar { position: sticky; top: 0; z-index: 4; /*background: var(--color-ui) !important;*/ padding: 4px !important; }
             #right_bar.lightflow-right-workspace .lightflow-right-inspector .name_space_left { white-space: normal; line-height: 1.3; }
             #right_bar.lightflow-right-workspace .lightflow-right-inspector .light_manager_form_variant_group .custom_checkbox { min-height: 32px; height: auto !important; }
             #right_bar.lightflow-right-workspace .lightflow-right-inspector .light_manager_form_variant_group .custom_checkbox > span > span:first-of-type { white-space: normal !important; text-align: left; }
@@ -27643,7 +27910,7 @@ function initializeLightManagerPlugin() {
                     z-index: 8;
                     margin: 0 2px 3px !important;
                     padding: 3px 0 4px !important;
-                    background: var(--color-ui) !important;
+                    /*background: var(--color-ui) !important;*/
                     box-shadow: 0 1px 0 color-mix(in srgb, var(--color-border) 78%, transparent);
                     box-sizing: border-box;
                 }
@@ -28356,7 +28623,7 @@ function initializeLightManagerPlugin() {
                     shaderMaterialShadowSyncFrame = null;
                     if (!shaderMaterialShadowSyncPending) return;
                     shaderMaterialShadowSyncPending = false;
-                    markLightManagerShadowsDirty();
+                    markLightManagerShadowsDirty({ materials: true });
                     configureLightManagerRenderers();
                     invalidateLightManagerShadowMaps();
                 };
