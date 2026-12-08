@@ -141,13 +141,6 @@
         };
     }
 
-    function containsRect(outer, inner, tolerance = 0.5) {
-        return inner.left >= outer.left - tolerance &&
-            inner.top >= outer.top - tolerance &&
-            inner.right <= outer.right + tolerance &&
-            inner.bottom <= outer.bottom + tolerance;
-    }
-
     function elementText(element) {
         if (!(element instanceof Element)) return '';
         if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
@@ -250,19 +243,6 @@
         if (key) pieces.push(`form key '${key}'`);
         if (type) pieces.push(`type '${type}'`);
         return pieces.join(' · ');
-    }
-
-    function closestOverflowAncestor(element, root) {
-        let current = element.parentElement;
-        while (current && current !== root.parentElement) {
-            const style = getComputedStyle(current);
-            const clipsX = /(hidden|clip|auto|scroll)/.test(style.overflowX);
-            const clipsY = /(hidden|clip|auto|scroll)/.test(style.overflowY);
-            if (clipsX || clipsY) return { element: current, style, clipsX, clipsY };
-            if (current === root) break;
-            current = current.parentElement;
-        }
-        return null;
     }
 
     function parseColor(input) {

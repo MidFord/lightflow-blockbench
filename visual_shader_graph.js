@@ -46,7 +46,6 @@
         mode: 'Shader Graph',
         library: 'Node Library',
         inspector: 'Graph Inspector',
-        search_nodes: 'Search nodes',
         empty_title: 'No shader graph in this project',
         empty_body: 'Start with a textured surface. Edit the nodes, then use Apply to try the material on your model.',
         start_surface: 'Start with Lightflow Surface',
@@ -64,7 +63,6 @@
         delete_graph: 'Delete Graph',
         duplicate_graph: 'Duplicate Graph',
         fit_graph: 'Frame All',
-        reset_view: 'Reset View',
         zoom_in: 'Zoom In',
         zoom_out: 'Zoom Out',
         live_preview: 'Live Preview',
@@ -204,7 +202,6 @@
         mode: 'Grafo de Shaders',
         library: 'Biblioteca de Nodos',
         inspector: 'Inspector del Grafo',
-        search_nodes: 'Buscar nodos',
         empty_title: 'Este proyecto no tiene un grafo de shaders',
         empty_body: 'Empieza con una superficie texturizada. Edita los nodos y usa Aplicar para probar el material en tu modelo.',
         start_surface: 'Empezar con Lightflow Surface',
@@ -222,7 +219,6 @@
         delete_graph: 'Eliminar Grafo',
         duplicate_graph: 'Duplicar Grafo',
         fit_graph: 'Encuadrar Todo',
-        reset_view: 'Restablecer Vista',
         zoom_in: 'Acercar',
         zoom_out: 'Alejar',
         live_preview: 'Preview en Vivo',
@@ -6525,6 +6521,17 @@ void main() {
                 .vsg-field { grid-template-columns: 1fr; gap: 2px; padding-block: 3px; }
             }
 
+            /* Keep both native docks usable at high interface zoom without
+               changing their saved widths or affecting other Blockbench modes. */
+            @media (max-width: 840px) {
+                body[mode="shader_graph"] #work_screen:has(> #left_bar:not([style*="display: none"]) > [panel_id="visual_shader_graph_library"]:not(.hidden)):has(> #right_bar:not([style*="display: none"]) > [panel_id="visual_shader_graph_inspector"]:not(.hidden)) {
+                    grid-template-columns: min(31.5%, 246px) minmax(0, 1fr) min(31.5%, 246px) !important;
+                }
+                body[mode="shader_graph"] #work_screen:has(> #left_bar:not([style*="display: none"]) > [panel_id="visual_shader_graph_library"]:not(.hidden)):has(> #right_bar:not([style*="display: none"]) > [panel_id="visual_shader_graph_inspector"]:not(.hidden)) > :is(#resizer_left, #resizer_right) {
+                    display: none;
+                }
+            }
+
             /* Production workbench redesign */
             .vsg-canvas-panel,
             .vsg-library,
@@ -6946,6 +6953,16 @@ void main() {
             }
             @container vsg-canvas (max-width: 330px) {
                 .vsg-statusbar-group .vsg-build-time { display: none; }
+                .vsg-empty-state { min-width: 0; padding: 10px; overflow-x: hidden; overflow-wrap: anywhere; }
+                .vsg-empty-state > :is(h2, p, .vsg-start-actions) { width: 100%; min-width: 0; }
+                .vsg-empty-state > .material-icons { font-size: 26px; }
+                .vsg-empty-state h2 { margin: 4px 0; font-size: 14px; }
+                .vsg-empty-state p { margin: 0 0 8px; font-size: 11.5px; }
+                .vsg-start-actions { gap: 4px; }
+                /* Do not repeat the library's All Presets action in the narrow empty canvas. */
+                #work_screen:has(> #left_bar:not([style*="display: none"]) > [panel_id="visual_shader_graph_library"]:not(.hidden):not(.folded))
+                    .vsg-start-actions > button:not(.confirm) { display: none; }
+                .vsg-start-actions > button { min-width: min(100%, 128px) !important; min-height: 28px; padding: 4px 8px !important; }
             }
             @container vsg-inspector (max-width: 320px) {
                 .vsg-inspector-tabstrip .horizontal_select_icon { display: none; }

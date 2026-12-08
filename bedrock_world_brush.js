@@ -23,6 +23,20 @@ const BedrockWorldBrush = (() => {
     const RELATIONS = ['attract', 'repel', 'group', 'depend', 'exclude', 'transform', 'connect', 'separate', 'align', 'gradient'];
     const ACTIONS = ['replace', 'remove', 'place', 'states', 'palette', 'decorate', 'rule', 'tag'];
     const MODES = ['surface', 'volume', 'replace', 'decorate', 'rules'];
+    const MULTIFACE_MASKS = Object.freeze({any: 63, floor: 1, ceiling: 2, walls: 60, south: 4, west: 8, north: 16, east: 32});
+    const MULTIFACE_BITS = Object.freeze({down: 1, up: 2, south: 4, west: 8, north: 16, east: 32});
+    function multifaceDirectionMask({requested = 0, preferred = '', options, canAttach, sample, recheck = false}) {
+        const allowed = (MULTIFACE_MASKS[options?.faces] ?? 63) & (requested || 63);
+        if (recheck && !requested) return 0;
+        const valid = Object.entries(MULTIFACE_BITS).filter(([face, bit]) => (allowed & bit) && canAttach(face, bit));
+        if (!valid.length) return 0;
+        // A configured state is a face restriction, not permission to float.
+        if (requested) return valid.reduce((mask, [,bit]) => mask | bit, 0);
+        const primary = valid.find(([face]) => face === preferred) ??
+            valid.reduce((a, b) => sample(a[0]) <= sample(b[0]) ? a : b);
+        const chance = options?.chance ?? 0;
+        return valid.reduce((mask, [face, bit]) => mask | (sample(face) < chance ? bit : 0), primary[1]);
+    }
     const POLICIES = ['world', 'stroke', 'fixed', 'additive', 'evolve'];
     const ORIENTATIONS = ['fixed', 'random', 'surface', 'stroke', 'vector', 'neighbor'];
     // A compact, intentionally diverse default gallery. The complete built-in
@@ -231,13 +245,18 @@ const BedrockWorldBrush = (() => {
         return result;
     }
     function pass(value, path) {
-        const v = object(value, ['id', 'mode', 'density', 'field', 'palette', 'rules', 'relations', 'when', 'iterations'], path);
+        const v = object(value, ['id', 'mode', 'density', 'field', 'palette', 'rules', 'relations', 'when', 'iterations', 'attachment'], path);
         const result = {id: token(v.id ?? 'paint', path), mode: choice(v.mode ?? 'surface', MODES, path),
             density: number(v.density ?? 1, 0, 1, path), field: field(v.field ?? {type: 'uniform'}, path + '.field'),
             palette: list(v.palette ?? [], 256, path + '.palette', paletteEntry),
             relations: list(v.relations ?? [], 32, path + '.relations', relation),
             rules: list(v.rules ?? [], 32, path + '.rules', rule), iterations: number(v.iterations ?? 1, 1, 4, path, true)};
         if (v.when !== undefined) result.when = condition(v.when, path + '.when');
+        if (v.attachment !== undefined) {
+            const a = object(v.attachment, ['faces', 'chance'], path + '.attachment');
+            result.attachment = {faces: choice(a.faces ?? 'any', Object.keys(MULTIFACE_MASKS), path + '.attachment.faces'),
+                chance: number(a.chance ?? 0, 0, 1, path + '.attachment.chance')};
+        }
         const byId = new Map(result.rules.map(r => [r.id, r]));
         if (byId.size !== result.rules.length) fail(path, 'duplicate rule identifier');
         for (const r of result.rules) {
@@ -854,10 +873,21 @@ const BedrockWorldBrush = (() => {
                     const bucketKey = p => key(p.map(v => Math.floor(v / 12)));
                     for (const entry of proposals) {
                         yield;
-                        const {p, value, normal} = entry, k = key(p), prior = read(p);
+                        const {p, normal} = entry, k = key(p), prior = read(p);
+                        if (!allowedPosition(p) || winners.has(k) || (additive && prior)) {
+                            stats.rejected++; recordTrace(entry.source, {pass: pass.id, reason: 'blocked or unchanged'}); continue;
+                        }
+                        let value = entry.value;
+                        if (value && adapter.requiresFaceAttachment?.(value)) {
+                            const cell = pattern(p);
+                            const sample = face => random(passSeed ^ salt('attach:' + face), cell);
+                            value = adapter.attachFaces(p, value, {read, normal, sample, options: pass.attachment});
+                            if (!value) { stats.rejected++; recordTrace(entry.source, {pass: pass.id, reason: 'no eligible support face'}); continue; }
+                            entry.value = value;
+                            entry.attachment = {sample, options: pass.attachment};
+                        }
                         const support = read(sub(p, normal));
-                        if (!allowedPosition(p) || winners.has(k) || sameBlock(prior, value)
-                            || (additive && prior)
+                        if (sameBlock(prior, value)
                             || adapter.canWrite?.(p, value, {normal, support, prior}) === false) {
                             stats.rejected++; recordTrace(entry.source, {pass: pass.id, reason: 'blocked or unchanged'}); continue;
                         }
@@ -898,6 +928,16 @@ const BedrockWorldBrush = (() => {
                 }
                 if (!edited) break;
             }
+        }
+        // A later pass can remove the support used by an earlier placement.
+        // Never commit an invisible or floating attachment from that older view.
+        for (const [k, entry] of changes) {
+            if (!entry.attachment) continue;
+            yield;
+            const value = adapter.attachFaces(entry.p, entry.value, {read, normal: entry.normal,
+                ...entry.attachment, recheck: true});
+            if (!value) { changes.delete(k); stats.rejected++; }
+            else entry.value = value;
         }
         const operations = [...changes.values()].filter(e => !sameBlock(base(e.p), e.value))
             .sort((a, b) => comparePosition(a.p, b.p)).map(e => ({position: e.p, value: e.value, normal: e.normal}));
@@ -1099,7 +1139,7 @@ const BedrockWorldBrush = (() => {
 
     return {FORMAT, LIMIT, MAX_FILE, SHAPES, FIELDS, CONTEXTS, TRAITS, OPERATORS, QUERIES, METRICS, RELATIONS,
         ACTIONS, MODES, POLICIES, ORIENTATIONS, FEATURED_BUILTIN_IDS, validate, encode, decode, fieldValue, hash, salt, createStroke,
-        plan, evaluate, contextValue, builtinRecipes, featuredBuiltinRecipes, migrateBuiltinRecipe, analyzeRegion};
+        plan, evaluate, contextValue, MULTIFACE_MASKS, multifaceDirectionMask, builtinRecipes, featuredBuiltinRecipes, migrateBuiltinRecipe, analyzeRegion};
 })();
 
 if (typeof module !== 'undefined' && module.exports) module.exports = BedrockWorldBrush;

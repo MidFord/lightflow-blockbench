@@ -1014,8 +1014,6 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
     let activeRenderJob = null;
     let activeEncoderProcess = null;
     let activeSinkCancellation = null;
-    let ffmpegExecutable = 'ffmpeg';
-    let videoExportBackend = 'integrated';
     const cinematicMediaCapabilityCache = new Map();
     let lastCinematicMediaDiagnostics = null;
     let managerMediaCapabilityKey = '';
@@ -1770,19 +1768,6 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             created_at: finite(source.created_at, Date.now()),
             updated_at: finite(source.updated_at, Date.now())
         };
-    }
-
-    function createDefaultSequence(index = 0) {
-        const shot = captureCurrentShot('Cinematic Sequence Frame');
-        const studioSettings = window.StudioRender?.settings || {};
-        return normalizeSequence({
-            name: 'Sequence ' + (index + 1),
-            output_format: 'mp4',
-            studio: captureCurrentStudioSettings(),
-            capture_area: studioSettings.capture_area === 'frame' ? 'frame' : 'full',
-            render_frame: shot?.frame,
-            match_frame_ratio: studioSettings.match_frame_ratio !== false
-        }, index);
     }
 
     function createEmptyDocument() {

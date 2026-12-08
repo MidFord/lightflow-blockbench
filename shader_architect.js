@@ -116,6 +116,7 @@ function shaderArchitectInlineText(key) { return typeof tl === 'function' ? tl(k
             lower.startsWith('usa_ssr') ||
             lower.startsWith('usa_environment') ||
             lower.startsWith('usaenvironment') ||
+            lower.startsWith('saclassickey') ||
             lower.startsWith('uartkey') ||
             lower.startsWith('ulight') ||
             lower.startsWith('light_');
@@ -199,6 +200,55 @@ function shaderArchitectInlineText(key) { return typeof tl === 'function' ? tl(k
         cache.set(fragment, masks);
         if (cache.size > 24) cache.delete(cache.keys().next().value);
         return result;
+    }
+
+    const terrainSplitMerMaps = new WeakMap();
+    const terrainSplitMerDisposers = new Set();
+    function terrainSplitMerMap(mer, mask) {
+        const image = mer?.image, maskImage = mask?.image;
+        const width = image?.naturalWidth || image?.width, height = image?.naturalHeight || image?.height;
+        if (!width || !height || width !== (maskImage?.naturalWidth || maskImage?.width) ||
+            height !== (maskImage?.naturalHeight || maskImage?.height)) return null;
+        let cached = terrainSplitMerMaps.get(mer);
+        if (!cached || cached.mask !== mask) {
+            cached?.dispose();
+            const map = new THREE.DataTexture(null, width, height, THREE.RGBAFormat);
+            const dispose = () => {
+                mer.removeEventListener('dispose', dispose);
+                mask.removeEventListener('dispose', dispose);
+                terrainSplitMerMaps.delete(mer);
+                terrainSplitMerDisposers.delete(dispose);
+                map.dispose();
+            };
+            cached = {map, mask, dispose};
+            terrainSplitMerMaps.set(mer, cached);
+            terrainSplitMerDisposers.add(dispose);
+            mer.addEventListener('dispose', dispose);
+            mask.addEventListener('dispose', dispose);
+        }
+        if (cached.image === image && cached.maskImage === maskImage && cached.version === mer.version &&
+            cached.maskVersion === mask.version && cached.map.image.width === width && cached.map.image.height === height) return cached.map;
+        const pixels = source => {
+            const ctx = source.getContext?.('2d');
+            if (ctx) return ctx.getImageData(0, 0, width, height).data;
+            const canvas = document.createElement('canvas');
+            canvas.width = width;
+            canvas.height = height;
+            const context = canvas.getContext('2d');
+            context.drawImage(source, 0, 0);
+            return context.getImageData(0, 0, width, height).data;
+        };
+        const data = pixels(image), scattering = pixels(maskImage);
+        for (let offset = 3; offset < data.length; offset += 4) data[offset] = scattering[offset - 3];
+        const map = cached.map;
+        map.image = {data, width, height};
+        map.flipY = mer.flipY;
+        map.minFilter = map.magFilter = THREE.NearestFilter;
+        map.wrapS = mer.wrapS;
+        map.wrapT = mer.wrapT;
+        map.needsUpdate = true;
+        Object.assign(cached, {image, maskImage, version: mer.version, maskVersion: mask.version});
+        return map;
     }
 
     const getBlockbenchTextureForElement = (element, faceName, sourceMaterial) => {
@@ -1012,6 +1062,11 @@ function shaderArchitectInlineText(key) { return typeof tl === 'function' ? tl(k
         'action.view_mode.lightflow': 'Lightflow',
         'shader_architect.message.preview_materials': 'To see your materials, choose the Lightflow preview.',
         'shader_architect.message.preview_edit_performance': 'Rendercraft running slowly? Try the Textured preview while editing.',
+        'shader_architect.native_textured_preview.on': 'Use Blockbench Materials in Textured',
+        'shader_architect.native_textured_preview.off': 'Restore Lightflow Classic in Textured',
+        'shader_architect.native_textured_preview.desc': 'Switch this project’s Textured viewport between native Blockbench materials and Lightflow Classic without changing its saved materials.',
+        'shader_architect.key_preview': 'Preview Key Lights and Glow Rim',
+        'shader_architect.key_preview.desc': 'Show where key lights reach and sketch their lit edges in Textured or Classic.',
         'panel.global_renderer_properties': 'WORLD',
         'panel.material_properties': 'OVERRIDES',
         'shader_architect.element.cast_shadow': 'Cast Shadows',
@@ -1183,6 +1238,10 @@ function shaderArchitectInlineText(key) { return typeof tl === 'function' ? tl(k
         'shader_architect.enum.tone_rendercraft': 'Rendercraft Neutral',
         'shader_architect.enum.tone_lightflow_neutral': 'Lightflow Neutral',
         'shader_architect.enum.tone_chroma_filmic': 'Chroma Filmic',
+        'shader_architect.enum.tone_rc_calibrated': 'Calibrated Keyart',
+        'shader_architect.enum.tone_rc_calibrated_auto': 'Automatic (Keyart on default tone)',
+        'shader_architect.enum.tone_cf_calibrated': 'Calibrated Trailers',
+        'shader_architect.enum.tone_cf_calibrated_auto': 'Automatic (Trailers on default tone)',
         'shader_architect.enum.tone_exponential': 'Exponential',
         'shader_architect.material_panel.undo.create_instance': 'Create material instance',
         'shader_architect.material_panel.undo.delete_instance': 'Delete material instance',
@@ -1471,6 +1530,10 @@ function shaderArchitectInlineText(key) { return typeof tl === 'function' ? tl(k
         "shader_architect.material_panel.preset_render_keyart": "Cinematic",
         "shader_architect.material_panel.preset_soft_daylight": "Soft Daylight",
         "shader_architect.material_panel.preset_rendercraft_characters": "Default",
+        "shader_architect.material_panel.preset_rendercraft_keyart_calibrated": "Calibrated Keyart",
+        "shader_architect.material_panel.preset_cineflow_trailers_calibrated": "Calibrated Trailers",
+        "shader_architect.material_panel.preset_rendercraft_calibrated_edges": "Calibrated Bevel and Relief",
+        "shader_architect.uniform.uCalibratedLook": "Calibrated Look",
         "shader_architect.material_panel.preset_rendercraft_keyart_crisp": "Keyart Crisp",
         "shader_architect.material_panel.preset_rendercraft_terrain": "Wide Bevels",
         "shader_architect.material_panel.preset_rendercraft_outline_black": "Black Outline",
@@ -2112,6 +2175,11 @@ function shaderArchitectInlineText(key) { return typeof tl === 'function' ? tl(k
         'action.view_mode.lightflow': 'Lightflow',
         'shader_architect.message.preview_materials': 'Para ver tus materiales, elige la vista Lightflow.',
         'shader_architect.message.preview_edit_performance': '¿Rendercraft va lento? Prueba la vista Textured para editar.',
+        'shader_architect.native_textured_preview.on': 'Usar materiales de Blockbench en Textured',
+        'shader_architect.native_textured_preview.off': 'Restaurar Lightflow Classic en Textured',
+        'shader_architect.native_textured_preview.desc': 'Alterna la vista Textured de este proyecto entre los materiales nativos y Lightflow Classic sin cambiar los materiales guardados.',
+        'shader_architect.key_preview': 'Previsualizar Key Lights y Glow Rim',
+        'shader_architect.key_preview.desc': 'Muestra qué zonas alcanzan las Key Lights y resalta sus aristas iluminadas en Textured o Classic.',
         'panel.global_renderer_properties': 'MUNDO',
         'panel.material_properties': 'REEMPLAZOS',
         'shader_architect.element.cast_shadow': 'Proyectar sombras',
@@ -2283,6 +2351,10 @@ function shaderArchitectInlineText(key) { return typeof tl === 'function' ? tl(k
         'shader_architect.enum.tone_rendercraft': 'Rendercraft Neutral',
         'shader_architect.enum.tone_lightflow_neutral': 'Lightflow neutro',
         'shader_architect.enum.tone_chroma_filmic': 'Filmic cromático',
+        'shader_architect.enum.tone_rc_calibrated': 'Keyart calibrado',
+        'shader_architect.enum.tone_rc_calibrated_auto': 'Automático (Keyart con tono predeterminado)',
+        'shader_architect.enum.tone_cf_calibrated': 'Tráilers calibrado',
+        'shader_architect.enum.tone_cf_calibrated_auto': 'Automático (Tráilers con tono predeterminado)',
         'shader_architect.enum.tone_exponential': 'Exponencial',
         'shader_architect.material_panel.undo.create_instance': 'Crear instancia de material',
         'shader_architect.material_panel.undo.delete_instance': 'Eliminar instancia de material',
@@ -2571,6 +2643,10 @@ function shaderArchitectInlineText(key) { return typeof tl === 'function' ? tl(k
         "shader_architect.material_panel.preset_render_keyart": "Cinemático",
         "shader_architect.material_panel.preset_soft_daylight": "Luz diurna suave",
         "shader_architect.material_panel.preset_rendercraft_characters": "Predeterminado",
+        "shader_architect.material_panel.preset_rendercraft_keyart_calibrated": "Keyart calibrado",
+        "shader_architect.material_panel.preset_cineflow_trailers_calibrated": "Tráilers calibrado",
+        "shader_architect.material_panel.preset_rendercraft_calibrated_edges": "Bisel y relieve calibrados",
+        "shader_architect.uniform.uCalibratedLook": "Look calibrado",
         "shader_architect.material_panel.preset_rendercraft_keyart_crisp": "Keyart nítido",
         "shader_architect.material_panel.preset_rendercraft_terrain": "Bisel ancho",
         "shader_architect.material_panel.preset_rendercraft_outline_black": "Outline negra",
@@ -3837,6 +3913,7 @@ void main() {
         uAmbientColor: new THREE.Vector3(1, 1, 1),
         uExposure: 0.96,
         uToneMapping: 7,
+        uCalibratedLook: 0,
         uAOEnabled: true,
         uAOStrength: 0.0625,
         uAORadius: 0.065,
@@ -3848,6 +3925,7 @@ void main() {
         uAOFaceNormalWeight: 0.3,
         uRoughness: 0.76,
         uNativePBRSpecularStrength: 0.2,
+        RENDERCRAFT_DIELECTRIC_SPECULAR: 1,
         uShadowStrength: 1,
         uShadowFloor: 0.06,
         OUTLINE_ELEMENT_ENABLED: false,
@@ -4046,7 +4124,7 @@ void main() {
             requiredUniforms: ['uAmbient', 'uExposure', 'uLightWrap', 'BEVEL_ENABLED', 'PROMO_RIM_ENABLED'],
             // Applied by the user's preset action, not startup defaults or
             // legacy-instance migration, which retain the old fill balance.
-            explicitValues: { uFollowEnvironmentLighting: true },
+            explicitValues: { uFollowEnvironmentLighting: true, RENDERCRAFT_DIELECTRIC_SPECULAR: 1, uCalibratedLook: 0 },
             values: {
                 SHADOWS: true,
                 uAmbient: RENDERCRAFT_AUTHOR_PROFILES.characters.uAmbient,
@@ -4181,6 +4259,46 @@ void main() {
             values
         };
     }
+    // Like the native profile importer preview, these looks change only the
+    // display transform, ambient irradiance and light wrap, not material inputs.
+    MATERIAL_OVERRIDE_PRESETS.rendercraft_keyart_calibrated = {
+        label: 'shader_architect.material_panel.preset_rendercraft_keyart_calibrated',
+        icon: 'lightflow:rendercraft',
+        compatibleMaterials: ['cinematic_craft', 'luma_forge'],
+        requiredUniforms: ['uCalibratedLook'],
+        values: {uCalibratedLook: 1}
+    };
+    MATERIAL_OVERRIDE_PRESETS.rendercraft_calibrated_edges = {
+        label: 'shader_architect.material_panel.preset_rendercraft_calibrated_edges',
+        icon: 'lightflow:rendercraft',
+        compatibleMaterials: ['cinematic_craft', 'luma_forge'],
+        requiredUniforms: ['BEVEL_HIGHLIGHT_BLEND_MODE', 'TEXTURE_RELIEF_HIGHLIGHT_BLEND_MODE'],
+        values: {
+            BEVEL_HIGHLIGHT_BLEND_MODE: 25,
+            BEVEL_HIGHLIGHT_BLEND_STRENGTH: 0.7814424814675344,
+            BEVEL_HIGHLIGHT_VALUE_SHIFT: 0.1200000000000001,
+            BEVEL_HIGHLIGHT_SATURATION_SHIFT: 0.0833114618816202,
+            BEVEL_SHADOW_BLEND_MODE: 25,
+            BEVEL_SHADOW_BLEND_STRENGTH: 0.7989480494784142,
+            BEVEL_SHADOW_VALUE_SHIFT: 0.12,
+            BEVEL_SHADOW_SATURATION: 0.07745233691625097,
+            TEXTURE_RELIEF_SHADOW_BLEND_MODE: 25,
+            TEXTURE_RELIEF_SHADOW_BLEND_STRENGTH: 0.7913630745815413,
+            TEXTURE_RELIEF_SHADOW_VALUE_SHIFT: 0.05475520350039009,
+            TEXTURE_RELIEF_SHADOW_SATURATION: 0.10330966167972133,
+            TEXTURE_RELIEF_HIGHLIGHT_BLEND_MODE: 24,
+            TEXTURE_RELIEF_HIGHLIGHT_BLEND_STRENGTH: 1,
+            TEXTURE_RELIEF_HIGHLIGHT_VALUE_SHIFT: 0.12,
+            TEXTURE_RELIEF_HIGHLIGHT_SATURATION_SHIFT: 0.1,
+        }
+    };
+    MATERIAL_OVERRIDE_PRESETS.cineflow_trailers_calibrated = {
+        label: 'shader_architect.material_panel.preset_cineflow_trailers_calibrated',
+        icon: 'lightflow:lightflow-pbr',
+        compatibleMaterials: ['pbr_metallic_roughness'],
+        requiredUniforms: ['uCalibratedLook'],
+        values: {uCalibratedLook: 1}
+    };
     MATERIAL_OVERRIDE_PRESETS.rendercraft_keyart_crisp = {
         label: 'shader_architect.material_panel.preset_rendercraft_keyart_crisp',
         icon: 'lightflow:rendercraft',
@@ -5969,10 +6087,10 @@ ${runtimeAlpha ? '    if (SA_ALPHA_TRANSLUCENT) saMRTEmission.a = sampledColor.a
         (PROMO_RIM_COLOR_MODE == 3 || uArtKeyCount > 0)
     ) {
         vec3 saMRTRimGlowSeed = BEVEL_GLOW_MODE == 1
-            ? max(uArtKeyCount > 0 ? edgeGlowColor : keyColor, vec3(0.0)) * clamp(rimGlowSeedOpacity, 0.0, 1.0)
+            ? rimGlowSeedColor * clamp(rimGlowSeedOpacity, 0.0, 1.0)
             : edgeEmission;
         saMRTRimGlow = vec4(
-            rcLinearToSRGB(rcToneMap(saMRTRimGlowSeed)) * sampledColor.a,
+            rcLinearToSRGB(rcToneMapBase(saMRTRimGlowSeed)) * sampledColor.a,
             gl_FragCoord.z * 0.99 + 0.01
         );
 #if SA_LIGHTFLOW_MRT5_RIM_DEPTH_ENABLED == 1
@@ -9564,10 +9682,13 @@ ${branches.join('\n')}
              * from unrolling the complete Rendercraft BRDF sixteen times.
              * Compatibility/WebGL1 retains constant bucket specialization.
              */
-            const dynamicLightLoop = !bloom && isLightflowMRTAvailable();
-            const lightSlots = bloom
-                ? 1
-                : (dynamicLightLoop ? 16 : resolveProgramLightSlotBucket(lightSlotsRequested));
+            // The auxiliary pass also projects the whole key packet whenever
+            // it can emit Glow. Emissive-only variants need no light loop.
+            const usesLightPacket = !bloom || bevel;
+            const dynamicLightLoop = usesLightPacket && isLightflowMRTAvailable();
+            const lightSlots = usesLightPacket
+                ? (dynamicLightLoop ? 16 : resolveProgramLightSlotBucket(lightSlotsRequested))
+                : 1;
             // Only structural features belong here. Runtime artistic state such
             // as SSR enable/intensity must never alter a program recipe/key.
             return Object.freeze({
@@ -9814,6 +9935,8 @@ uniform float uSAEnvironmentStrength;
 uniform float TEXTURE_RELIEF_WIDTH;
 uniform float uExposure;
 uniform int uToneMapping;
+#define SA_NATIVE_CALIBRATED_LOOK 1
+uniform int uCalibratedLook;
 uniform float uLightWrap;
 uniform bool uClampLighting;
 uniform bool SHADOWS;
@@ -10061,7 +10184,13 @@ vec3 rcEncodeBloom(vec3 linearColor) {
         // Beauty-only lighting/output math. Studio bloom deliberately omits
         // this module, so its program never pays for AO, direct BRDF lighting,
         // tone mapping or display conversion.
-        const BEAUTY_COLOR = /* glsl */`vec3 rcLinearToSRGB(vec3 color) {
+        const BEAUTY_COLOR = /* glsl */`bool rcUsesCalibratedKeyart() {
+    // 0 is automatic for stock Neutral, including previously saved 0 values.
+    // Preserve deliberately selected non-default tone curves unless forced on.
+    return uCalibratedLook == 1 || (uCalibratedLook == 0 && (uToneMapping == 7 || uToneMapping == 9));
+}
+
+vec3 rcLinearToSRGB(vec3 color) {
     color = max(color, vec3(0.0));
     vec3 lower = color * 12.92;
     vec3 upper = 1.055 * pow(color, vec3(1.0 / 2.4)) - 0.055;
@@ -10120,11 +10249,31 @@ vec3 rcFilmic(vec3 x) {
     vec3 displayCurve = (x*(6.2*x+0.5))/(x*(6.2*x+1.7)+0.06);
     return pow(displayCurve, vec3(2.2));
 }
-vec3 rcToneMap(vec3 color) {
+// Author-calibrated Reinhard grade, applied in display-linear RGB before sRGB encoding.
+vec3 rcCalibratedKeyartGrade(vec3 c) {
+    const vec3 lumaWeights = vec3(.2126, .7152, .0722);
+    float luma = dot(c, lumaWeights);
+    float dark = 1.0 - smoothstep(.06, .55, luma);
+    float light = smoothstep(.35, 1.0, luma);
+    c = max(c + (1.00000000000) * dark * .15 + (-0.37886684432) * light * .18, vec3(0.0));
+    const float temperature = 0.20930656052;
+    const float tint = -0.02530905435;
+    c *= vec3(1.0 + .16 * temperature - .08 * tint, 1.0 + .12 * tint,
+              1.0 - .16 * temperature - .08 * tint);
+    c += vec3(-0.07273112765);
+    c = max((c - vec3(.18)) * 1.50410435018 + vec3(.18), vec3(0.0));
+    float peak = max(c.r, max(c.g, c.b));
+    float chroma = peak - min(c.r, min(c.g, c.b));
+    float vibrance = clamp(1.0 + (0.44652868334) * (1.0 - chroma / max(peak, .0001)), 0.0, 2.0);
+    c = mix(vec3(dot(c, lumaWeights)), c, 0.84960326614 * vibrance);
+    return clamp(pow(max(c, vec3(0.0)), vec3(1.0 / 0.55491287219)), 0.0, 1.0);
+}
+
+vec3 rcToneMapBase(vec3 color) {
     color = max(color, vec3(0.0));
     // None keeps the unexposed linear value.
     vec3 exposed = color * max(uExposure, 0.001);
-    if (uToneMapping == TM_RENDERCRAFT_NEUTRAL) return rcNeutralToneMap(exposed);
+    if (uToneMapping == TM_RENDERCRAFT_NEUTRAL || uToneMapping == 9) return rcNeutralToneMap(exposed);
     if (uToneMapping == TM_CHROMA_FILMIC) return rcChromaFilmic(exposed);
     if (uToneMapping == TM_ACES) return rcACES(exposed);
     if (uToneMapping == TM_REINHARD) return exposed / (vec3(1.0) + exposed);
@@ -10133,6 +10282,13 @@ vec3 rcToneMap(vec3 color) {
     }
     if (uToneMapping == TM_FILMIC) return rcFilmic(exposed);
     return clamp(uToneMapping == TM_LINEAR ? exposed : color, 0.0, 1.0);
+}
+vec3 rcToneMap(vec3 color) {
+    if (rcUsesCalibratedKeyart()) {
+        vec3 exposed = max(color, vec3(0.0)) * 4.575704201744752;
+        return rcCalibratedKeyartGrade(exposed / (vec3(1.0) + exposed));
+    }
+    return rcToneMapBase(color);
 }
 
 `;
@@ -10207,7 +10363,11 @@ float rcComputeVoxelAO(vec2 faceUv, vec3 normalValue) {
 }
 
 float rcDiffuse(float ndotl) {
+#if defined(SA_NATIVE_CALIBRATED_LOOK) && !defined(SA_IMPORTED_CALIBRATED_LOOK)
+    float wrap = rcUsesCalibratedKeyart() ? 0.08 : clamp(uLightWrap, 0.0, 1.0);
+#else
     float wrap = clamp(uLightWrap, 0.0, 1.0);
+#endif
     return wrap > 0.0
         ? clamp((ndotl + wrap) / (1.0 + wrap), 0.0, 1.0)
         : max(ndotl, 0.0);
@@ -11010,7 +11170,7 @@ void rcEvaluateBevelLight(RCBevelGeometry data, vec3 surfaceNormal, vec3 tangent
             0.0,
             1.0
         );
-        glowOpacity = (uArtKeyCount > 0 || uPromoKeyEnergy > 0.000001) ? glowCoverage * glowIntensity : 0.0;
+        glowOpacity = glowCoverage * glowIntensity;
 
         vec3 normalizedKey = keyColor / max(max(keyColor.r,max(keyColor.g,keyColor.b)),0.0001);
         if (BEVEL_GLOW_MODE == 1) {
@@ -11030,69 +11190,78 @@ void rcEvaluateBevelLight(RCBevelGeometry data, vec3 surfaceNormal, vec3 tangent
         }
     }
 }
-// Preserve artistic intensity while limiting each fragment to its key lights' reach.
-// Shared by beauty, selective Bloom, Studio Bloom and the halo source.
-float rcKeyGlowReach() {
-    if (max_light_number == 0) return uArtKeySceneCount == 0 ? 1.0 : 0.0;
-    float totalWeight = 0.0;
-    float reachedWeight = 0.0;
-#if RC_DYNAMIC_LIGHT_LOOP == 1 || SA_LIGHTFLOW_MRT_ENABLED == 1
-    for (int i = 0; i < uLightObjectCount; i++) {
-        int lightIndex = uLightObjectIndices[i];
-#else
-    for (int i = 0; i < RC_LIGHT_SLOTS; i++) {
-        if (i >= max_light_number) break;
-        if (uLightObjectMask[i] == 0) continue;
-        int lightIndex = i;
-#endif
-        float weight = max(uLightIntensity[lightIndex], 0.0)
-            * max(uLightKeyWeight[lightIndex], 0.0)
-            * max(max(uLightColor[lightIndex].r, uLightColor[lightIndex].g), uLightColor[lightIndex].b);
-        if (weight <= 0.0) continue;
-        float reach = 1.0;
-        if (uLightType[lightIndex] != SA_LIGHT_DIRECTIONAL) {
-            vec3 delta = uLightPos[lightIndex] - vPromoWorldPosition;
-            float sourceDistance = length(delta);
-            float range = uLightDistance[lightIndex];
-            if (range > 0.0) {
-                float x = clamp(sourceDistance / range, 0.0, 1.0);
-                float x2 = x * x;
-                float cutoff = 1.0 - x2 * x2;
-                reach = cutoff * cutoff;
-            }
-            if (uLightType[lightIndex] == SA_LIGHT_SPOT) {
-                vec3 direction = rcSafeNormalize(delta, vec3(0.0, 1.0, 0.0));
-                float theta = dot(-direction, uLightDir[lightIndex]);
-                float epsilon = max(uLightInnerCos[lightIndex] - uLightOuterCos[lightIndex], 0.0001);
-                reach *= clamp((theta - uLightOuterCos[lightIndex]) / epsilon, 0.0, 1.0);
-            }
-        }
-        totalWeight += weight;
-        reachedWeight += weight * reach;
-    }
-    return totalWeight > 0.0 ? reachedWeight / totalWeight : 0.0;
+#if RC_GLOW == 1
+bool rcHasGlowBand(RCBevelGeometry data) {
+    return data.glowIntensity > 0.0 && any(greaterThan(data.glowBand, vec4(0.0)));
 }
+
+// Project each physical key onto the prepared bevel. A local source peaks
+// nearest its projection on the edge; directional lights use the tangent ramp.
+vec4 rcProjectPhysicalGlow(RCBevelGeometry data, vec3 surfaceNormal, vec3 tangentU,
+    vec3 tangentV, int lightIndex) {
+    vec3 keyColor = uLightColor[lightIndex];
+    float weight = max(uLightIntensity[lightIndex], 0.0) * max(uLightKeyWeight[lightIndex], 0.0)
+        * max(max(keyColor.r, keyColor.g), keyColor.b);
+    if (weight <= 0.0) return vec4(0.0);
+
+    int lightType = uLightType[lightIndex];
+    vec3 sourceAxis = uLightDir[lightIndex];
+    vec3 sourcePosition = uLightPos[lightIndex];
+    bool pointSource = lightType != SA_LIGHT_DIRECTIONAL;
+    vec3 direction = -sourceAxis;
+    if (pointSource) {
+        vec3 delta = sourcePosition - vPromoWorldPosition;
+        float sourceDistance = length(delta);
+        direction = sourceDistance > 0.0001 ? delta / sourceDistance : vec3(0.0, 1.0, 0.0);
+        float range = uLightDistance[lightIndex];
+        if (range > 0.0) {
+            if (sourceDistance >= range) return vec4(0.0);
+            float x = sourceDistance / range;
+            float x2 = x * x;
+            float cutoff = 1.0 - x2 * x2;
+            weight *= cutoff * cutoff;
+        }
+        if (lightType == SA_LIGHT_SPOT) {
+            float outer = uLightOuterCos[lightIndex];
+            float inner = max(uLightInnerCos[lightIndex], outer + 0.0001);
+            weight *= smoothstep(outer, inner, dot(-direction, sourceAxis));
+        }
+    }
+    if (weight <= 0.0) return vec4(0.0);
+
+    float unusedType;
+    vec3 color;
+    float opacity;
+    rcEvaluateBevelLight(data, surfaceNormal, tangentU, tangentV, direction, keyColor,
+        sourcePosition, pointSource, false, true, unusedType, color, opacity);
+    opacity *= weight;
+    return vec4(color * opacity, opacity);
+}
+
+void rcFinishPhysicalGlow(vec4 glow, float opacityBudget, out vec3 color, out float opacity) {
+    color = glow.a > 0.000001 ? glow.rgb / glow.a : vec3(0.0);
+    opacity = glow.a / opacityBudget;
+}
+#endif
+
 void rcResolveBevel(
     vec3 surfaceNormal, vec3 tangentU, vec3 tangentV, vec3 keyDirection,
     vec3 keyColor, float sourceAlpha, out vec3 bevelNormal, out float coverage,
-    out float lightType, out vec3 glowColor, out float glowOpacity, vec3 sourceColor
+    out float lightType, out vec3 glowColor, out float glowOpacity, vec3 sourceColor,
+    out RCBevelGeometry data
 ) {
-    RCBevelGeometry data = rcPrepareBevel(surfaceNormal, tangentU, tangentV, sourceAlpha);
+    data = rcPrepareBevel(surfaceNormal, tangentU, tangentV, sourceAlpha);
     bevelNormal = data.normal;
     coverage = data.coverage;
+    bool useFallbackGlow = uArtKeyCount == 0 && max_light_number == 0 &&
+        uArtKeySceneCount == 0 && uPromoKeyEnergy > 0.000001;
     rcEvaluateBevelLight(data, surfaceNormal, tangentU, tangentV, keyDirection, keyColor,
-        vec3(0.0), false, true, uArtKeyCount == 0, lightType, glowColor, glowOpacity);
-#if RC_GLOW == 1
-    if (uArtKeyCount == 0) glowOpacity *= rcKeyGlowReach();
-#endif
+        vec3(0.0), false, true, useFallbackGlow, lightType, glowColor, glowOpacity);
 #if RC_GLOW == 1
     // Art Keys can only contribute where the prepared Glow stencil has energy.
     // Interior pixels and materials with Glow disabled skip all eight source
     // directions, distance falloffs and artistic color conversions.
-    if (uArtKeyCount > 0 && BEVEL_GLOW_ENABLED &&
-        data.glowIntensity > 0.0 &&
-        max(max(data.glowBand.x, data.glowBand.y),
-            max(data.glowBand.z, data.glowBand.w)) > 0.0) {
+    if (uArtKeyCount > 0 && BEVEL_GLOW_ENABLED && rcHasGlowBand(data)) {
         vec3 radiance = vec3(0.0);
         float opacity = 0.0;
         // The sampled texture's saturation does not depend on the Art Key.
@@ -11716,6 +11885,7 @@ void main() {
     vec3 edgeGlowColor = vec3(0.0);
     float edgeGlowA = 0.0;
 #if RC_BEVEL == 1
+    RCBevelGeometry bevelGeometry;
     rcResolveBevel(
         surfaceNormal,
         tangentU,
@@ -11728,9 +11898,9 @@ void main() {
         bevelLightType,
         edgeGlowColor,
         edgeGlowA,
-        sourceAlbedoLinear
+        sourceAlbedoLinear,
+        bevelGeometry
     );
-    float rimGlowSeedOpacity = edgeGlowA;
 #endif
 
     float reliefCoverage = 0.0;
@@ -11941,13 +12111,12 @@ void main() {
     vec3 directDiffuse = vec3(0.0);
     vec3 directSpecular = vec3(0.0);
     vec3 negativeLightDensity = vec3(0.0);
-    float glowLightWeight = 0.0;
-    float visibleGlowLightWeight = 0.0;
 #if RC_GLOW == 1
-    // Art Keys and creative albedo Glow do not consume Beauty's shadow
-    // weights. This predicate is uniform and is identical to the consumer
-    // below. Keep the shadow lookup itself and its derivative context intact.
-    bool useBeautyGlowShadowWeights = (BEVEL_GLOW_MODE == 1 || BEVEL_GLOW_USE_BEAUTY_BASE) && uArtKeyCount == 0;
+    bool projectPhysicalGlow = uArtKeyCount == 0 && max_light_number > 0 && rcHasGlowBand(bevelGeometry);
+    float glowShadowInfluence = (BEVEL_GLOW_MODE == 1 || BEVEL_GLOW_USE_BEAUTY_BASE)
+        ? clamp(BEVEL_GLOW_SHADOW_INFLUENCE, 0.0, 1.0) : 0.0;
+    vec4 physicalGlow = vec4(0.0);
+    vec4 shadowedGlow = vec4(0.0);
 #endif
     float ggxAlpha = max(roughness * roughness, 0.001);
     float ggxAlphaSquared = ggxAlpha * ggxAlpha;
@@ -12036,19 +12205,13 @@ void main() {
             negativeLightDensity += absorption * min(-uLightIntensity[lightIndex] * attenuation * shadow, 64.0);
             continue;
         }
-        // Reuse the already sampled light shadow for the bevel's hot edge.
-        // Alignment weights the key-facing lights rather than a global shadow
-        // minimum, which would let an unrelated fill extinguish the rim.
 #if RC_GLOW == 1
-        if (useBeautyGlowShadowWeights) {
-        float glowAlignment = max(dot(lightDirection, keyDirection), 0.0);
-        float glowAlignment2 = glowAlignment * glowAlignment;
-        float glowAlignment4 = glowAlignment2 * glowAlignment2;
-        float glowWeight = max(uLightIntensity[lightIndex], 0.0) * attenuation * max(uLightKeyWeight[lightIndex], 0.0)
-            * max(max(uLightColor[lightIndex].r, uLightColor[lightIndex].g), uLightColor[lightIndex].b)
-            * (glowAlignment4 * glowAlignment4);
-        glowLightWeight += glowWeight;
-        visibleGlowLightWeight += glowWeight * shadow;
+        if (projectPhysicalGlow) {
+            vec4 contribution = rcProjectPhysicalGlow(bevelGeometry, surfaceNormal,
+                tangentU, tangentV, lightIndex);
+            physicalGlow += contribution;
+            // Apply the shadow already sampled for this light to its own tint.
+            if (glowShadowInfluence > 0.0) shadowedGlow += contribution * shadow;
         }
 #endif
         if (shadow <= 0.0 || max(normalDotLight, wrappedDiffuse) <= 0.0) continue;
@@ -12117,6 +12280,10 @@ void main() {
         rcSRGBToLinear(clamp(RENDERCRAFT_GROUND_COLOR, 0.0, 1.0)),
         rcSRGBToLinear(clamp(RENDERCRAFT_SKY_COLOR, 0.0, 1.0)), skyWeight);
     ambientLight *= mix(vec3(1.0), hemisphereTint, clamp(RENDERCRAFT_HEMISPHERE_STRENGTH, 0.0, 1.0));
+    if (rcUsesCalibratedKeyart()) {
+        ambientLight = mix(rcSRGBToLinear(vec3(177.0, 120.0, 88.0) / 255.0),
+            rcSRGBToLinear(vec3(170.0, 189.0, 248.0) / 255.0), skyWeight) * 0.32;
+    }
     vec3 ambientDiffuse = ambientLight * diffuseAlbedo * ambientOcclusion;
     vec3 ambientSpecular = uSAEnvironmentReflectionEnabled
         ? saEnvironmentSpecular(normal, viewDirection, f0, roughness, normalDotView)
@@ -12169,18 +12336,32 @@ void main() {
     );
     vec3 preGlowLinear = rcApplyOutline(finalLinear + emission, sampledColor.a);
 #if RC_GLOW == 1
-    // Creative albedo Glow never inherits the Beauty shadow field. The legacy
-    // opt-in and Key Glow keep their existing authored shadow control.
-    if (useBeautyGlowShadowWeights && glowLightWeight > 0.000001) edgeGlowA *= mix(1.0, clamp(visibleGlowLightWeight / glowLightWeight, 0.0, 1.0), clamp(BEVEL_GLOW_SHADOW_INFLUENCE, 0.0, 1.0));
+    // Limit overlap to material strength. Keys that miss this edge cannot
+    // dilute another key's color or steal its share of the opacity budget.
+    float glowOpacityBudget = 1.0;
+    if (projectPhysicalGlow) {
+        glowOpacityBudget = max(1.0, physicalGlow.a / bevelGeometry.glowIntensity);
+        rcFinishPhysicalGlow(physicalGlow, glowOpacityBudget, edgeGlowColor, edgeGlowA);
+    }
+#endif
+#if RC_BEVEL == 1
+    vec3 rimGlowSeedColor = edgeGlowColor;
+    float rimGlowSeedOpacity = edgeGlowA;
+#endif
+#if RC_GLOW == 1
+    if (projectPhysicalGlow && glowShadowInfluence > 0.0) {
+        rcFinishPhysicalGlow(mix(physicalGlow, shadowedGlow, glowShadowInfluence),
+            glowOpacityBudget, edgeGlowColor, edgeGlowA);
+    }
     float exactGlowOpacity = clamp(edgeGlowA, 0.0, 1.0);
     vec3 edgeEmission = vec3(0.0);
     if (BEVEL_GLOW_MODE == 1) {
         finalLinear = mix(
             preGlowLinear,
-            max(uArtKeyCount > 0 ? edgeGlowColor : keyColor, vec3(0.0)),
+            edgeGlowColor,
             exactGlowOpacity
         );
-        edgeEmission = max(uArtKeyCount > 0 ? edgeGlowColor : keyColor, vec3(0.0)) * exactGlowOpacity;
+        edgeEmission = edgeGlowColor * exactGlowOpacity;
     } else {
         // Only the explicit legacy override blends against fully lit Beauty.
         // The default derives positive Glow energy from unlit texture albedo;
@@ -12192,7 +12373,7 @@ void main() {
             edgeGlowA,
             BEVEL_GLOW_BLEND_MODE,
             BEVEL_GLOW_BLEND_STRENGTH *
-                (uArtKeyCount > 0 ? 1.0 : max(keyEnergy, 0.0)),
+                (uArtKeyCount > 0 || max_light_number > 0 ? 1.0 : max(keyEnergy, 0.0)),
             max(BEVEL_GLOW_VALUE_SHIFT, 0.0),
             BEVEL_GLOW_SATURATION_SHIFT,
             BEVEL_GLOW_COLOR_INFLUENCE
@@ -12215,7 +12396,7 @@ void main() {
 
     // SA_RENDERCRAFT_SURFACE_EXPORT
 #ifdef SA_RENDERCRAFT_RIM_GLOW
-    gl_FragColor = vec4(rcLinearToSRGB(rcToneMap(edgeEmission)) * sampledColor.a, gl_FragCoord.z * 0.99 + 0.01);
+    gl_FragColor = vec4(rcLinearToSRGB(rcToneMapBase(edgeEmission)) * sampledColor.a, gl_FragCoord.z * 0.99 + 0.01);
 #elif defined(SA_RENDERCRAFT_GLOW_BLOOM)
     vec3 bloomLinear = rcResolveBloomEmissionFromNative(nativeEmission, sourceAlbedoLinear, sampledColor.a)
         * max(RENDERCRAFT_EMISSION_BLOOM_BOOST, 0.0)
@@ -12255,23 +12436,41 @@ void main() {
     vec3 keyDirection=uPromoKeyDirection,keyColor=uPromoKeyColor;
     float keyEnergy=uPromoKeyEnergy;
     vec3 bevelNormal; float coverage; float lightType; vec3 glowColor; float glowOpacity;
-    rcResolveBevel(normal,tangentU,tangentV,keyDirection,keyColor,sampledColor.a,bevelNormal,coverage,lightType,glowColor,glowOpacity,baseLinear);
+    RCBevelGeometry bevelGeometry;
+    rcResolveBevel(normal,tangentU,tangentV,keyDirection,keyColor,sampledColor.a,bevelNormal,coverage,lightType,glowColor,glowOpacity,baseLinear,bevelGeometry);
+    if (uArtKeyCount == 0 && max_light_number > 0 && rcHasGlowBand(bevelGeometry)) {
+        vec4 physicalGlow = vec4(0.0);
+#if RC_DYNAMIC_LIGHT_LOOP == 1 || SA_LIGHTFLOW_MRT_ENABLED == 1
+        for (int i = 0; i < uLightObjectCount; i++) {
+            int lightIndex = uLightObjectIndices[i];
+#else
+        for (int i = 0; i < RC_LIGHT_SLOTS; i++) {
+            if (i >= max_light_number) break;
+            if (uLightObjectMask[i] == 0) continue;
+            int lightIndex = i;
+#endif
+            physicalGlow += rcProjectPhysicalGlow(bevelGeometry, normal,
+                tangentU, tangentV, lightIndex);
+        }
+        float glowOpacityBudget = max(1.0, physicalGlow.a / bevelGeometry.glowIntensity);
+        rcFinishPhysicalGlow(physicalGlow, glowOpacityBudget, glowColor, glowOpacity);
+    }
     edgeEmission=max(glowColor,vec3(0.0))*max(glowOpacity,0.0);
     #ifdef SA_RENDERCRAFT_RIM_GLOW
     // Apply coverage in linear light before the shared display transform.
     // Attenuating sRGB here would introduce a visibly darker join at the core.
     #ifdef SA_RENDERCRAFT_RIM_GLOW_KEY
-    edgeEmission=max(uArtKeyCount > 0 ? glowColor : keyColor,vec3(0.0))*clamp(glowOpacity,0.0,1.0);
+    edgeEmission=max(glowColor,vec3(0.0))*clamp(glowOpacity,0.0,1.0);
     #else
     // Default Creative Rim mask: albedo + bevel Art Keys only, no Beauty BRDF.
     vec3 glowBlended=rcCreativeGlowBlend(
         baseLinear,glowColor,glowOpacity,BEVEL_GLOW_BLEND_MODE,
-        BEVEL_GLOW_BLEND_STRENGTH*(uArtKeyCount>0?1.0:max(keyEnergy,0.0)),
+        BEVEL_GLOW_BLEND_STRENGTH*(uArtKeyCount>0 || max_light_number>0 ? 1.0 : max(keyEnergy,0.0)),
         max(BEVEL_GLOW_VALUE_SHIFT,0.0),BEVEL_GLOW_SATURATION_SHIFT,
         BEVEL_GLOW_COLOR_INFLUENCE);
     edgeEmission=max(glowBlended-baseLinear,vec3(0.0));
     #endif
-    haloColor=rcLinearToSRGB(rcToneMap(edgeEmission))*sampledColor.a;
+    haloColor=rcLinearToSRGB(rcToneMapBase(edgeEmission))*sampledColor.a;
     #endif
 #endif
 #ifdef SA_RENDERCRAFT_RIM_GLOW
@@ -12441,8 +12640,8 @@ void main() {
                 '#if SA_LIGHTFLOW_MRT_ENABLED == 1\n    for (int i = 0; i < uLightObjectCount; i++) {',
                 '#if RC_DYNAMIC_LIGHT_LOOP == 1\n    for (int i = 0; i < uLightObjectCount; i++) {'
             );
-            // Bloom/Creative Rim also queries light packet arrays for bevel
-            // reach. In WebGL1, a local alias (`lightIndex`) cannot index a
+            // Bloom/Creative Rim also projects the light packet onto bevels.
+            // In WebGL1, a local alias (`lightIndex`) cannot index a
             // uniform array even when the original loop variable can.
             if (!features.dynamicLightLoop && (pass === 'beauty' || pass === 'studio_bloom')) {
                 assembledFragment = specializeCompatibilityLightAccess(assembledFragment, features.lightSlots);
@@ -18395,10 +18594,9 @@ ${loops}
         getCompatibleMaterialOverridePresets(instanceOrId) {
             const compatible = {};
             const instance = this.getMaterialInstance(instanceOrId);
-            // The Rendercraft artist-facing menu intentionally has only two looks.
             // Keep older/experimental presets registered for saved content and API users.
             const orderedIds = instance && this.isRendercraftBaseMaterialId(instance.baseMaterialId)
-                ? ['rendercraft_characters', 'rendercraft_keyart_crisp', 'rendercraft_clean']
+                ? ['rendercraft_characters', 'rendercraft_keyart_calibrated', 'rendercraft_calibrated_edges', 'rendercraft_keyart_crisp', 'rendercraft_clean']
                 : Object.keys(MATERIAL_OVERRIDE_PRESETS);
             orderedIds.forEach(presetId => {
                 const preset = MATERIAL_OVERRIDE_PRESETS[presetId];
@@ -18618,6 +18816,9 @@ ${loops}
 
                      uniform bool SHADE;
                      uniform int LIGHTSIDE;
+                     uniform int saClassicKeyCount;
+                     varying vec3 vClassicKeyPosition;
+                     varying vec3 vClassicKeyNormal;
 
                      varying vec2 vUv;
                     varying vec2 vNormalizedFaceUv;
@@ -18653,6 +18854,10 @@ ${loops}
                         vAutoTile = autoTile;
                         vAutoTileBasis = autoTileBasis;
 
+                         if (saClassicKeyCount > 0) {
+                            vClassicKeyPosition = (modelMatrix * vec4(position, 1.0)).xyz;
+                            vClassicKeyNormal = (vec4(normalMatrix * normal, 0.0) * viewMatrix).xyz;
+                         }
                          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
                      }
                  `,
@@ -18662,6 +18867,14 @@ ${loops}
                      uniform sampler2D map;
                      uniform bool EMISSIVE;
                      uniform vec3 LIGHTCOLOR;
+                     uniform int saClassicKeyCount;
+                     uniform vec4 saClassicKeySource[4];
+                     uniform vec4 saClassicKeyColor[4];
+                     uniform vec4 saClassicKeyCone[4];
+                     uniform vec4 saClassicKeyShape[4];
+                     uniform vec4 saClassicKeyRim;
+                     varying vec3 vClassicKeyPosition;
+                     varying vec3 vClassicKeyNormal;
 
                      varying vec2 vUv;
                     varying vec2 vNormalizedFaceUv;
@@ -18671,6 +18884,68 @@ ${loops}
                     varying vec4 vAutoTileBasis;
                      varying float light;
                      varying float lift;
+
+                     vec3 saApplyClassicKeys(vec3 classicColor, vec3 albedo) {
+                        vec3 N = normalize(vClassicKeyNormal) * (gl_FrontFacing ? 1.0 : -1.0);
+                        vec3 tint = vec3(0.0), glow = vec3(0.0);
+                        vec4 band = vec4(0.0);
+                        vec3 U = vec3(0.0), V = vec3(0.0);
+                        if (saClassicKeyRim.x > 0.0 && min(vFaceSize.x, vFaceSize.y) > 0.0) {
+                            vec2 faceUv = clamp(vNormalizedFaceUv, 0.0, 1.0);
+                            vec2 dx = dFdx(vNormalizedFaceUv), dy = dFdy(vNormalizedFaceUv);
+                            vec2 pixel = abs(dx) + abs(dy);
+                            vec2 width = min(vec2(0.25), max(pixel, saClassicKeyRim.x / vFaceSize));
+                            vec2 softWidth = min(width, max(pixel, width * saClassicKeyRim.z));
+                            band = 1.0 - smoothstep(vec4(width - softWidth, width - softWidth),
+                                vec4(width, width) + 0.00001, vec4(faceUv, 1.0 - faceUv));
+                            float orientation = sign(dx.x * dy.y - dx.y * dy.x);
+                            vec3 px = dFdx(vClassicKeyPosition), py = dFdy(vClassicKeyPosition);
+                            vec3 u = (px * dy.y - py * dx.y) * orientation;
+                            vec3 v = (py * dx.x - px * dy.x) * orientation;
+                            U = u * inversesqrt(max(dot(u, u), 1e-20));
+                            V = v * inversesqrt(max(dot(v, v), 1e-20));
+                            band *= abs(orientation);
+                        }
+                        for (int i = 0; i < 4; i++) {
+                            if (i >= saClassicKeyCount) break;
+                            vec4 source = saClassicKeySource[i];
+                            vec4 key = saClassicKeyColor[i];
+                            vec3 L = source.xyz;
+                            float reach = 1.0;
+                            // A zero range encodes directional keys; negative is an unlimited point/spot.
+                            if (source.w != 0.0) {
+                                vec3 delta = source.xyz - vClassicKeyPosition;
+                                float distanceToKey = length(delta);
+                                L = distanceToKey > 0.0001 ? delta / distanceToKey : N;
+                                if (source.w > 0.0) {
+                                    float t = min(1.0, distanceToKey / source.w);
+                                    float cutoff = 1.0 - t * t * t * t;
+                                    reach = cutoff * cutoff;
+                                }
+                                vec4 cone = saClassicKeyCone[i];
+                                if (cone.w >= 0.0) reach *= smoothstep(cone.w,
+                                    max(cone.w + 0.0001, saClassicKeyShape[i].x), dot(-L, cone.xyz));
+                            }
+                            if (reach <= 0.0) continue;
+                            float facing = dot(N, L);
+                            float strength = key.a * reach;
+                            tint += key.rgb * (max(facing, 0.0) * strength);
+                            if (any(greaterThan(band, vec4(0.0)))) {
+                                vec2 along = vec2(dot(U, L), dot(V, L));
+                                vec4 edge = 0.5 * facing + 0.866 * vec4(-along, along);
+                                float threshold = saClassicKeyRim.w;
+                                vec4 lit = band * clamp(edge, 0.0, 1.0) *
+                                    smoothstep(vec4(threshold - 0.15), vec4(threshold + 0.15), edge);
+                                float rim = max(max(lit.x, lit.y), max(lit.z, lit.w));
+                                vec3 rimColor = mix(key.rgb, albedo, saClassicKeyShape[i].y);
+                                glow += rimColor * (rim * strength);
+                            }
+                        }
+                        vec3 influence = min(tint, vec3(1.0));
+                        float peak = max(max(influence.r, influence.g), influence.b);
+                        return classicColor * (1.0 - 0.18 * peak) + influence * (0.25 * albedo + 0.06)
+                            + min(glow * saClassicKeyRim.y, vec3(1.0));
+                     }
 
                      void main() {
                         vec2 materialUv = vUv;
@@ -18710,6 +18985,9 @@ ${loops}
                             gl_FragColor = vec4(lift + color.rgb * light_mix, 1.0);
                         }
 
+                        if (saClassicKeyCount > 0 && !EMISSIVE) {
+                            gl_FragColor.rgb = saApplyClassicKeys(gl_FragColor.rgb, color.rgb);
+                        }
                         if (lift > 0.2) {
                             gl_FragColor.rg *= vec2(0.6, 0.7);
                         }
@@ -18723,6 +19001,12 @@ ${loops}
                     "EMISSIVE": { type: "bool", value: false, expose: true },
                     "AUTO_TILE": { type: "bool", value: false, expose: true },
                     "TILING": { type: "vec2", value: new THREE.Vector2(1, 1), expose: true, min: 0.1, max: 10.0, step: 0.1 },
+                    saClassicKeyCount: { type: 'int', value: 0, expose: false },
+                    saClassicKeySource: { type: 'vec4[4]', value: Array(16).fill(0), expose: false },
+                    saClassicKeyColor: { type: 'vec4[4]', value: Array(16).fill(0), expose: false },
+                    saClassicKeyCone: { type: 'vec4[4]', value: Array(16).fill(0), expose: false },
+                    saClassicKeyShape: { type: 'vec4[4]', value: Array(16).fill(0), expose: false },
+                    saClassicKeyRim: { type: 'vec4', value: new THREE.Vector4(), expose: false },
                     "TEXTURE_SIZE": { type: "vec2", value: new THREE.Vector2(16, 16), expose: false }
                 }
             });
@@ -19099,6 +19383,8 @@ uniform int uSAEnvironmentEnabled;
 
 uniform float uExposure;
 uniform float uUseToneMapping;
+#define SA_NATIVE_CALIBRATED_LOOK 1
+uniform int uCalibratedLook;
 uniform float uLightWrap;
 uniform bool uFollowEnvironmentLighting;
 uniform float uCineShadowRolloff;
@@ -19242,8 +19528,21 @@ float G_Smith(float NdotV, float NdotL, float roughness) {
     return G_SchlickGGX(NdotV, roughness) * G_SchlickGGX(NdotL, roughness);
 }
 
+bool lfUsesCalibratedTrailers() {
+#ifdef SA_UNCALIBRATED_VIBRANT_PBR
+    return false;
+#else
+    // Keep custom tone curves unless explicitly forced; 4 was the local legacy selector.
+    return uCalibratedLook == 1 || (uCalibratedLook == 0 && (uUseToneMapping == 2.0 || uUseToneMapping == 4.0));
+#endif
+}
+
 float computeWrappedDiffuse(float NdotL) {
+#if defined(SA_NATIVE_CALIBRATED_LOOK) && !defined(SA_IMPORTED_CALIBRATED_LOOK)
+    float wrapAmount = lfUsesCalibratedTrailers() ? 0.08 : clamp(uLightWrap, 0.0, 1.0);
+#else
     float wrapAmount = clamp(uLightWrap, 0.0, 1.0);
+#endif
     float front = max(NdotL, 0.0);
     // Soften only the lit hemisphere. Behind the terminator, true SSS
     // supplies any transmitted light; diffuse must not flatten the shadow.
@@ -19304,13 +19603,38 @@ vec3 getLightRadiance(int lightIndex, float attenuation) {
         * attenuation;
 }
 
+// Author-calibrated Reinhard grade, applied in display-linear RGB before sRGB encoding.
+vec3 lfCalibratedTrailersGrade(vec3 c) {
+    const vec3 lumaWeights = vec3(.2126, .7152, .0722);
+    float luma = dot(c, lumaWeights);
+    float dark = 1.0 - smoothstep(.06, .55, luma);
+    float light = smoothstep(.35, 1.0, luma);
+    c = max(c + (-0.10468288157) * dark * .15 + (0.99682790428) * light * .18, vec3(0.0));
+    const float temperature = 0.45120090757;
+    const float tint = 0.01279682155;
+    c *= vec3(1.0 + .16 * temperature - .08 * tint, 1.0 + .12 * tint,
+              1.0 - .16 * temperature - .08 * tint);
+    c += vec3(0.08050498262);
+    c = max((c - vec3(.18)) * 1.45033527060 + vec3(.18), vec3(0.0));
+    float peak = max(c.r, max(c.g, c.b));
+    float chroma = peak - min(c.r, min(c.g, c.b));
+    float vibrance = clamp(1.0 + (-0.02130898952) * (1.0 - chroma / max(peak, .0001)), 0.0, 2.0);
+    c = mix(vec3(dot(c, lumaWeights)), c, 1.04857506162 * vibrance);
+    return clamp(pow(max(c, vec3(0.0)), vec3(1.0 / 0.69612635425)), 0.0, 1.0);
+}
+
 vec3 applyOutputMapping(vec3 color) {
     color = max(color, vec3(0.0));
 
-    if (uUseToneMapping > 2.5) {
+    if (lfUsesCalibratedTrailers()) {
+        vec3 exposed = color * 1.3658425781167625;
+        return lfCalibratedTrailersGrade(exposed / (vec3(1.0) + exposed));
+    }
+
+    if (uUseToneMapping > 2.5 && uUseToneMapping != 4.0) {
         return lfChromaFilmic(color * max(uExposure, 0.001));
     }
-    if (uUseToneMapping > 1.5 && uUseToneMapping < 2.5) {
+    if ((uUseToneMapping > 1.5 && uUseToneMapping < 2.5) || uUseToneMapping == 4.0) {
         // A peak-based shoulder preserves diffuse channel ratios. Only the
         // compressed HDR excess converges gradually toward display white.
         color *= max(uExposure, 0.001);
@@ -19970,6 +20294,10 @@ void main() {
     } else {
         ambientLight += minTrailerBounce * (1.0 - skyWeight);
     }
+    if (lfUsesCalibratedTrailers()) {
+        ambientLight = mix(lfSRGBToLinear(vec3(177.0, 120.0, 88.0) / 255.0),
+            lfSRGBToLinear(vec3(170.0, 189.0, 248.0) / 255.0), skyWeight) * 0.32;
+    }
 
     vec3 ambientDiffuse = ambientLight * baseColor * (1.0 - metallic) * ambientOcclusion;
     vec3 ambientSpecular = uSAEnvironmentReflectionEnabled
@@ -20195,6 +20523,10 @@ void main() {
                     // Output / artistic controls
                     "uExposure": { type: "float", value: 1.0, expose: true, min: 0.0, max: 5.0, step: 0.1, allow_higher: true, allow_lower: false },
                     "uUseToneMapping": { type: "float", value: 2.0, expose: true, min: 0.0, max: 3.0, step: 1.0, allow_higher: false, allow_lower: false },
+                    "uCalibratedLook": uniformInt(0, { min: 0, max: 2, step: 1, group: 'lighting', options: {
+                        0: 'shader_architect.enum.tone_cf_calibrated_auto', 1: 'shader_architect.enum.tone_cf_calibrated',
+                        2: 'shader_architect.enum.off',
+                    }}),
                     "uUseCineTrailerBounce": { type: "bool", value: false, expose: true, advanced: true },
                     "uCineShadowRolloff": { type: "float", value: 0.28, expose: true, min: 0.0, max: 1.0, step: 0.01, allow_higher: false, allow_lower: false },
                     "uLightWrap": { type: "float", value: 0.06, expose: true, min: 0.0, max: 1.0, step: 0.05, allow_higher: false, allow_lower: false },
@@ -20245,6 +20577,8 @@ void main() {
             setVibrantDefault('uSpecularIntensity', 0.9);
             setVibrantDefault('uAmbient', 0.16);
             setVibrantDefault('uUseToneMapping', 1.0);
+            vibrantVisualsUniforms.uCalibratedLook.expose = false;
+            vibrantVisualsUniforms.uCalibratedLook.max = 0;
             setVibrantDefault('uUseCineTrailerBounce', false);
             setVibrantDefault('uCineShadowRolloff', 0.0);
             vibrantVisualsUniforms.uCineShadowRolloff.expose = false;
@@ -20266,7 +20600,7 @@ void main() {
                 icon: 'lightflow:vibrant-visuals',
                 isCustom: false,
                 vertex: pbrMetallicRoughness.vertex,
-                fragment: pbrMetallicRoughness.fragment,
+                fragment: '#define SA_UNCALIBRATED_VIBRANT_PBR 1\n' + pbrMetallicRoughness.fragment,
                 uniforms: vibrantVisualsUniforms,
                 supportsScreenSpaceReflections: true,
                 enableShadows: true
@@ -21553,6 +21887,13 @@ void main() {
             if (lumaForgeUniforms.uToneMapping) {
                 lumaForgeUniforms.uToneMapping.max = 8;
             }
+            lumaForgeUniforms.uCalibratedLook = uniformInt(0, {
+                min: 0, max: 2, step: 1, group: 'lighting', options: {
+                    0: 'shader_architect.enum.tone_rc_calibrated_auto',
+                    1: 'shader_architect.enum.tone_rc_calibrated',
+                    2: 'shader_architect.enum.off'
+                }
+            });
             // One lighting response; geometry-specific author presets only change artistic controls.
             Object.entries(RENDERCRAFT_AUTHOR_PROFILES.characters).forEach(([key, value]) => {
                 if (!lumaForgeUniforms[key]) return;
@@ -28301,7 +28642,7 @@ void main() {
             return faces;
         },
 
-        bakeTerrainConnectedClip(meshes) {
+        bakeTerrainConnectedClip(meshes, layerByMesh) {
             // This cache belongs to source geometry, never a preview/project atlas.
             // All sections form one dependency set: a changed neighbor invalidates
             // coverage on both sides of a section boundary.
@@ -28309,7 +28650,7 @@ void main() {
             const signature = meshes.map(mesh => {
                 mesh.updateWorldMatrix(true, false);
                 return [mesh.geometry.uuid, ['position','normal','uv','bedrockTileUv'].map(name => this.getJoinAttributeSignature(mesh.geometry.getAttribute(name))),
-                    this.getJoinAttributeSignature(mesh.geometry.index), mesh.matrixWorld.toArray(),
+                    this.getJoinAttributeSignature(mesh.geometry.index), mesh.matrixWorld.toArray(), layerByMesh?.get(mesh),
                     mesh.geometry.userData.saLogicalFaceRanges?.map(range => [range.start,range.count,range.cursors,range.materialIndex,range.noTextureRepeat]), mesh.geometry.groups];
             });
             const key = JSON.stringify(signature), first = meshes[0]?.geometry;
@@ -28330,7 +28671,7 @@ void main() {
                     const mesh = new THREE.Mesh(geometry, {uniforms:{SA_BEVEL_JOIN_MASK:{value:null}}});
                     mesh.matrixAutoUpdate = false;
                     mesh.matrix.copy(source.matrixWorld); mesh.updateMatrixWorld(true);
-                    const element = {mesh, uuid:source.uuid, sa_connected_clip_domain:'terrain-bake'};
+                    const element = {mesh, uuid:source.uuid, sa_connected_clip_domain:layerByMesh?.get(source) || 'terrain-bake'};
                     elements.push(element); originals.set(mesh,source.geometry);
                     ShaderEngine.addUvAspectRatioAttribute(geometry, element, 0);
                 }
@@ -35817,7 +36158,7 @@ void main() {
             if (!externalSharedFrameRequested && !this.needsCoordinatedFrame(preview)) {
                 const frameBefore = preview.renderer?.info?.render?.frame;
                 const callsBefore = preview.renderer?.info?.render?.calls;
-                const result = originalRender.apply(preview, args);
+                const result = this.renderPreviewBeauty(preview, () => originalRender.apply(preview, args), options);
                 if (managedFirstDraw) {
                     const frameAfter = preview.renderer?.info?.render?.frame;
                     managedFirstDraw.pipelineCompleted = (Number.isFinite(frameBefore) &&
@@ -35897,7 +36238,7 @@ void main() {
                                     'pipeline.host_original_render',
                                     () => ShaderEngine.measureFirstPreviewDrawSubmissions(
                                         preview.renderer,
-                                        () => originalRender.apply(preview, args),
+                                        () => this.renderPreviewBeauty(preview, () => originalRender.apply(preview, args), options),
                                         preview,
                                         originalRender
                                     )
@@ -35929,7 +36270,7 @@ void main() {
                         ScreenAccessManager.renderWithFrameLockedCapture(
                             preview,
                             screenAccessMaterials,
-                            () => preview.renderer.render(Canvas.scene, preview.camera)
+                            () => this.renderPreviewBeauty(preview, () => preview.renderer.render(Canvas.scene, preview.camera), options)
                         )
                     ));
                 };
@@ -36017,6 +36358,25 @@ void main() {
                 if (this.renderingPreview === preview) this.renderingPreview = null;
                 if (profilerState) LightflowFrameProfiler.endFrame(preview);
                 ShaderEngine.completeVisibleFrameWarmupAudit?.(warmupCoverageAudit, preview);
+            }
+        },
+
+        renderPreviewBeauty(preview, draw, options) {
+            if (options.external || !ShaderEngine.classicKeyPreviewEnabled) return draw();
+            const frame = ShaderEngine.beginClassicKeyPreview(preview);
+            if (!frame) return draw();
+            const previous = ShaderEngine.classicKeyPreviewFrame;
+            ShaderEngine.classicKeyPreviewFrame = frame;
+            try {
+                return draw();
+            } finally {
+                ShaderEngine.classicKeyPreviewFrame = previous;
+                for (const material of frame.touched) {
+                    const count = material.uniforms?.saClassicKeyCount;
+                    if (count) count.value = 0;
+                    material.uniformsNeedUpdate = true;
+                }
+                if (frame.ownsArtKeyFrame) frame.artKeys.endFrame(frame.previousArtKeyFrame);
             }
         },
 
@@ -37089,6 +37449,146 @@ void main() {
             this.refreshWorldLighting('world_panel_change');
         },
 
+        canPreviewClassicKeys() {
+            const viewMode = this.getActiveViewMode();
+            return (viewMode === 'textured' && !this.isNativeTexturedPreviewEnabled()) ||
+                (viewMode === 'lightflow' && this.globalRenderMode === 'classic');
+        },
+
+        beginClassicKeyPreview(preview) {
+            if (!this.classicKeyPreviewEnabled || !this.canPreviewClassicKeys() || preview.offscreen ||
+                preview.sa_studio_render_active || window.LightManagerStudioRenderSession ||
+                window.LightflowCinematicFrameContext || !preview.canvas?.isConnected) return null;
+
+            const lights = [];
+            const scratch = this.lightUniformScratch;
+            for (let index = 0; index < (scratch?.effectiveLightCount || 0); index++) {
+                const power = scratch.intArray[index] * scratch.keyWeightArray[index];
+                if (!scratch.classicKeySlots?.[index] || power <= 0.00001) continue;
+                const type = scratch.lightTypeArray[index];
+                lights.push({
+                    vector: type === 1 ? scratch.dirArray[index].clone().negate() : scratch.posArray[index],
+                    range: type === 1 ? 0 : (scratch.distanceArray[index] || -1),
+                    color: scratch.colArray[index], power,
+                    axis: scratch.dirArray[index], outer: type === 2 ? scratch.outerCosArray[index] : -1,
+                    inner: scratch.innerCosArray[index], textureMix: 0
+                });
+            }
+            const artKeys = window.LightManagerArtKeys;
+            const hasArtKeys = !!artKeys?.active().length;
+            if (!lights.length && !hasArtKeys) return null;
+
+            const presets = MaterialManager.materials;
+            const preset = presets[this.globalRenderMode];
+            const uniforms = (preset?.uniforms?.BEVEL_GLOW_ENABLED ? preset : presets.cinematic_craft)?.uniforms;
+            const value = name => uniforms?.[name]?.value;
+            const matchRelief = value('BEVEL_MATCH_RELIEF_WIDTH');
+            const bevelWidth = matchRelief ? value('TEXTURE_RELIEF_WIDTH') * value('BEVEL_RELIEF_WIDTH_RATIO') : value('BEVEL_WIDTH');
+            const glowWidth = matchRelief ? bevelWidth * value('BEVEL_GLOW_WIDTH_RATIO') : value('BEVEL_GLOW_WIDTH');
+            const width = value('BEVEL_ENABLED') && value('BEVEL_GLOW_ENABLED') && bevelWidth > 0
+                ? (matchRelief || value('BEVEL_GLOW_ALLOW_OVERFLOW') ? glowWidth : Math.min(bevelWidth, glowWidth)) : 0;
+            const syncRim = value('BEVEL_GLOW_SYNC_TO_PROMO_RIM') && value('BEVEL_GLOW_MODE') !== 1 && value('PROMO_RIM_COLOR_MODE') !== 3;
+            const intensity = value(syncRim ? 'PROMO_RIM_INTENSITY' : 'BEVEL_GLOW_INTENSITY') || 0;
+            const frame = {
+                renderer: preview.renderer, camera: preview.camera, lights,
+                artKeys: hasArtKeys ? artKeys : null, draws: new WeakMap(), touched: new Set(),
+                rim: new THREE.Vector4(intensity > 0 ? Math.max(0, width) : 0, intensity * 2.5,
+                    Math.max(0, value('BEVEL_GLOW_SOFTNESS') || 0),
+                    value('BEVEL_GLOW_REQUIRE_LIGHT_FACING') ? (value('BEVEL_GLOW_FACE_THRESHOLD') || 0) : -2),
+                commonPacket: this.packClassicPreviewKeys(lights)
+            };
+            // The coordinated viewport already owns the Art Key frame. The
+            // native host path can also run independently of that coordinator.
+            if (frame.artKeys && !artKeys.frameState) {
+                frame.ownsArtKeyFrame = true;
+                frame.previousArtKeyFrame = artKeys.beginFrame();
+            }
+            return frame;
+        },
+
+        packClassicPreviewKeys(lights) {
+            const count = Math.min(4, lights.length);
+            const source = new Float32Array(16), color = new Float32Array(16);
+            const cone = new Float32Array(16), shape = new Float32Array(16);
+            for (let index = 0; index < count; index++) {
+                const {vector, range, color: rgb, power, axis, outer, inner, textureMix} = lights[index];
+                const offset = 4 * index;
+                vector.toArray(source, offset);
+                source[offset + 3] = range;
+                rgb.toArray(color, offset);
+                color[offset + 3] = power / (1 + power);
+                axis?.toArray(cone, offset);
+                cone[offset + 3] = outer;
+                shape[offset] = inner;
+                shape[offset + 1] = textureMix;
+            }
+            return {count, source, color, cone, shape};
+        },
+
+        getClassicPreviewKeysForDraw(frame, mesh) {
+            if (!frame.artKeys && frame.lights.length <= 4) return frame.commonPacket;
+            const cached = frame.draws.get(mesh);
+            if (cached) return cached;
+            const resolved = frame.artKeys?.resolve(mesh) || [];
+            if (!resolved.length && frame.lights.length <= 4) {
+                frame.draws.set(mesh, frame.commonPacket);
+                return frame.commonPacket;
+            }
+
+            const candidates = frame.lights.slice();
+            for (const {element, vector, weight, coverage} of resolved) {
+                const range = element.art_mode === 'direction' ? 0 : Number(element.art_radius) || 0;
+                const power = weight * coverage * (Number(element.render_intensity ?? element.intensity) || 0);
+                if (power <= 0.00001 || (range <= 0 && element.art_mode !== 'direction')) continue;
+                const rgb = new THREE.Vector3().fromArray(element.render_color || element.color || [255, 255, 255]).divideScalar(255);
+                const textureMix = element.art_glow_color_source === 'texture' ? 1 : element.art_glow_color_source === 'mix'
+                    ? THREE.MathUtils.clamp((Number(element.art_glow_texture_mix ?? 50) || 0) / 100, 0, 1) : 0;
+                candidates.push({vector, range, color: rgb, power, outer: -1, inner: 0, textureMix});
+            }
+            if (candidates.length > 4) {
+                // Rank by the strongest possible reach of each source over the
+                // draw's bounds. Use the entire merged/instanced draw's bounds.
+                const bounded = mesh.isInstancedMesh ? mesh.userData?.saAggregateInstanceBounds : mesh.geometry;
+                if (bounded?.isBufferGeometry && !bounded.boundingSphere) bounded.computeBoundingSphere();
+                const sphere = bounded instanceof THREE.Sphere ? bounded : bounded?.boundingSphere;
+                const bounds = sphere && new THREE.Sphere().copy(sphere).applyMatrix4(mesh.matrixWorld);
+                const ranked = [];
+                for (const light of candidates) {
+                    const distance = bounds ? Math.max(0, bounds.center.distanceTo(light.vector) - bounds.radius) : 0;
+                    const reach = light.range > 0 ? (1 - Math.min(1, distance / light.range) ** 4) ** 2 : 1;
+                    if (reach > 0) ranked.push({light, score: light.power * reach});
+                }
+                ranked.sort((a, b) => b.score - a.score);
+                candidates.length = 0;
+                for (const {light} of ranked.slice(0, 4)) candidates.push(light);
+            }
+            const packet = this.packClassicPreviewKeys(candidates);
+            frame.draws.set(mesh, packet);
+            return packet;
+        },
+
+        syncClassicKeyPreview(mesh, renderer, camera, material) {
+            const uniforms = material.uniforms;
+            const count = uniforms.saClassicKeyCount;
+            const frame = this.classicKeyPreviewFrame;
+            const packet = frame && frame.renderer === renderer && frame.camera === camera && !uniforms.EMISSIVE?.value
+                ? this.getClassicPreviewKeysForDraw(frame, mesh) : null;
+            if (packet?.count) {
+                const samePacket = count.value === packet.count && uniforms.saClassicKeySource.value === packet.source;
+                count.value = packet.count;
+                uniforms.saClassicKeySource.value = packet.source;
+                uniforms.saClassicKeyColor.value = packet.color;
+                uniforms.saClassicKeyCone.value = packet.cone;
+                uniforms.saClassicKeyShape.value = packet.shape;
+                uniforms.saClassicKeyRim.value = frame.rim;
+                frame.touched.add(material);
+                if (!samePacket) material.uniformsNeedUpdate = true;
+            } else if (count.value) {
+                count.value = 0;
+                material.uniformsNeedUpdate = true;
+            }
+        },
+
         ensurePerDrawUniformSync(mesh) {
             if (!mesh) return;
             mesh.userData = mesh.userData || {};
@@ -37147,6 +37647,9 @@ void main() {
             mesh.onBeforeRender = function shaderArchitectPerDrawUniformSync(renderer, scene, camera, geometry, material, group) {
                 if (typeof previous === 'function') {
                     previous.call(this, renderer, scene, camera, geometry, material, group);
+                }
+                if (material?.uniforms?.saClassicKeyCount) {
+                    ShaderEngine.syncClassicKeyPreview(this, renderer, camera, material);
                 }
                 ShaderEngine.syncRenderBatchHighlights(this);
                 const rendererFrame = Number(renderer?.info?.render?.frame);
@@ -37690,7 +38193,7 @@ void main() {
             const leftUniforms = left.uniforms || {};
             const rightUniforms = right.uniforms || {};
             const rendererManagedUniform = key => (
-                key === 'uWorldNormalMatrix' ||
+                key === 'uWorldNormalMatrix' || key.startsWith('saClassicKey') ||
                 /^(ambientLightColor|lightProbe|directional|spot|point|hemisphere|rectArea|ltc_)/.test(key)
             );
             const leftKeys = Object.keys(leftUniforms).filter(key => !rendererManagedUniform(key)).sort();
@@ -41186,8 +41689,29 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
 
         getViewModeMaterialPolicy(viewMode = this.getActiveViewMode()) {
             if (viewMode === 'lightflow') return 'lightflow';
-            if (viewMode === 'textured') return 'classic';
+            if (viewMode === 'textured') return this.isNativeTexturedPreviewEnabled() ? 'native' : 'classic';
             return 'native';
+        },
+
+        isNativeTexturedPreviewEnabled() {
+            return typeof Project !== 'undefined' && !!Project &&
+                this.nativeTexturedPreviewProjects?.has(Project) === true;
+        },
+
+        setNativeTexturedPreview(enabled) {
+            if (this.isUnloading || typeof Project === 'undefined' || !Project ||
+                this.getActiveViewMode() !== 'textured' ||
+                this.isNativeTexturedPreviewEnabled() === enabled) return false;
+            const states = this.nativeTexturedPreviewProjects ||= new WeakSet();
+            if (enabled) states.add(Project);
+            else states.delete(Project);
+            // The host mode string stays Textured. Force a real handoff, then
+            // notify linked models through the same event as a mode change.
+            this.lastHandledViewMode = null;
+            Blockbench.dispatchEvent('change_view_mode', { view_mode: 'textured' });
+            if (enabled) Canvas.updateAllFaces?.();
+            this.requestPreviewRender({cause: 'native_textured_preview'});
+            return true;
         },
 
         getNativePreviewLightAuthoredVisibility(light, fallback = true) {
@@ -44969,7 +45493,7 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                 banner.setAttribute('aria-live', 'polite');
                 // This is an informational layer over one canvas only. It must
                 // never steal orbit, selection, keyboard or context-menu input.
-                banner.style.cssText = 'position:fixed;z-index:19;pointer-events:none;transform:translateX(-50%);max-width:min(390px,calc(100vw - 24px));padding:7px 10px;border-radius:8px;background:var(--color-back);color:var(--color-text);font-size:12px;font-weight:600;line-height:1.3;';
+                banner.style.cssText = 'position:fixed;z-index:19;pointer-events:none;transform:translateX(-50%);max-width:min(390px,calc(100vw - 24px));padding:7px 10px;border-radius:8px;background:var(--color-back);color:var(--color-text);font-size:12px;font-weight:600;line-height:1.3;box-sizing:border-box;';
                 const activity = window.LightManagerUI?.progress?.loadingIndicatorHTML?.();
                 if (activity) {
                     banner.insertAdjacentHTML('afterbegin', activity);
@@ -44995,15 +45519,26 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
             const count = unitTotal > 0
                 ? `${tl('shader_architect.warmup.counter')}: ${unitCompleted}/${unitTotal}`
                 : '';
-            banner.querySelector('.sa-warmup-feedback-text').textContent = session.failure
+            const displayText = session.failure
                 ? message
                 : `${message}\n${[count, `${elapsedSeconds} s`].filter(Boolean).join(' · ')}`;
-            banner.setAttribute('data-state', session.failure ? 'failed' : 'busy');
-            banner.style.setProperty?.('--sa-warmup-progress', `${progress}%`);
-            banner.style.left = `${Math.round(rect.left + rect.width / 2)}px`;
-            banner.style.top = `${Math.max(8, Math.round(rect.top + 10))}px`;
-            banner.style.boxSizing = 'border-box';
-            banner.style.maxWidth = `${Math.max(1, Math.min(390, rect.width - 20))}px`;
+            // Repeated scheduler updates can describe exactly the same state.
+            // Keep the live region and styles untouched unless their values change.
+            const messageNode = banner.querySelector('.sa-warmup-feedback-text');
+            if (messageNode && messageNode.textContent !== displayText) messageNode.textContent = displayText;
+            const state = session.failure ? 'failed' : 'busy';
+            if (banner.getAttribute('data-state') !== state) banner.setAttribute('data-state', state);
+            const style = banner.style;
+            const progressValue = `${progress}%`;
+            if (style.getPropertyValue('--sa-warmup-progress') !== progressValue) {
+                style.setProperty('--sa-warmup-progress', progressValue);
+            }
+            const left = `${Math.round(rect.left + rect.width / 2)}px`;
+            const top = `${Math.max(8, Math.round(rect.top + 10))}px`;
+            const maxWidth = `${Math.max(1, Math.min(390, rect.width - 20))}px`;
+            if (style.left !== left) style.left = left;
+            if (style.top !== top) style.top = top;
+            if (style.maxWidth !== maxWidth) style.maxWidth = maxWidth;
         },
 
         updateShaderWarmupProgressDialog(options = {}) {
@@ -53211,14 +53746,12 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                     : null);
             const normalTexture = this.getTextureFromGroupByPBRChannel(textureGroup, 'normal');
             const heightTexture = this.getTextureFromGroupByPBRChannel(textureGroup, 'height');
-            const merTexture = this.getTextureFromGroupByPBRChannel(textureGroup, ['mer', 'mer_subsurface']);
+            const rgbMerTexture = this.getTextureFromGroupByPBRChannel(textureGroup, 'mer');
+            const subsurfaceTexture = this.getTextureFromGroupByPBRChannel(textureGroup, 'mer_subsurface');
+            const merTexture = rgbMerTexture || subsurfaceTexture;
             const emissiveTexture = this.getTextureFromGroupByPBRChannel(textureGroup, ['emissive', 'emission', 'emit']);
             const materialConfig = textureGroup.material_config || {};
             const merChannel = String((merTexture && merTexture.pbr_channel) || '').toLowerCase();
-            const useSubsurfaceAlpha = !!(
-                merTexture &&
-                (merChannel === 'mer_subsurface' || materialConfig.subsurface_enabled === true)
-            );
 
             const colorValue = Array.isArray(materialConfig.color_value)
                 ? materialConfig.color_value
@@ -53230,7 +53763,14 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
             const baseColorMap = this.getBlockbenchTextureMap(colorTexture);
             const normalMap = this.getBlockbenchTextureMap(normalTexture);
             const heightMap = this.getBlockbenchTextureMap(heightTexture);
-            const merMap = this.getBlockbenchTextureMap(merTexture);
+            const rgbMerMap = this.getBlockbenchTextureMap(merTexture);
+            // An editable Terrain bake can store opaque MER and S separately.
+            // A material with only mer_subsurface still uses the native RGBA convention.
+            const splitMap = rgbMerTexture && subsurfaceTexture
+                ? terrainSplitMerMap(rgbMerMap, this.getBlockbenchTextureMap(subsurfaceTexture)) : null;
+            const merMap = splitMap || rgbMerMap;
+            const useSubsurfaceAlpha = !!(splitMap || (merTexture &&
+                (merChannel === 'mer_subsurface' || materialConfig.subsurface_enabled === true)));
             const emissiveMap = this.getBlockbenchTextureMap(emissiveTexture);
             const whiteFallback = fallbackTexture || this.getFallbackTexture();
             const transparentFallback = this.getTransparentFallbackTexture();
@@ -53352,7 +53892,24 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
             const terrain = cube?.mesh?.userData?.bedrockStructurePrebatched === true;
             const blockbenchTexture = terrain ? null : getBlockbenchTextureForElement(cube, faceName, sourceMaterial);
             const layered = !terrain && !sourceMaterial?.sa_source_blockbench_texture && this.isBlockbenchLayeredTextureModeActive();
-            const nativePBR = layered
+            const packedMer = terrain && sourceMaterial?.bedrockPackedMer;
+            const nativePBR = packedMer?.map ? {
+                enabled: true,
+                baseColorMap: this.getTextureFromMaterial(sourceMaterial) || fallbackTexture,
+                baseColor: new THREE.Vector3(1, 1, 1),
+                baseAlpha: sourceMaterial.opacity ?? 1,
+                merMap: packedMer.map,
+                metallic: 1,
+                roughness: 1,
+                emissiveStrength: 1,
+                normalYSign: -1,
+                useMERMap: true,
+                useEmissiveMap: false,
+                useNormalMap: false,
+                useHeightMap: false,
+                useSubsurfaceAlpha: packedMer.subsurface === true,
+                subsurface: packedMer.subsurface === true ? 1 : 0,
+            } : layered
                 ? null
                 : this.getNativePBRSourceState(blockbenchTexture, fallbackTexture);
 
@@ -56009,6 +56566,9 @@ ${stochasticAlpha
                 targetMaterial.sa_source_render_mode = sourceState.renderMode || 'default';
                 targetMaterial.sa_texture_render_mode = sourceState.textureRenderMode || sourceState.renderMode || 'default';
                 targetMaterial.sa_source_blockbench_texture = sourceMaterial?.sa_source_blockbench_texture || null;
+                if (mesh.userData.bedrockStructurePrebatched === true) {
+                    targetMaterial.bedrockPackedMer = sourceMaterial?.bedrockPackedMer || null;
+                }
                 targetMaterial.sa_linked_uv_size = sourceMaterial?.sa_linked_uv_size || null;
                 targetMaterial.sa_alpha_mode = sourceState.alphaMode || LightflowAlphaMode.OPAQUE;
                 targetMaterial.sa_source_texture_uuid = sourceState.blockbenchTexture && sourceState.blockbenchTexture.uuid
@@ -56153,13 +56713,24 @@ ${stochasticAlpha
 
             const slotShaders = [];
             const sourceStates = [];
+            // Classic has no PBR inputs. Promote the Terrain slots with pack
+            // maps, including native texture groups created by editable bake.
+            const terrainClassicPbr = viewMode === 'lightflow' && shader.id === 'classic'
+                && (mesh.userData.bedrockStructurePrebatched === true || cube.mcstructure_baked_mesh === true)
+                ? MaterialManager.materials.pbr_metallic_roughness : null;
             const getShaderForMaterialSlot = (materialIndex) => {
                 if (slotShaders[materialIndex]) return slotShaders[materialIndex];
 
                 const faceName = isCubeElement ? MATERIAL_SLOT_FACE_ORDER[materialIndex] : null;
+                const sourceSlot = sourceSlots[materialIndex];
+                const terrainHasPbr = terrainClassicPbr && (sourceSlot?.bedrockPackedMer?.map ||
+                    cube.mcstructure_baked_mesh === true && this.getMaterialTextureGroup(
+                        getBlockbenchTextureForElement(cube, faceName, sourceSlot)
+                    ));
+                const terrainShader = terrainHasPbr ? terrainClassicPbr : shader;
                 const slotShader = linkedSlotShaders?.[materialIndex] || (faceName && this.shouldResolveMaterialOverrides(viewMode)
                     ? MaterialManager.resolveCubeFaceMaterial(cube, faceName, shader)
-                    : shader);
+                    : terrainShader);
 
                 slotShaders[materialIndex] = (options.ignoreViewMode
                     ? MaterialManager.getRenderMaterial(slotShader)
@@ -57509,6 +58080,7 @@ ${stochasticAlpha
 
             const MAX_LIGHTS = 16;
             const scratch = this.getLightUniformScratch(MAX_LIGHTS);
+            const classicKeySlots = scratch.classicKeySlots ||= Array(MAX_LIGHTS).fill(false);
             const {
                 posArray, dirArray, colArray, linearColorArray, intArray, distanceArray,
                 coneAngleArray, penumbraArray, outerCosArray, innerCosArray,
@@ -57676,6 +58248,12 @@ ${stochasticAlpha
                     : Number(element.intensity) || 0;
                 scratch.keyWeightArray[activeLightCount] = element.key_light_enabled === false ? 0
                     : Math.max(0, Math.min(100, Number.isFinite(Number(element.key_light_weight)) ? Number(element.key_light_weight) : 1));
+                let classicKey = element !== environmentLight &&
+                    activeIntensity > 0 && scratch.keyWeightArray[activeLightCount] > 0;
+                for (let node = element.parent; classicKey && node && node !== 'root'; node = node.parent) {
+                    classicKey = node.visibility !== false;
+                }
+                classicKeySlots[activeLightCount] = classicKey;
 
                 // Keep zero-intensity lights in their historical slots. They
                 // contribute no shading (the fragment loops reject them), but
@@ -61438,11 +62016,22 @@ ${stochasticAlpha
             roughness: {map: 'mer', index: 2, name: shaderArchitectInlineText('shader_architect.inline.roughness_b'), icon: 'grain', fill: [0,0,128]},
             mer: {map: 'mer', name: 'MER · RGB', icon: 'texture', fill: [0,0,128]}
         };
-        let channel = 'color', maskedTexture = '', chosenTexture = '', maskedStroke = '', savedColor = null, frame = null, disposed = false;
+        let channel = 'color', maskedTexture = '', chosenTexture = '', maskedStroke = '', savedColor = null, isolatedColor = null, frame = null, disposed = false;
         const groupOf = texture => {const group = texture?.getGroup?.(); return group?.is_material ? group : null;};
         const mapIn = (group, key) => group?.getTextures().find(texture => texture.pbr_channel === key);
         const baseTexture = () => Texture.selected || Texture.getDefault();
         const restoreColor = () => {if (savedColor !== null) {ColorPanel.set(savedColor); savedColor = null;}};
+        const syncChannelColor = () => {
+            if (maskedTexture && Texture.selected?.uuid !== maskedTexture) {
+                maskedTexture = ''; isolatedColor = null; restoreColor();
+            }
+            if (!maskedTexture) return;
+            if (!Modes?.paint && savedColor !== null) {
+                isolatedColor = ColorPanel.get(); restoreColor();
+            } else if (Modes?.paint && savedColor === null) {
+                savedColor = ColorPanel.get(); ColorPanel.set(isolatedColor ?? '#808080');
+            }
+        };
         const ensureMap = key => {
             const base = baseTexture(); if (!base) return null;
             const definition = definitions[key], existingGroup = groupOf(base);
@@ -61472,7 +62061,7 @@ ${stochasticAlpha
             const texture = ensureMap(key); if (!texture) return;
             restoreColor(); channel = key; chosenTexture = texture.uuid; maskedTexture = Number.isInteger(definitions[key].index) ? texture.uuid : '';
             texture.select(); UVEditor.vue.updateTexture();
-            if (maskedTexture) {savedColor = ColorPanel.get(); ColorPanel.set('#808080');}
+            isolatedColor = null; syncChannelColor();
             form.setValues({channel}); schedule();
         };
         const form = new InputForm(LightManagerUI.prepareForm({
@@ -61498,13 +62087,13 @@ ${stochasticAlpha
             frame = null; if (disposed) return;
             root.hidden = !window.Project || !Modes?.paint || !Texture.selected;
             const texture = Texture.selected, group = groupOf(texture);
-            if (maskedTexture && texture?.uuid !== maskedTexture) {maskedTexture = ''; restoreColor();}
+            syncChannelColor();
             if (group && !maskedTexture) {
                 const next = Object.keys(definitions).find(key => definitions[key].map === texture.pbr_channel && !Number.isInteger(definitions[key].index)) || 'color';
                 if (channel !== next) {channel = next; form.setValues({channel});}
             }
             form.update();
-            if (maskedTexture && !form.form_data.value.bar.contains(document.activeElement)) {
+            if (Modes?.paint && maskedTexture && !form.form_data.value.bar.contains(document.activeElement)) {
                 const color = tinycolor(ColorPanel.get()).toRgb(), index = definitions[channel]?.index;
                 if (Number.isInteger(index)) form.form_data.value.setValue(Math.round([color.r,color.g,color.b][index]/2.55),false);
             }
@@ -61587,10 +62176,12 @@ ${stochasticAlpha
         Painter.stopPaintTool = stop;
         const textureSelection = Blockbench.on('select_texture', () => {uv?.updateTexture(); schedule();});
         const unwatchColor = ColorPanel.panel?.vue?.$watch?.('main_color',schedule);
-        const listeners = ['add_texture','remove_texture','select_mode','select_project','select_tool','undo','redo','update_interface'].map(event => Blockbench.on(event,schedule));
+        const listeners = ['add_texture','remove_texture','select_project','select_tool','undo','redo','update_interface'].map(event => Blockbench.on(event,schedule));
+        listeners.push(Blockbench.on('select_mode', () => {syncChannelColor(); schedule();}));
         const style = Blockbench.addCSS(`
             .lightflow-pbr-workflow { flex:0 0 auto; min-width:0; padding:3px 6px 5px; border-bottom:1px solid var(--color-border); }
             .lightflow-pbr-workflow[hidden] { display:none; }
+            #left_bar:has(.lightflow-pbr-workflow:not([hidden])) { overflow-y:auto; overflow-x:hidden; }
             .lightflow-pbr-workflow .form { display:flex; flex-wrap:wrap; align-items:center; gap:4px 6px; padding:0!important; margin:0!important; overflow:visible!important; }
             .lightflow-pbr-workflow .dialog_bar { margin:0!important; padding:0!important; min-width:0; }
             .lightflow-pbr-workflow .form_bar_channel { flex:1 1 120px; }
@@ -62338,6 +62929,40 @@ ${stochasticAlpha
             MenuBar.addAction(openStudioAction, 'view');
             deletables.push(openStudioAction);
             registerViewportGamma();
+
+            const classicKeyPreviewAction = new Toggle('sa_classic_key_preview', {
+                name: tl('shader_architect.key_preview'),
+                description: tl('shader_architect.key_preview.desc'),
+                icon: 'lightflow:key-light-rim',
+                category: 'view',
+                condition: () => ShaderEngine.canPreviewClassicKeys(),
+                value: false,
+                onChange(value) {
+                    ShaderEngine.classicKeyPreviewEnabled = value;
+                    ShaderEngine.requestPreviewRender({cause: 'classic_key_preview'});
+                }
+            });
+            const viewModeIndex = MenuBar.menus.view?.structure.findIndex(item => (item?.id || item) === 'view_mode') ?? -1;
+            MenuBar.addAction(classicKeyPreviewAction, viewModeIndex < 0 ? 'view' : `view.${viewModeIndex + 1}`);
+            deletables.push(classicKeyPreviewAction);
+
+            for (const enabled of [true, false]) {
+                const label = enabled ? 'on' : 'off';
+                const nativeTexturedPreviewAction = new Action(`sa_native_textured_preview_${label}`, {
+                    name: tl('shader_architect.native_textured_preview.' + label),
+                    description: tl('shader_architect.native_textured_preview.desc'),
+                    icon: enabled ? 'layers_clear' : 'layers',
+                    category: 'view',
+                    condition: () => {
+                        if (typeof Project === 'undefined' || !Project ||
+                            ShaderEngine.getActiveViewMode() !== 'textured') return false;
+                        return ShaderEngine.isNativeTexturedPreviewEnabled() !== enabled;
+                    },
+                    click() { ShaderEngine.setNativeTexturedPreview(enabled); }
+                });
+                MenuBar.addAction(nativeTexturedPreviewAction, 'view');
+                deletables.push(nativeTexturedPreviewAction);
+            }
 
             const openPerformanceAction = new Action('sa_open_performance', {
                 name: tl('shader_architect.menu.performance'),
@@ -65487,6 +66112,7 @@ ${stochasticAlpha
         },
 
         onunload() {
+            for (const dispose of terrainSplitMerDisposers) dispose();
             shaderArchitectRuntimeLoaded = false;
             if (materialOverrideMenu && Menu.open === materialOverrideMenu) materialOverrideMenu.hide();
             materialOverrideMenu = null;
@@ -65567,6 +66193,11 @@ ${stochasticAlpha
             alphaProfileCanvas = null;
             alphaProfileContext = null;
             restorePublishedWindowBindings();
+
+            // Reapply the current native Brightness and Shading after releasing
+            // Lightflow materials, view mode and listeners. Restoring visibility
+            // alone leaves the native lights/material uniforms potentially stale.
+            window.Canvas?.updateShading?.();
 
             styleEl = undefined;
             renderModeSelector = undefined;

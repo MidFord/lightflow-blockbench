@@ -391,6 +391,9 @@ function installLightflowAnimationJSON() {
 // LIGHTFLOW_ANIMATION_JSON_END
 
 // LIGHTFLOW_MENU_ORGANIZER_START
+const LIGHTFLOW_SCENE_CREATION_ACTIONS = ['add_lightflow_volume', 'add_lightflow_god_ray', 'lightflow_particle_create',
+    'lightflow_scene_link_add', 'studio_render_scene_text'];
+
 function createLightflowMenuOrganizer({menuBar, items, checkCondition = () => true, text = value => value}) {
     const owners = new Set(['lightflow_hub','light_manager','shader_architect','lightflow_environment','lightflow_atmosphere','studio_render','lightflow_scene_links','lightflow_cinematic','perspective_matcher','visual_shader_graph','bedrock_structure_studio','lightflow_test_lab','lightflow_ui_lab','lightflow_ui_diagnostics']);
     // Only primary menu placements are routed. Context menus, toolbars, native
@@ -403,7 +406,7 @@ function createLightflowMenuOrganizer({menuBar, items, checkCondition = () => tr
         ...direct('view', ['studio_render_toggle_frame','studio_render_camera_presets','lightflow_cinematic_record_frame','lightflow_cinematic_workspace','toggle_light_area_gizmos','lightflow_workspace_settings']),
         {host:'view',parent:'',node:group('lf_view_camera','light_manager.menu.perspective_matching','perspective',['perspective_matcher_toggle','perspective_matcher_apply','perspective_matcher_reset','perspective_matcher_restore'])},
         {host:'view',parent:'',node:group('lf_view_terrain','light_manager.menu.terrain_preview','view_in_ar',['bedrock_structure_frame','bedrock_structure_toggle_secondary','bedrock_structure_toggle_optimized'])},
-        ...direct('filter', ['sa_open_studio','open_visual_shader_graph','bedrock_structure_pack_library','lightflow_environment_local_resources','sa_open_performance','open_lightflow_hub']),
+        ...direct('filter', ['sa_open_studio','open_visual_shader_graph','bedrock_structure_pack_library','lightflow_environment_local_resources','studio_render_font_library','sa_open_performance','open_lightflow_hub']),
         {host:'filter',parent:'',node:group('lf_tools_terrain','light_manager.menu.terrain','view_in_ar',['bedrock_structure_settings','bedrock_structure_bake_mesh','bedrock_structure_info','bedrock_structure_validate_export'])},
         {host:'filter',parent:'',node:group('lf_tools_developer','light_manager.menu.developer_tools','code',[
                 group('lf_developer_ui','light_manager.menu.ui_tests','widgets',['lightflow_ui_lab_panel_open','lightflow_ui_lab_dialog_open','open_lightflow_ui_diagnostics']),
@@ -412,8 +415,8 @@ function createLightflowMenuOrganizer({menuBar, items, checkCondition = () => tr
                 group('lf_developer_domains','light_manager.menu.atmosphere_terrain_tests','blur_on',['lightflow_test_lab_run_atmosphere_v2','lightflow_test_lab_run_volume_complete','lightflow_test_lab_run_bedrock_structure']),
                 group('lf_developer_capture','light_manager.menu.capture_diagnostics','bug_report',['lightflow_test_lab_arm_project','lightflow_test_lab_export'])
             ])},
-        {host:'edit',parent:'',node:group('lightflow_menu_create','light_manager.menu.add_light_effect','lightflow:add_lightbulb',[
-            'add_light','add_spot_light','add_directional_light','add_art_key','add_lightflow_volume','add_lightflow_god_ray','lightflow_particle_create','lightflow_scene_link_add'
+        {host:'edit',parent:'',node:group('lightflow_menu_create','light_manager.ui.scene_create','lightflow:add_lightbulb',[
+            'add_light','add_spot_light','add_directional_light','add_art_key',...LIGHTFLOW_SCENE_CREATION_ACTIONS
         ])},
         {host:'edit',parent:'',node:group('lf_edit_terrain','light_manager.menu.terrain','view_in_ar',[
                 'bedrock_structure_inventory','bedrock_structure_add_block','bedrock_structure_edit_block','bedrock_structure_fill_region','bedrock_structure_replace_blocks',
@@ -1313,6 +1316,10 @@ function installLightflowControlStyles() {
         .lf-code-properties {padding:8px;max-height:min(480px,60vh);overflow:auto;min-width:0;}
         .lf-code-properties details {min-width:0;margin-bottom:4px;}.lf-code-properties summary {padding:6px 4px;cursor:pointer;overflow-wrap:anywhere;}.lf-code-properties details > div {padding-left:8px;border-left:1px solid var(--color-border);min-width:0;}
         .lf-code-properties .form_bar {min-width:0;}.lf-code-status {padding:6px 8px;font-size:12px;line-height:1.4;color:var(--color-subtle_text);overflow-wrap:anywhere;border-top:1px solid var(--color-border);}.lf-code-status.invalid {color:var(--color-error);}
+        .lf-code-structure-row {display:grid;grid-template-columns:minmax(0,1fr) 24px;align-items:start;gap:4px;min-width:0;}
+        .lf-code-structure-button {display:grid;place-items:center;width:24px;height:24px;margin:2px 0;padding:0;border:0;border-radius:4px;background:transparent;color:var(--color-subtle_text);box-shadow:none;}
+        .lf-code-structure-button:hover {background:var(--color-hover);color:var(--color-text);}
+        .lf-code-structure-button:focus-visible {outline:2px solid var(--color-accent);}
         .lf-code-editor [hidden] {display:none !important;}
         .lf-controls .lf-block-bar {display:flex;flex-wrap:wrap;gap:4px;min-width:0;}
         .lf-block-label {flex:0 0 100%;min-width:0;font-size:13px;line-height:1.4;overflow-wrap:anywhere;}
@@ -2790,7 +2797,6 @@ const DEFAULT_SHADOW_NORMAL_BIAS = 0.01;
 const DEFAULT_SHADOW_SOFTNESS = 1.75;
 const SHADOW_SOFTNESS_MODEL_LEGACY = 'legacy';
 const SHADOW_SOFTNESS_MODEL_DISTANCE = 'distance';
-const SHADOW_SOFTNESS_MODEL_ARTISTIC = 'artistic';
 const DEFAULT_SHADOW_BLUR = 8;
 
 const LIGHT_MANAGER_ACTION_IDS = [
@@ -9396,31 +9402,6 @@ function kelvinToTinyColor(kelvin) {
  * @param {HTMLElement} [element=document.documentElement] - The DOM element to evaluate the variable against. Defaults to the :root element.
  * @returns {tinycolor.Instance} A tinycolor object representing the resolved color.
  */
-function getTinyColorFromCssVar(cssVariable, element = document.documentElement) {
-    if (typeof window === "undefined" || !window.getComputedStyle) {
-        console.warn("getTinyColorFromCssVar: DOM is not available (SSR environment).");
-        return tinycolor(null);
-    }
-
-    const varName = cssVariable.trim().startsWith("var(")
-        ? cssVariable.slice(4, -1).trim()
-        : cssVariable.trim();
-
-    if (!varName.startsWith("--")) {
-        return tinycolor(cssVariable);
-    }
-
-    const computedStyles = window.getComputedStyle(element);
-    const colorValue = computedStyles.getPropertyValue(varName).trim();
-
-    if (!colorValue) {
-        console.warn(`getTinyColorFromCssVar: CSS variable "${varName}" is not defined on the provided element.`);
-        return tinycolor(null);
-    }
-
-    return tinycolor(colorValue);
-}
-
 const lightIconSources = {};
 
 const lightManagerStaticWindowBindings = new Map([
@@ -10996,7 +10977,6 @@ function initializeLightManagerPlugin() {
         "light_manager.menu.scene_benchmarks": "Scene benchmarks",
         "light_manager.menu.atmosphere_terrain_tests": "Atmosphere & terrain tests",
         "light_manager.menu.capture_diagnostics": "Capture diagnostics",
-        "light_manager.menu.add_light_effect": "Add light or effect",
         "light_manager.menu.selection": "Selection",
         "light_manager.menu.transform": "Transform",
         "light_manager.menu.clipboard_delete": "Clipboard & delete",
@@ -11499,7 +11479,6 @@ function initializeLightManagerPlugin() {
         "light_manager.menu.scene_benchmarks": "Benchmarks de escena",
         "light_manager.menu.atmosphere_terrain_tests": "Pruebas de atmósfera y terreno",
         "light_manager.menu.capture_diagnostics": "Capturar diagnósticos",
-        "light_manager.menu.add_light_effect": "Añadir luz o efecto",
         "light_manager.menu.selection": "Selección",
         "light_manager.menu.transform": "Transformar",
         "light_manager.menu.clipboard_delete": "Portapapeles y borrar",
@@ -14097,7 +14076,7 @@ function initializeLightManagerPlugin() {
             lightflow_particle_effect: Panels.lightflow_particle_properties,
             lightflow_scene_instance: Panels.lightflow_scene_links_inspector, lightflow_pose_group: Panels.lightflow_scene_links_inspector,
             cube: Panels.material_properties, mesh: Panels.material_properties, texture_mesh: Panels.material_properties,
-            lightflow_camera: Panels.lightflow_cinematic_camera
+            lightflow_camera: Panels.lightflow_cinematic_camera, lightflow_scene_text: Panels.studio_render_text_properties
         })[kind()];
         const run = (id, event) => {
             const action = window.BarItems?.[id];
@@ -14106,24 +14085,34 @@ function initializeLightManagerPlugin() {
             else action.trigger?.(event);
         };
         let previousHelpers = workspace.helperPolicy === 'clean' ? 'contextual' : workspace.helperPolicy;
+        const findPanelControl = panel => {
+            const visible = node => node && !node.closest('[inert]') && !node.disabled &&
+                node.getClientRects().length && getComputedStyle(node).visibility === 'visible';
+            const first = selector => Array.from(panel.node?.querySelectorAll(selector) || []).find(visible);
+            const search = Object.values(panel.form?.form_data || {}).find(element =>
+                element.options?.type === 'panel_search' && visible(element.input));
+            return search?.input ||
+                first('input:not([type=range]):not([type=hidden]), textarea, [role=spinbutton][tabindex]') ||
+                first('select, [role=combobox][tabindex]') || first('button:not(.panel_menu_button)');
+        };
+        const focusPanelControl = control => {
+            control?.focus?.({preventScroll: true});
+            control?.select?.();
+            control?.scrollIntoView?.({block: 'nearest', inline: 'nearest'});
+        };
         const findSetting = () => {
             if (Project?.mode === 'animate') {
                 const panel = inspector() || Panels.lightflow_scene_composer_panel;
-                const search = Object.values(panel?.form?.form_data || {}).find(element => element.options?.type === 'panel_search');
-                panel?.selectTab?.(); if (panel?.folded) panel.fold(false);
-                (search?.input || panel?.form?.node?.querySelector('input:not([type=range])'))?.focus?.();
+                if (!panel || !Condition(panel.condition)) return;
+                workspace.select(panel);
+                focusPanelControl(findPanelControl(panel));
                 return;
             }
             const candidates = [inspector(), workspace.leftHost?.open_attached_panel || workspace.leftHost, Panels.lightflow_scene_composer_panel];
             const panel = candidates.find(panel => panel && Condition(panel.condition));
-            const search = Object.values(panel?.form?.form_data || {}).find(element => element.options?.type === 'panel_search');
             if (!panel) return;
             workspace.select(panel);
-            const host = panel.getHostPanel?.() || panel;
-            if (host.folded) host.fold(false);
-            const input = search?.input || panel.node?.querySelector('input:not([type=range])') || panel.node?.querySelector('button');
-            input?.focus?.(); input?.select?.();
-            search?.bar?.scrollIntoView({ block: 'nearest' });
+            focusPanelControl(findPanelControl(panel));
         };
         const findAction = new Action('lightflow_find_setting', {
             name: t('search'), description: t('search_shortcut'), icon: 'manage_search', category: 'view',
@@ -15318,26 +15307,6 @@ function initializeLightManagerPlugin() {
             activeWideDrawer = { panel, host, container, side, button, closeButton };
             return true;
         };
-        const makeRailButton = (panel, side) => {
-            const button = document.createElement('button');
-            button.type = 'button';
-            button.className = 'lightflow-wide-rail-button';
-            const name = tl(panel.name || panel.id);
-            const result = formatLightManagerMessage('light_manager.ui.wide_open_panel', { panel: name });
-            button.title = result;
-            button.setAttribute('aria-label', result);
-            button.setAttribute('aria-expanded', 'false');
-            button.dataset.panel = panel.id;
-            button.append(Blockbench.getIconNode(panel.icon || (side === 'left' ? 'view_sidebar' : 'tune')));
-            const label = document.createElement('span');
-            label.className = 'lightflow-wide-rail-label';
-            label.textContent = name;
-            button.append(label);
-            button.addEventListener('click', () => {
-                openWideDrawer(panel, side, button);
-            });
-            return button;
-        };
         const rebuildRails = () => {
             closeWideDrawer(); railNodes.forEach(node => node.remove()); railNodes.clear();
         };
@@ -15419,12 +15388,59 @@ function initializeLightManagerPlugin() {
             cleanSnapshot = null;
         };
         const modeId = () => window.Interface?.getUIMode?.() || window.Project?.mode || 'edit';
+        const editInspectorIds = ['light_properties', 'studio_render_text_properties'];
+        const editInspectorPosition = {slot: 'left_bar', attached_to: 'uv', attached_index: 1, sidebar_index: 1};
+        let editInspectorContext;
+        const editInspectorPanelId = () => {
+            if (modeId() !== 'edit' || !window.Project || window.Group?.selected?.length) return '';
+            const uv = window.Panels?.uv;
+            // Preserve a customized/detached UV workspace rather than stealing another panel's slot.
+            if (uv?.slot !== 'left_bar' || uv.attached_to || uv.getAttachedPanels().some(panel => !editInspectorIds.includes(panel.id))
+                || !Condition(uv.condition)) return '';
+            const selected = window.Outliner?.selected || [];
+            if (!selected.length) return '';
+            if (selected.every(element => element.type === 'lightflow_scene_text')) return 'studio_render_text_properties';
+            if (selected.every(element => element.type === 'light' || element.type === 'art_key')
+                && selected.every(element => element.type === selected[0].type)) return 'light_properties';
+            return '';
+        };
+        const clearEditInspector = () => {
+            if (!editInspectorContext) return;
+            const {uv, textures, panel} = editInspectorContext;
+            editInspectorContext = null;
+            uv.container.classList.remove('lf-edit-inspector-host');
+            textures?.classList.remove('lf-edit-inspector-covered');
+            if (uv.open_attached_panel === panel) uv.selectTab(uv);
+        };
+        const syncEditInspector = () => {
+            const id = editInspectorPanelId();
+            const panel = registered.get(id);
+            const uv = window.Panels?.uv;
+            if (!panel || panel.getHostPanel?.() !== uv || !Condition(panel.condition)) {
+                clearEditInspector();
+                return;
+            }
+            if (!editInspectorContext || editInspectorContext.uv !== uv) {
+                clearEditInspector();
+                const textures = window.Panels?.textures;
+                const companion = textures?.slot === 'left_bar' && !textures.attached_to
+                    && textures.getAttachedPanels().every(panel => panel.id === 'layers' || !Condition(panel.condition))
+                    ? textures.container : null;
+                editInspectorContext = {uv, textures: companion, panel};
+                uv.container.classList.add('lf-edit-inspector-host');
+                companion?.classList.add('lf-edit-inspector-covered');
+            }
+            editInspectorContext.panel = panel;
+            uv.selectTab(panel);
+        };
         const layoutFor = (id, mode) => {
+            if (mode === 'edit' && editInspectorIds.includes(id)) return editInspectorPosition;
             const right = { slot: 'right_bar', height: 360, fixed_height: false, folded: false, sidebar_index: 1 };
             const left = { slot: 'left_bar', height: 520, fixed_height: false, folded: false, sidebar_index: 1 };
             if (id === 'global_renderer_properties') return { ...left, height: 100, attached_to: '', sidebar_index: 0 };
             if (leftPanelOrder.includes(id)) return { ...left, attached_to: id === leftHost()?.id ? '' : (leftHost()?.id || ''), attached_index: leftPanelOrder.length - leftPanelOrder.indexOf(id) };
-            const inspectorIds = ['light_properties', 'lightflow_atmosphere_properties', 'lightflow_god_ray_properties', 'lightflow_particle_properties', 'lightflow_scene_links_inspector'];
+            const inspectorIds = ['light_properties', 'lightflow_atmosphere_properties', 'lightflow_god_ray_properties', 'lightflow_particle_properties', 'lightflow_scene_links_inspector', 'studio_render_text_properties'];
+            if (id === 'studio_render_text_properties' && mode !== 'render') return null;
             if (inspectorIds.includes(id)) {
                 return { ...right, attached_to: id === 'light_properties' ? '' : 'light_properties', attached_index: inspectorIds.indexOf(id) };
             }
@@ -15463,6 +15479,7 @@ function initializeLightManagerPlugin() {
             if (active.type === 'lightflow_god_ray') return 'god_ray';
             if (active.type === 'lightflow_particle_effect') return 'particle';
             if (active.type === 'lightflow_scene_instance' || active.type === 'lightflow_pose_group') return 'link';
+            if (active.type === 'lightflow_scene_text' && selected.every(element => element.type === active.type)) return 'scene_text';
             return '';
         };
         const selectedInspectorPanel = () => {
@@ -15472,6 +15489,7 @@ function initializeLightManagerPlugin() {
                 case 'god_ray': return registered.get('lightflow_god_ray_properties') || window.Panels?.lightflow_god_ray_properties;
                 case 'particle': return registered.get('lightflow_particle_properties') || window.Panels?.lightflow_particle_properties;
                 case 'link': return registered.get('lightflow_scene_links_inspector') || window.Panels?.lightflow_scene_links_inspector;
+                case 'scene_text': return registered.get('studio_render_text_properties') || window.Panels?.studio_render_text_properties;
                 default: return null;
             }
         };
@@ -15488,7 +15506,8 @@ function initializeLightManagerPlugin() {
                 registered.get('lightflow_atmosphere_properties') || window.Panels?.lightflow_atmosphere_properties,
                 registered.get('lightflow_god_ray_properties') || window.Panels?.lightflow_god_ray_properties,
                 registered.get('lightflow_particle_properties') || window.Panels?.lightflow_particle_properties,
-                registered.get('lightflow_scene_links_inspector') || window.Panels?.lightflow_scene_links_inspector
+                registered.get('lightflow_scene_links_inspector') || window.Panels?.lightflow_scene_links_inspector,
+                registered.get('studio_render_text_properties') || window.Panels?.studio_render_text_properties
             ].filter(Boolean);
             const inspectorHosts = Array.from(new Set(inspectorPanels.map(panel => panel.getHostPanel?.() || panel)));
             const selectedPanel = selectedInspectorPanel();
@@ -15543,6 +15562,8 @@ function initializeLightManagerPlugin() {
                     }
                 }
                 appliedDefaults.set(panel, applied);
+                if (modeId() === 'edit' && editInspectorIds.includes(id)
+                    && (panel.slot !== 'left_bar' || panel.attached_to !== 'uv')) panel.customizePosition?.(editInspectorPosition);
                 panel.updateSlot?.();
             }
         };
@@ -15594,6 +15615,8 @@ function initializeLightManagerPlugin() {
                 localStorage.setItem(helperKey, JSON.stringify(value));
                 notifyHelpers();
             },
+            isEditInspector(id) { return editInspectorPanelId() === id; },
+            refreshEditInspector: syncEditInspector,
             register(panel) {
                 if (!panel || registered.get(panel.id) === panel) return true;
                 suppressedPanelIds.delete(panel.id);
@@ -15602,6 +15625,7 @@ function initializeLightManagerPlugin() {
                 normalizeLeftNavigation();
                 rebuildRails();
                 syncRightInspectorContext();
+                syncEditInspector();
                 return true;
             },
             unregister(panel) {
@@ -15614,6 +15638,7 @@ function initializeLightManagerPlugin() {
                 // window.Panels entry can still exist during this rail rebuild.
                 // Suppress that stale instance until its replacement registers.
                 suppressedPanelIds.add(panel.id);
+                syncEditInspector();
                 normalizeLeftNavigation();
                 rebuildRails();
                 syncRightInspectorContext();
@@ -15686,7 +15711,7 @@ function initializeLightManagerPlugin() {
                 MenuBar.addAction(settings, 'view');
                 listeners.push(settings);
                 // Reconnect surviving dependent panels when Light Manager reloads.
-                for (const id of ['global_renderer_properties', ...leftPanelOrder, 'light_properties', 'lightflow_atmosphere_properties', 'lightflow_god_ray_properties', 'lightflow_particle_properties', 'lightflow_scene_links_inspector']) {
+                for (const id of ['global_renderer_properties', ...leftPanelOrder, 'light_properties', 'lightflow_atmosphere_properties', 'lightflow_god_ray_properties', 'lightflow_particle_properties', 'lightflow_scene_links_inspector', 'studio_render_text_properties']) {
                     if (Panels[id]) api.register(Panels[id]);
                 }
                 listeners.push(createLightflowLeftSidebar(api));
@@ -15697,6 +15722,7 @@ function initializeLightManagerPlugin() {
                 if (helperPolicy === 'clean') api.setHelperPolicy('clean');
             },
             delete() {
+                clearEditInspector();
                 restoreCleanHelpers();
                 closeWideDrawer();
                 if (ownedOutlinerFold !== null) {
@@ -15717,6 +15743,76 @@ function initializeLightManagerPlugin() {
         Interface?.work_screen?.classList?.add('lightflow-workspace-enabled');
         workspaceStyles = Blockbench.addCSS(`
             .lightflow-workspace-enabled { position: relative; }
+            #left_bar > .panel_container.lf-edit-inspector-covered,
+            #left_bar > .lf-edit-inspector-host > .panel_tab_bar .panel_handle[panel_id="uv"] {
+                display: none !important;
+            }
+            #left_bar > .lf-edit-inspector-host:not(.folded) {
+                flex: 1 1 250px;
+                min-height: 0;
+            }
+            #left_bar > .lf-edit-inspector-host:not(.folded) > .panel {
+                flex: 1 1 auto;
+                min-height: 0;
+                max-height: none;
+                overflow: auto;
+                overscroll-behavior: contain;
+            }
+            .lf-edit-inspector-host #panel_light_properties {
+                container-type: inline-size;
+            }
+            .lf-edit-inspector-host #panel_light_properties .lf-light-primary-row {
+                display: grid !important;
+                grid-template-columns: minmax(0, 1fr) auto;
+                gap: 4px !important;
+            }
+            .lf-edit-inspector-host #panel_light_properties .lf-light-primary-row > .form_bar_light_properties_label {
+                grid-column: 1 / -1;
+                min-width: 0;
+                width: 100% !important;
+            }
+            .lf-edit-inspector-host #panel_light_properties .lf-light-primary-row > .light_manager_form_separator { display: none; }
+            .lf-edit-inspector-host #panel_light_properties :is(.lf-light-value-row, .lf-light-section-row) .light_manager_full_track_slider {
+                position: relative;
+            }
+            .lf-edit-inspector-host #panel_light_properties :is(.lf-light-value-row, .lf-light-section-row) .light_manager_full_track_slider .combo_slider_label {
+                width: auto !important;
+                max-width: none !important;
+                min-width: 0 !important;
+                overflow-wrap: anywhere;
+                text-align: start;
+                box-sizing: border-box;
+                padding-inline-end: 4px;
+            }
+            .lf-edit-inspector-host #panel_light_properties .light_manager_full_track_slider:has(> .material-icons:first-child) > .combo_slider_label {
+                padding-inline-start: 22px;
+            }
+            .lf-edit-inspector-host #panel_light_properties .light_manager_full_track_slider > .material-icons:first-child {
+                position: absolute;
+                top: 7px;
+                left: 3px;
+                margin: 0 !important;
+            }
+            @container (max-width: 250px) {
+                .lf-edit-inspector-host #panel_light_properties .lf-light-shadows-section > :is(.form_bar_shadow_resolution,.form_bar_studio_shadow_resolution) {
+                    flex-basis: 100% !important;
+                }
+                .lf-edit-inspector-host #panel_light_properties .light_manager_full_track_slider .combo_slider_label {
+                    padding-inline-start: 0 !important;
+                    font-size: 11px !important;
+                }
+                .lf-edit-inspector-host #panel_light_properties .light_manager_full_track_slider > .material-icons:first-child {
+                    display: none !important;
+                }
+                .lf-edit-inspector-host #panel_light_properties .form_bar_shadow_softness_mode > label {
+                    flex: 0 0 100% !important;
+                    width: 100% !important;
+                }
+                .lf-edit-inspector-host #panel_light_properties .form_bar_shadow_softness_mode {
+                    flex-wrap: wrap;
+                    height: auto !important;
+                }
+            }
             /* The native observer toggles display and otherwise resizes its own
                intrinsic toolbar. Keep its overflow slot stable and use the
                native inline display state only for visibility / interaction. */
@@ -15970,6 +16066,23 @@ function initializeLightManagerPlugin() {
         listeners.push({ delete() { window.removeEventListener('resize', resizeListener); } });
         listeners.push(Blockbench.on('reset_layout', () => {
             if (modeId() === 'render') api.applyLayout();
+        }));
+        for (const event of ['update_selection', 'select_project', 'unselect_project', 'close_project', 'select_mode', 'update_interface', 'reset_layout']) {
+            listeners.push(Blockbench.on(event, syncEditInspector));
+        }
+        // Blockbench keeps one host with mode-specific placement data. Migrate the
+        // old standalone Edit position on first entry even if the plugin loaded in Render.
+        listeners.push(Blockbench.on('select_mode', () => {
+            if (modeId() === 'edit') {
+                for (const id of editInspectorIds) {
+                    const panel = registered.get(id);
+                    if (panel && (panel.slot !== 'left_bar' || panel.attached_to !== 'uv')) {
+                        panel.customizePosition?.(editInspectorPosition);
+                        panel.updateSlot?.();
+                    }
+                }
+                syncEditInspector();
+            }
         }));
         ['update_selection', 'update_view', 'select_project', 'select_mode'].forEach(event => listeners.push(Blockbench.on(event, () => {
             if (event === 'select_project' || event === 'select_mode') {
@@ -21431,6 +21544,23 @@ function initializeLightManagerPlugin() {
                         let allowHigher = cConfig.allow_higher !== undefined ? cConfig.allow_higher : (cConfig.allow_greater !== undefined ? cConfig.allow_greater : (Array.isArray(data.allow_higher) ? data.allow_higher[i] : !!data.allow_higher));
 
                         const isRange = minVal !== undefined && maxVal !== undefined;
+                        const axisStep = event => {
+                            const step = Math.abs(Number(stepVal)) || (data.integer ? 1 : 0.1);
+                            if (data.integer) return Math.max(1, Math.round(step));
+                            const precise = event?.ctrlOrCmd || event?.ctrlKey || event?.metaKey;
+                            return step * (precise ? (event.shiftKey ? 0.025 : 0.1) : (event?.shiftKey ? 0.25 : 1));
+                        };
+                        const canEditAxis = () => !this.is_disabled && !this.form._lightflowDeletingControls;
+                        const bindAxisWheel = (node, apply, isEditing = () => false) => {
+                            node.addEventListener('wheel', event => {
+                                if (!canEditAxis() || isEditing() || !event.deltaY ||
+                                    Math.abs(event.deltaX) > Math.abs(event.deltaY) || !event.cancelable) return;
+                                event.preventDefault();
+                                event.stopPropagation();
+                                const next = Number(this.value[i]) + Math.sign(-event.deltaY) * axisStep(event);
+                                commitVectorChange(() => apply(next, event), event);
+                            }, {passive:false});
+                        };
 
                         // Row wrapper, used only when the vector has at least one slider.
                         let rowContainer = null;
@@ -21536,7 +21666,6 @@ function initializeLightManagerPlugin() {
                             };
 
                             let rangeEditActive = false;
-                            let numberEditActive = false;
                             $(rangeInput).on('mousedown touchstart', event => {
                                 if (rangeEditActive) return;
                                 rangeEditActive = true;
@@ -21563,6 +21692,10 @@ function initializeLightManagerPlugin() {
                                 tearingDown: () => this.form._lightflowDeletingControls
                             });
                             (this.numberEditors ||= []).push(numberEdit);
+                            bindAxisWheel(comboWrapper, (value, event) => {
+                                sync({target:{value}, originalEvent:event});
+                                numberInput.value = this.value[i];
+                            }, () => document.activeElement === numberInput);
 
                             this.inputs.push({
                                 is_custom: true,
@@ -21657,12 +21790,6 @@ function initializeLightManagerPlugin() {
                             if (typeof NumSlider !== 'undefined') {
                                 let nativeSlider = null;
                                 const defaultValue = getDefaultVector()[i];
-                                const nativeGetInterval = event => {
-                                    if (event && event.ctrlOrCmd && event.shiftKey) return stepVal * 0.025;
-                                    if (event && event.ctrlOrCmd) return stepVal * 0.1;
-                                    if (event && event.shiftKey) return stepVal * 0.25;
-                                    return stepVal;
-                                };
                                 const updateNativeSliderValue = (num, dispatch = true) => {
                                     num = parseFloat(num);
                                     if (isNaN(num)) num = 0;
@@ -21690,7 +21817,7 @@ function initializeLightManagerPlugin() {
                                         default: defaultValue,
                                         step: stepVal
                                     },
-                                    getInterval: nativeGetInterval,
+                                    getInterval: axisStep,
                                     onBefore: () => this.onBefore?.(),
                                     onAfter: () => this.onAfter?.(),
                                     change: modify => {
@@ -21709,8 +21836,50 @@ function initializeLightManagerPlugin() {
                                 nativeSlider.node.title = `${translatedLabel} ${axis.name}`;
                                 nativeSlider.jq_inner.attr({
                                     role: 'spinbutton',
+                                    tabindex: '0',
+                                    inputmode: data.integer ? 'numeric' : 'decimal',
                                     'aria-label': `${translatedLabel} ${axis.name}`,
                                     'aria-valuenow': String(val)
+                                });
+                                const editor = nativeSlider.jq_inner.get(0);
+                                const isTyping = () => editor.classList.contains('editing');
+                                const startNativeInput = nativeSlider.startInput.bind(nativeSlider);
+                                nativeSlider.startInput = () => {
+                                    if (!canEditAxis()) return;
+                                    startNativeInput();
+                                    // Explicitly select the value in Chromium's plaintext
+                                    // editor, so the first keystroke replaces it.
+                                    const selection = window.getSelection();
+                                    if (!selection || document.activeElement !== editor) return;
+                                    const range = document.createRange();
+                                    range.selectNodeContents(editor);
+                                    selection.removeAllRanges();
+                                    selection.addRange(range);
+                                };
+                                bindAxisWheel(nativeSlider.node, value => updateNativeSliderValue(value), isTyping);
+                                editor.addEventListener('keydown', event => {
+                                    if (!canEditAxis() || event.isComposing) return;
+                                    if (isTyping() && (event.key === 'Enter' || event.key === 'Escape')) {
+                                        // The global Blockbench keymap consumes Enter before
+                                        // NumSlider's legacy keypress can commit the draft.
+                                        event.preventDefault();
+                                        event.stopPropagation();
+                                        if (event.key === 'Escape') {
+                                            editor.classList.remove('editing');
+                                            editor.setAttribute('contenteditable', 'false');
+                                            nativeSlider.update();
+                                        } else nativeSlider.stopInput();
+                                    } else if (!isTyping() && (event.key === 'Enter' || event.key === 'F2')) {
+                                        event.preventDefault();
+                                        event.stopPropagation();
+                                        nativeSlider.input();
+                                        nativeSlider.startInput();
+                                    } else if (!isTyping() && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+                                        event.preventDefault();
+                                        event.stopPropagation();
+                                        const next = Number(this.value[i]) + (event.key === 'ArrowUp' ? 1 : -1) * axisStep(event);
+                                        commitVectorChange(() => updateNativeSliderValue(next), event);
+                                    }
                                 });
                                 nativeSlider.jq_inner.css({
                                     'font-size': '13px',
@@ -21795,6 +21964,7 @@ function initializeLightManagerPlugin() {
                             };
 
                             let lastValue = val;
+                            bindAxisWheel(numSliderNode, value => updateCustomSliderValue(value), () => $inner.hasClass('editing'));
 
                             $inner.on('mousedown touchstart', async (event) => {
                                 if ($inner.hasClass('editing')) return;
@@ -23885,11 +24055,12 @@ function initializeLightManagerPlugin() {
             };
 
             FormElement.types.code_editor = class LightflowCodeEditor extends FormElement {
-                static parseForEditing(source) {
-                    const root=JSON.parse(source),pending=[root];
+                static parseForEditing(source,parse=JSON.parse) {
+                    const root=parse(source),pending=[root];
                     while(pending.length){const value=pending.pop();if(typeof value==='number'&&(!Number.isFinite(value)||(Number.isInteger(value)&&!Number.isSafeInteger(value))))throw new RangeError('JSON number cannot be preserved safely; keep it in Code or use typed JSON.');if(value&&typeof value==='object')for(const child of Object.values(value))pending.push(child);}
                     return root;
                 }
+                parseDocument(source = this.value) {return this.constructor.parseForEditing(source,this.options.parse||JSON.parse);}
                 get uses_wide_inputs() { return true; }
                 build(bar) {
                     this.bar=bar;bar.classList.add('full_width_dialog_bar');this.forms=[];this.expanded=new Set();
@@ -23967,9 +24138,9 @@ function initializeLightManagerPlugin() {
                 setValue(value) {this.value=String(value??'');this.input.value=this.value;if(this.nativeEditor)this.nativeEditor.text=this.value;this.renderCode();this.validate();this.setMode(this.mode);}
                 validate() {
                     this.error='';
-                    if(this.language==='json'&&this.value.trim())try{JSON.parse(this.value);}catch(e){this.error=e.message;}
+                    if(this.language==='json'&&this.value.trim())try{(this.options.parse||JSON.parse)(this.value);}catch(e){this.error=e.message;}
                     if(!this.error&&typeof this.options.validate==='function')try{this.error=this.options.validate(this.value)||'';}catch(e){this.error=e.message;}
-                    this.input.setAttribute('aria-invalid',String(!!this.error));this.nativeEditor?.$el.querySelector('[contenteditable]')?.setAttribute('aria-invalid',String(!!this.error));this.status.textContent=this.error||lightManagerInlineText('light_manager.inline.draft_changes_apply_with_the_surrounding_form');
+                    this.input.setAttribute('aria-invalid',String(!!this.error));this.nativeEditor?.$el.querySelector('[contenteditable]')?.setAttribute('aria-invalid',String(!!this.error));this.status.textContent=this.error||this.options.valid_status||lightManagerInlineText('light_manager.inline.draft_changes_apply_with_the_surrounding_form');
                     this.status.classList.toggle('invalid',!!this.error);return !this.error;
                 }
                 renderCode() {
@@ -23987,10 +24158,10 @@ function initializeLightManagerPlugin() {
                     const lines=Math.min(20000,this.value.split('\n').length);this.gutter.textContent=Array.from({length:lines},(_,i)=>i+1).join('\n');
                     this.highlight.scrollTop=this.input.scrollTop;this.highlight.scrollLeft=this.input.scrollLeft;
                 }
-                format() {if(this.options.readonly||this.is_disabled||!this.validate()||!this.value.trim())return;try{this.setValue(JSON.stringify(this.constructor.parseForEditing(this.value),null,2));this.change();}catch(e){this.status.textContent=e.message;this.status.classList.add('invalid');}}
+                format() {if(this.options.readonly||this.is_disabled||!this.validate()||!this.value.trim())return;try{this.setValue(JSON.stringify(this.parseDocument(),null,2));this.change();}catch(e){this.status.textContent=e.message;this.status.classList.add('invalid');}}
                 setMode(mode) {
                     if(mode==='visual'&&(this.language!=='json'||!this.validate()))mode='code';
-                    if(mode==='visual'&&this.value.trim())try{this.constructor.parseForEditing(this.value);}catch(e){mode='code';this.status.textContent=e.message;this.status.classList.add('invalid');}
+                    if(mode==='visual'&&this.value.trim())try{this.parseDocument();}catch(e){mode='code';this.status.textContent=e.message;this.status.classList.add('invalid');}
                     this.mode=mode;
                     this.code.hidden=mode!=='code';this.visual.hidden=mode!=='visual';
                     this.modeTabs.setValue(mode);
@@ -24000,9 +24171,47 @@ function initializeLightManagerPlugin() {
                 disposeVisual() {for(const f of this.forms||[])f.delete?.();this.forms=[];this.visual?.replaceChildren();}
                 renderVisual() {
                     this.disposeVisual();if(!this.value.trim()){this.visual.textContent=lightManagerInlineText('light_manager.inline.empty_document_enter_json_in_code');return;}
-                    let root;try{root=JSON.parse(this.value);}catch{return;}
+                    let root;try{root=this.parseDocument();}catch{return;}
                     const read=path=>path.reduce((v,k)=>v[k],root);
-                    const write=(path,value)=>{if(!path.length)root=value;else read(path.slice(0,-1))[path.at(-1)]=value;this.value=JSON.stringify(root,null,2);this.input.value=this.value;this.renderCode();this.validate();this.change();};
+                    const sync=()=>{this.value=JSON.stringify(root,null,2);this.input.value=this.value;this.renderCode();this.validate();this.change();};
+                    const write=(path,value)=>{if(!path.length)root=value;else read(path.slice(0,-1))[path.at(-1)]=value;sync();};
+                    const structural=typeof this.options.propertiesForPath==='function'&&!this.options.readonly&&!this.is_disabled;
+                    const updateStructure=()=>{sync();this.renderVisual();};
+                    const editButton=(icon,label,click)=>{
+                        const element=document.createElement('button');
+                        element.type='button';element.className='lf-code-structure-button';element.title=element.ariaLabel=label;
+                        const glyph=Blockbench.getIconNode(icon);glyph.setAttribute('aria-hidden','true');element.append(glyph);
+                        element.addEventListener('click',click);
+                        return element;
+                    };
+                    const editChildren=(value,path)=>{
+                        const choices=this.options.propertiesForPath(path,value,root)||[];
+                        return editButton('add',this.options.add_property_label||'Add parameter',event=>{
+                            const anchor=event.currentTarget, array=Array.isArray(value);
+                            const add=choice=>{
+                                if(array)value.push(structuredClone(choice.value));
+                                else if(choice.key&&!Object.hasOwn(value,choice.key))
+                                    Object.defineProperty(value,choice.key,{value:structuredClone(choice.value),enumerable:true,writable:true,configurable:true});
+                                this.expanded.add(JSON.stringify(path));updateStructure();
+                            };
+                            const actions=choices.map(choice=>({name:choice.name,click:()=>add(choice)}));
+                            const customLabel=this.options.custom_property_label||'Custom parameter';
+                            actions.push({name:customLabel,icon:'add',click:()=>{
+                                const custom=new Dialog({
+                                    id:'lightflow_code_custom_property',title:customLabel,
+                                    form:{...(!array?{key:{label:'Key',type:'text'}}:{}),
+                                        type:{label:'Type',type:'select',options:{string:'Text',number:'Number',boolean:'Boolean',object:'Object',array:'Array',null:'Null'}}},
+                                    onConfirm(result){
+                                        if(!array&&!result.key?.trim())return false;
+                                        const values={string:'',number:0,boolean:false,object:{},array:[],null:null};
+                                        add({key:result.key?.trim(),value:values[result.type]});
+                                    },
+                                });
+                                custom.show();
+                            }});
+                            this.codeMenu?.delete?.();this.codeMenu=new Menu(actions);this.codeMenu.open(anchor);
+                        });
+                    };
                     let count=0;
                     const visit=(value,path,host,label)=>{
                         if(++count>1000||path.length>32){const note=document.createElement('p');note.textContent=lightManagerInlineText('light_manager.inline.continue_editing_this_branch_in_code');host.append(note);return;}
@@ -24013,11 +24222,29 @@ function initializeLightManagerPlugin() {
                             visit(value.value,[...path,'value'],host,(label||'NBT')+' · '+names[value.type]);return;
                         }
                         const schema=this.options.schemaForPath?.(path,value,root,{field:this})||{};
-                        const vector=Array.isArray(value)&&value.length>=2&&value.length<=4&&value.every(v=>typeof v==='number');
+                        const vector=Array.isArray(value)&&value.length>=2&&value.length<=4&&value.every(v=>typeof v==='number')
+                            && (!structural||schema.vector===true);
                         if(value!==null&&typeof value==='object'&&!vector){
                             const section=document.createElement('details'),summary=document.createElement('summary'),body=document.createElement('div'),key=JSON.stringify(path);
                             summary.textContent=(label||lightManagerInlineText('light_manager.inline.document'))+' · '+Object.keys(value).length;section.append(summary,body);host.append(section);let mounted=false;
-                            const mount=()=>{if(mounted)return;mounted=true;for(const [k,v]of Object.entries(value))visit(v,[...path,k],body,k);};
+                            const mount=()=>{
+                                if(mounted)return;
+                                mounted=true;
+                                for(const [key,child]of Object.entries(value)){
+                                    const k=Array.isArray(value)?Number(key):key;
+                                    if(!structural){visit(child,[...path,k],body,key);continue;}
+                                    const row=document.createElement('div'), field=document.createElement('div');
+                                    row.className='lf-code-structure-row';
+                                    row.append(field,editButton('remove_circle_outline',(this.options.remove_property_label||'Remove parameter')+' '+key,()=>{
+                                        if(Array.isArray(value))value.splice(k,1);
+                                        else delete value[k];
+                                        updateStructure();
+                                    }));
+                                    body.append(row);
+                                    visit(child,[...path,k],field,key);
+                                }
+                                if(structural)body.append(editChildren(value,path));
+                            };
                             section.addEventListener('toggle',()=>{if(section.open){this.expanded.add(key);mount();}else this.expanded.delete(key);});
                             if(path.length<=1||this.expanded.has(key)){section.open=true;mount();}return;
                         }
@@ -26229,7 +26456,7 @@ function initializeLightManagerPlugin() {
                     new MenuSeparator('light_manager_art'),
                     'add_art_key',
                     new MenuSeparator('lightflow_effects'),
-                    'add_lightflow_volume', 'add_lightflow_god_ray', 'lightflow_particle_create', 'lightflow_scene_link_add'
+                    ...LIGHTFLOW_SCENE_CREATION_ACTIONS
                 ]),
                 click() {
                     const fallback = this.side_menu.structure
@@ -27078,6 +27305,7 @@ function initializeLightManagerPlugin() {
                         description: tl('property.light_type'),
                         background: 'transparent',
                         icon_mode: true,
+                        show_value_text: true,
                         options: {
                             point: { name: tl('property.light_type.point'), icon: 'lightbulb' },
                             directional: { name: tl('property.light_type.directional'), icon: 'light_mode' },
@@ -27713,9 +27941,8 @@ function initializeLightManagerPlugin() {
                 fixed_height: false,
                 min_height: 230,
                 condition: {
-                    modes: ['render'],
                     project: true,
-                    method: () => Modes.render
+                    method: () => Modes.render || lightManagerUIApi.workspace.isEditInspector('light_properties')
                 },
                 default_position: {
                     slot: 'right_bar',
@@ -27728,6 +27955,7 @@ function initializeLightManagerPlugin() {
                     sidebar_index: 2,
                 },
                 mode_positions: {
+                    edit: { slot: 'left_bar', attached_to: 'uv', attached_index: 1, sidebar_index: 1 },
                     render: { slot: 'right_bar', height: 360, folded: false, fixed_height: false, sidebar_index: 1, attached_to: '', attached_index: 0 }
                 },
                 insert_after: 'transform',
@@ -27737,7 +27965,7 @@ function initializeLightManagerPlugin() {
 
             lightManagerUIApi.workspace.register(lightPropertiesPanel);
             const syncContextualLightPropertiesPanel = () => {
-                if (!hasExclusiveLightSelection()) return false;
+                if (!hasExclusiveLightSelection() || !Modes.render) return false;
                 lightManagerUIApi.workspace.select(lightPropertiesPanel);
                 return true;
             };
@@ -28064,11 +28292,18 @@ function initializeLightManagerPlugin() {
                     padding: 0 !important;
                 }
                 #panel_light_properties .lf-light-primary-row .form_bar_light_type .compact_dropdown_select {
-                    width: 76px;
-                    min-width: 76px !important;
+                    width: 120px;
+                    min-width: 0 !important;
                     height: 30px;
                     border-radius: 8px !important;
                     background: var(--color-button) !important;
+                }
+                #panel_light_properties .lf-light-primary-row .form_bar_light_type .compact_dropdown_select .dropdown_arrow {
+                    margin-inline-start: auto;
+                    flex-shrink: 0;
+                }
+                .lf-edit-inspector-host #panel_light_properties .lf-light-primary-row .form_bar_light_type .compact_dropdown_select {
+                    width: 100%;
                 }
                 #panel_light_properties .lf-light-primary-row .form_bar_light_type .compact_dropdown_select:hover {
                     background: color-mix(in srgb, var(--color-accent) 12%, var(--color-button)) !important;

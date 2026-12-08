@@ -316,6 +316,20 @@
         pixel_shadow_scale: 2
     };
 
+    // Persisted IDs stay stable; the integer selects a look on the same world-space slab.
+    const CLOUD_STYLE_PROFILES = Object.freeze({
+        vanilla: {index: 0, label: 'lightflow_environment.option.cloud_style_vanilla', icon: 'cloud_queue'},
+        rendercraft: {index: 1, label: 'lightflow_environment.option.cloud_style_rendercraft', icon: 'view_in_ar'},
+        vibrant_visuals: {index: 2, optical: true, label: 'lightflow_environment.option.cloud_style_vibrant', icon: 'auto_awesome'},
+        world_slabs: {index: 3, label: 'lightflow_environment.option.cloud_style_world_slabs', icon: 'layers'},
+        silver_lining: {index: 4, optical: true, label: 'lightflow_environment.option.cloud_style_silver_lining', icon: 'flare'},
+        luminous_crown: {index: 5, label: 'lightflow_environment.option.cloud_style_luminous_crown', icon: 'wb_twilight'}
+    });
+
+    function usesOpticalCloudStyle(style) {
+        return CLOUD_STYLE_PROFILES[style]?.optical === true;
+    }
+
     const RENDERCRAFT_CLOUD_BEVEL_DEFAULTS = Object.freeze({
         width: 0.025,
         softness: 0.0,
@@ -1748,7 +1762,7 @@
         result.star_brightness = clamp(finite(result.star_brightness, 0.72), 0, 3);
         result.clouds_enabled = result.clouds_enabled !== false;
         result.cloud_mode = ['procedural', 'vanilla', 'texture'].includes(result.cloud_mode) ? result.cloud_mode : 'vanilla';
-        result.cloud_style = ['vanilla', 'rendercraft', 'vibrant_visuals'].includes(result.cloud_style) ? result.cloud_style : 'vanilla';
+        result.cloud_style = Object.prototype.hasOwnProperty.call(CLOUD_STYLE_PROFILES, result.cloud_style) ? result.cloud_style : 'vanilla';
         result.cloud_palette_mode = result.cloud_palette_mode === 'custom' ? 'custom' : 'preset';
         result.cloud_texture_uuid = typeof result.cloud_texture_uuid === 'string' ? result.cloud_texture_uuid : '';
         result.cloud_coverage = clamp(finite(result.cloud_coverage, 0.54), 0, 1);
@@ -4062,20 +4076,34 @@ void vibrantCloud(vec3 ray, vec3 position, vec3 normal, float hitDistance,
     // of multiplying a blue surface and a blue phase into each other twice.
     vec3 albedo = vibrantDecode(palette);
     if (!uCloudUsePalette) albedo = mix(vec3(1.0),albedo,.16);
-    vec3 phaseAmbient = vibrantDecode(mix(uCloudPhaseBottom,uCloudPhaseTop,.80+.12*skyWeight));
+    // A stronger vertical split makes the actual underside read against a bright horizon.
+    bool silverLining = uCloudStyle == 4;
+    float phaseHeight = silverLining ? .24+.48*skyWeight : .52+.39*skyWeight;
+    vec3 phaseAmbient = vibrantDecode(mix(uCloudPhaseBottom,uCloudPhaseTop,phaseHeight));
     if (uReferenceCycle < .5) phaseAmbient *= mix(.035,1.0,uDaylight);
     vec3 ambient = mix(vec3(1.0),phaseAmbient,uCloudTimeTintStrength*uCloudEnvironmentInfluence);
     if (uCloudLightingMode != 0) {
         vec3 sky = vibrantDecode(sampleSkyLight(softNormal));
         ambient = mix(ambient,uCloudLightingMode == 1 ? sky : ambient*(.58+sky*.82),uCloudSkyTintStrength*uCloudEnvironmentInfluence);
     }
-    float selfShade = 1.0 - .18 * body * min(uCloudScatteringStrength,1.0);
+    float selfShade = 1.0 - (.08 + .14 * (1.0-skyWeight)) * body * min(uCloudScatteringStrength,1.0);
     vec3 key = vibrantDecode(mix(vec3(1.0),uCloudKeyColor,saturate(uCloudSunTintStrength*2.5))) * uCloudKeyEnergy * uCloudEnvironmentInfluence;
     vec3 incident = ambient * selfShade * (.88+.12*skyWeight);
     incident += key * lightTransmission * (wrappedLight*.70 + phase*.055*uCloudScatteringStrength*viewGlow);
     float rimFacing = .25+.75*saturate(dot(vec3(outward.x,0.,outward.y),lightDirection));
     incident += key * rim * rimFacing * (.10+.14*saturate(mu)) * uCloudTranslucency * uCloudEdgeStrength/ .16 * uCloudScatteringStrength * viewGlow;
     vec3 radiance = albedo * incident * uCloudBrightness * viewLight;
+    if (silverLining) {
+        // Favor a narrow warm contour toward the key. The core remains a slab,
+        // not a billboard or a self-emissive outline; alpha is unchanged.
+        float lining = edgeBand * edgeBand * (.18 + .82 * pow(saturate(mu),4.0));
+        float coolBody = body * uCloudTimeTintStrength * uCloudEnvironmentInfluence;
+        radiance *= mix(vec3(1.0), vec3(.78,.88,1.0), coolBody);
+        vec3 warmRim = vibrantDecode(mix(uCloudEdgeColor,uCloudKeyColor,.38));
+        radiance += warmRim * uCloudKeyEnergy * uCloudEnvironmentInfluence * lining *
+            (1.0 + .6 * lightTransmission) * uCloudTranslucency * uCloudEdgeStrength *
+            uCloudScatteringStrength * uCloudBrightness * 3.2;
+    }
     // Extinction and aerial in-scattering affect contrast, never the geometric
     // opacity. Thus distant clouds merge into their sky without showing stars.
     float fogCoordinate = max(0.0,(hitDistance/uCloudDerived.w-uCloudFogStart)/max(uCloudFogEnd-uCloudFogStart,.01));
@@ -4206,7 +4234,8 @@ void main() {
         return;
     }
 
-    if (uCloudBevelEnabled && uCloudStyle > 0 && uCloudBevelWidth > .0001) {
+    bool luminousCrown = uCloudStyle == 5;
+    if (uCloudBevelEnabled && uCloudStyle > 0 && uCloudStyle != 3 && !luminousCrown && uCloudBevelWidth > .0001) {
         vec2 localCell = fract((hitPosition.xz + motion) / cellSize);
         float distanceRatio = normalizedHitDistance;
         float distanceWidthScale = uCloudBevelDistanceFade == 1
@@ -4281,7 +4310,37 @@ void main() {
     float faceLight = hitNormal.y > .5 ? 1.0 : (hitNormal.y < -.5 ? .70 : (abs(hitNormal.x) > .5 ? .90 : .80));
     vec3 sunHorizontal = horizontalDirection(uSunDirection);
     vec3 dayColor;
-    if (uCloudStyle > 0) {
+    if (luminousCrown) {
+        // Each exposed wall carries one continuous gradient in world Y.
+        // The shape and cutout remain the same on every camera and tile.
+        float crown = pow(smoothstep(.04, .97, cloudHeightPosition), 1.3);
+        float phaseAmount = uCloudTimeTintStrength * uCloudEnvironmentInfluence;
+        float exposure = mix(1.0, mix(.20, 1.0, uDaylight), phaseAmount);
+        vec3 sky = max(sampleSkyLight(ray), vec3(0.0));
+        vec3 shadow = mix(uCloudBottomColor * .57 * exposure, sky,
+            uCloudEnvironmentInfluence * smoothstep(0.0, .22, uCloudSkyTintStrength) * (.52 + .32 * saturate(uCloudSkyTintStrength)));
+        float keyFacing = saturate(dot(hitNormal, uSunDirection) * .5 + .5);
+        vec3 keyTint = mix(vec3(1.0), max(uSunColor, vec3(.02)),
+            uCloudSunTintStrength * uCloudEnvironmentInfluence * keyFacing * uDaylight * .38);
+        vec3 lit = uCloudTopColor * keyTint * exposure * (1.14 + .11 * keyFacing);
+        dayColor = mix(shadow, lit, crown);
+        faceLight = 1.0;
+    } else if (uCloudStyle == 3) {
+        // Architectural world slabs: hard silhouettes, matte faces, and a
+        // small height gradient on the vertical sides, with no rim or bevel.
+        float sideFacing = saturate(dot(hitNormal, sunHorizontal) * .5 + .5);
+        vec3 side = mix(uCloudShadowSideColor, uCloudSunSideColor, sideFacing);
+        side = mix(side * .90, side, smoothstep(0.0, 1.0, cloudHeightPosition));
+        dayColor = hitNormal.y > .5 ? uCloudTopColor : (hitNormal.y < -.5 ? uCloudBottomColor * .90 : side);
+        vec3 skyTint = max(sampleSkyLight(ray), vec3(0.0));
+        float skyAmount = saturate(uCloudSkyTintStrength) * uCloudEnvironmentInfluence;
+        if (uCloudLightingMode == 1) dayColor = mix(dayColor, skyTint, skyAmount);
+        if (uCloudLightingMode == 2) dayColor *= mix(vec3(1.0), vec3(.72) + skyTint * .52, skyAmount);
+        vec3 sunTint = mix(vec3(1.0), max(uSunColor, vec3(.02)),
+            saturate(uCloudSunTintStrength) * sideFacing * uDaylight * uCloudEnvironmentInfluence * .36);
+        dayColor *= sunTint;
+        faceLight = 1.0;
+    } else if (uCloudStyle > 0) {
         float upperFace = smoothstep(-.15, .72, shadingNormal.y);
         float lowerFace = 1.0 - smoothstep(-.78, -.15, shadingNormal.y);
         vec3 normalHorizontal = horizontalDirection(shadingNormal);
@@ -4290,7 +4349,7 @@ void main() {
         dayColor = mix(sideColor, uCloudTopColor, upperFace);
         dayColor = mix(dayColor, uCloudBottomColor, lowerFace);
 
-        float diffuseKey = .82 + .18 * saturate(dot(shadingNormal, uSunDirection));
+        float diffuseKey = uCloudStyle == 1 ? .78 + .22 * saturate(dot(shadingNormal, uSunDirection)) : .82 + .18 * saturate(dot(shadingNormal, uSunDirection));
         dayColor *= diffuseKey;
 
         float skyTint = saturate(uCloudSkyTintStrength) * uCloudEnvironmentInfluence;
@@ -4308,7 +4367,7 @@ void main() {
         dayColor *= sunTint;
 
         float bevelFacing = saturate(dot(shadingNormal, uSunDirection) * .5 + .5);
-        float highlightStrength = uCloudEdgeStrength;
+        float highlightStrength = uCloudEdgeStrength * (uCloudStyle == 1 ? mix(.66, 1.0, bevelFacing) : 1.0);
         if (bevelMask > 0.0 && highlightStrength > 0.0) {
             vec3 halfDirection = normalize(uSunDirection - ray + vec3(0.0, .0001, 0.0));
             float edgeSpecularBase = saturate(dot(shadingNormal, halfDirection));
@@ -4347,7 +4406,9 @@ void main() {
 
     vec3 untimedColor = dayColor * faceLight * uCloudBrightness;
     vec3 cloudColor;
-    if (uReferenceCycle > .5) {
+    if (luminousCrown) {
+        cloudColor = untimedColor;
+    } else if (uReferenceCycle > .5) {
         float skyFacing = smoothstep(-.7, .8, shadingNormal.y);
         vec3 phaseLight = mix(uCloudPhaseBottom, uCloudPhaseTop, skyFacing);
         // The phase palette already contains its exposure. Avoid multiplying
@@ -4381,7 +4442,7 @@ void main() {
     vec3 transmittedPhase = mix(vec3(1.0), mix(uCloudPhaseTop, vec3(1.0), .45), uCloudTimeTintStrength);
     vec3 transmittedColor = transmittedPhase * mix(vec3(1.),uSunColor,.32);
     transmittedColor = mix(vec3(1.0), transmittedColor, uCloudEnvironmentInfluence);
-    cloudColor = mix(cloudColor, max(cloudColor,transmittedColor), forwardLight * transmission * .65);
+    if (!luminousCrown) cloudColor = mix(cloudColor, max(cloudColor,transmittedColor), forwardLight * transmission * .65);
     if (uCloudStyle == 2) {
         float wrappedEdge = bevelMask * (.25 + .75 * forwardLight);
         cloudColor += uCloudEdgeColor * wrappedEdge * transmission * uDaylight * .24;
@@ -4413,7 +4474,9 @@ void main() {
         float cellPixels = cellSize / max(rayFootprint * hitDistance, .00001);
         alpha *= smoothstep(.75, 1.75, cellPixels);
     }
-    alpha *= mix(1.0, .68, fogAmount);
+    if (uCloudStyle != 3) alpha *= mix(1.0, .68, fogAmount);
+    if (luminousCrown) alpha *= mix(1.0 - .42 * transmission, 1.0,
+        smoothstep(.04, .80, cloudHeightPosition));
     if (uCloudStyle == 2 && uCloudOpacity < .999) alpha *= 1.0 - bevelMask * transmission * .18;
     if (uEnvironmentVisibilityPass) { gl_FragColor=vec4(0.,0.,0.,clamp(alpha,0.,1.)); return; }
     if (uEnvironmentBloomPass) {
@@ -5943,7 +6006,7 @@ void main() {
                 cloudMaterial.uniforms.uCloudOpacity.value = state.cloudOpacity;
                 cloudMaterial.uniforms.uCloudTime.value = updateCloudDerivedUniforms();
                 cloudMaterial.uniforms.uCloudMode.value = cloudTextureMode;
-                cloudMaterial.uniforms.uCloudStyle.value = settings.cloud_style === 'vibrant_visuals' ? 2 : (settings.cloud_style === 'rendercraft' ? 1 : 0);
+                cloudMaterial.uniforms.uCloudStyle.value = CLOUD_STYLE_PROFILES[settings.cloud_style].index;
                 cloudMaterial.uniforms.uCloudTexture.value = activeCloudTexture;
                 const cloudTextureSize = getTextureSize(activeCloudTexture);
                 cloudMaterial.uniforms.uCloudTextureSize.value.set(cloudTextureSize[0], cloudTextureSize[1]);
@@ -5957,7 +6020,7 @@ void main() {
                 );
                 cloudMaterial.uniforms.uCloudHierarchyEnabled.value = occupancy?.conservative ? 1 : 0;
                 // The selected cloud material is independent of its sky preset or user copy.
-                const vibrantCloudModel = settings.cloud_style === 'vibrant_visuals';
+                const vibrantCloudModel = usesOpticalCloudStyle(settings.cloud_style);
                 cloudMaterial.uniforms.uCloudBevelEnabled.value = settings.cloud_bevel_enabled;
                 cloudMaterial.uniforms.uCloudScatteringStrength.value = state.cloudScatteringStrength;
                 cloudMaterial.uniforms.uCloudScatteringSize.value = state.cloudScatteringSize;
@@ -6117,7 +6180,161 @@ void main() {
         }
     }
 
+    // The compact sample shows actual environment colors and any resident
+    // cloud mask. The separate capture action shows the real composited viewport.
+    const environmentPreviewViews = new WeakMap();
+
+    function drawEnvironmentCloudSample(view, state) {
+        const texture = skyMaterial?.uniforms?.uCloudTexture?.value;
+        const image = texture?.image;
+        if (!state.cloudOpacity || !texture || [fallbackTexture, missingSkyTexture].includes(texture) || !image) {
+            view.mask.hidden = true;
+            return;
+        }
+        view.mask.hidden = false;
+        view.mask.style.opacity = String(clamp(state.cloudOpacity * 0.76, 0, 0.76));
+        if (view.texture === texture && view.image === image && view.textureVersion === texture.version) return;
+        const occupancy = cloudOccupancyCache.get(texture)?.texture?.image;
+        try {
+            const context = view.mask.getContext('2d');
+            const {width, height} = view.mask;
+            if (!context) return;
+            context.clearRect(0, 0, width, height);
+            context.imageSmoothingEnabled = false;
+            if (occupancy?.data && occupancy.width && occupancy.height) {
+                const pixels = context.createImageData(width, height);
+                for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+                    const i = (y * width + x) * 4;
+                    const j = (Math.floor(y * occupancy.height / height) * occupancy.width
+                        + Math.floor(x * occupancy.width / width)) * 4;
+                    pixels.data[i] = pixels.data[i + 1] = pixels.data[i + 2] = 255;
+                    pixels.data[i + 3] = occupancy.data[j];
+                }
+                context.putImageData(pixels, 0, 0);
+            } else if (!image.data) {
+                context.drawImage(image, 0, 0, width, height);
+            } else {
+                view.mask.hidden = true;
+                return;
+            }
+            view.texture = texture;
+            view.image = image;
+            view.textureVersion = texture.version;
+        } catch {
+            // A resource can be between texture creation and image decoding.
+            view.mask.hidden = true;
+        }
+    }
+
+    function getEnvironmentPreviewView() {
+        const control = environmentPanel?.form?.form_data?._environment_preview;
+        if (!control?.node || !environmentPanel.node?.getClientRects?.().length) return null;
+        let view = environmentPreviewViews.get(control.node);
+        if (view) return view;
+        const figure = document.createElement('figure');
+        figure.className = 'lf-environment-preview';
+        const art = document.createElement('div');
+        art.className = 'lf-environment-preview-art';
+        art.setAttribute('aria-hidden', 'true');
+        const mask = document.createElement('canvas');
+        mask.className = 'lf-environment-preview-mask';
+        mask.width = 96;
+        mask.height = 36;
+        mask.hidden = true;
+        const capture = document.createElement('img');
+        capture.className = 'lf-environment-preview-capture';
+        capture.alt = '';
+        capture.hidden = true;
+        const caption = document.createElement('figcaption');
+        const text = document.createElement('span');
+        const swatches = document.createElement('span');
+        swatches.className = 'lf-environment-preview-swatches';
+        swatches.setAttribute('aria-hidden', 'true');
+        swatches.append(document.createElement('i'), document.createElement('i'), document.createElement('i'));
+        art.append(mask, capture);
+        caption.append(text, swatches);
+        figure.append(art, caption);
+        control.node.replaceChildren(figure);
+        view = {figure, art, mask, capture, text, swatches, lastUpdate: -Infinity, generation: 0, shot: false};
+        environmentPreviewViews.set(control.node, view);
+        return view;
+    }
+
+    function refreshEnvironmentPreview(state, cause) {
+        const view = getEnvironmentPreviewView();
+        if (!view) return;
+        const animated = cause === 'animation';
+        if (animated && (view.shot || performance.now() - view.lastUpdate < 250)) return;
+        if (!animated && cause !== 'navigation') {
+            view.generation++;
+            view.shot = false;
+            view.capture.hidden = true;
+            view.capture.removeAttribute('src');
+        }
+        if (view.shot || view.figure.getClientRects().length === 0) return;
+        view.lastUpdate = performance.now();
+        state ||= getLightingState();
+        const dimension = isCycleSky() && getDimensionAtmosphere();
+        const skyTop = rgbArrayToHex(dimension ? hexToRgb(dimension.zenith) : state.zenithColor);
+        const skyHorizon = rgbArrayToHex(dimension ? hexToRgb(dimension.horizon) : state.horizonColor);
+        const clouds = environmentPanelCategory === 'atmosphere' &&
+            ['clouds', 'appearance'].includes(getEnvironmentPanelFocus('atmosphere')?.id);
+        const lighting = environmentPanelCategory === 'lighting';
+        const tint = clouds
+            ? [state.cloudTopColor, state.cloudSunSideColor, state.cloudBottomColor]
+            : lighting ? [state.sunColor, state.ambientSkyColor, state.ambientGroundColor] : [];
+        const paint = 'linear-gradient(180deg, ' + skyTop + ', ' + skyHorizon + ')';
+        if (view.art.style.backgroundImage !== paint) view.art.style.backgroundImage = paint;
+        const caption = tr(clouds ? 'lightflow_environment.preview.clouds' :
+            lighting ? 'lightflow_environment.preview.light' : 'lightflow_environment.preview.sky');
+        view.text.textContent = caption + (isCycleSky() ? ' · ' + formatSkyClockTime(settings.time) : '');
+        view.swatches.hidden = !tint[0] || (clouds && !state.cloudOpacity);
+        if (!view.swatches.hidden) [...view.swatches.children].forEach((node, i) => {
+            node.style.backgroundColor = rgbArrayToHex(tint[i]);
+        });
+        if (clouds || environmentPanelCategory === 'sky') drawEnvironmentCloudSample(view, state);
+        else view.mask.hidden = true;
+    }
+
+    function canCaptureEnvironmentPreview() {
+        const engine = window.ShaderEngine;
+        return !window.LightManagerStudioRenderSession &&
+            !engine?.shouldDeferPreviewRenderForShaderWarmup?.() &&
+            !engine?.shaderWarmupProgressSession?.firstPreviewDrawPending;
+    }
+
+    function captureEnvironmentPreview() {
+        const view = getEnvironmentPreviewView();
+        const preview = window.Preview?.selected || window.main_preview;
+        if (!view || !preview?.screenshot || !canCaptureEnvironmentPreview()) {
+            Blockbench.showQuickMessage(tr('lightflow_environment.preview.unavailable'));
+            return;
+        }
+        const generation = ++view.generation;
+        const clock = formatSkyClockTime(settings.time);
+        try {
+            preview.screenshot({width: 360, height: 144, crop: false}, data => {
+                if (generation !== view.generation || view !== getEnvironmentPreviewView()) return;
+                if (!canCaptureEnvironmentPreview() || typeof data !== 'string' || !data.startsWith('data:image/')) {
+                    Blockbench.showQuickMessage(tr('lightflow_environment.preview.unavailable'));
+                    return;
+                }
+                view.shot = true;
+                view.capture.src = data;
+                view.capture.hidden = false;
+                view.mask.hidden = true;
+                view.swatches.hidden = true;
+                view.text.textContent = tr('lightflow_environment.preview.frame') +
+                    (isCycleSky() ? ' · ' + clock : '');
+            });
+        } catch {
+            Blockbench.showQuickMessage(tr('lightflow_environment.preview.unavailable'));
+        }
+    }
+
     function dispatchChanged(cause, state = getLightingState()) {
+        if (!window.LightManagerStudioRenderSession && environmentPanel?.form?.form_data?._environment_preview)
+            refreshEnvironmentPreview(state, cause);
         const detail = { cause: cause || 'settings', settings: Object.assign({}, settings), state };
         try {
             window.dispatchEvent(new CustomEvent('lightflow_environment_changed', { detail }));
@@ -6165,6 +6382,7 @@ void main() {
             syncingEnvironmentPanel = false;
         }
         if (refreshLayout) environmentPanel.form.update();
+        if (controls._environment_preview) refreshEnvironmentPreview(null, "navigation");
     }
 
     function rebuildEnvironmentPanelForm(options = {}) {
@@ -6245,6 +6463,7 @@ void main() {
                     : (ENVIRONMENT_CLOUD_TIME_SECTIONS[environmentCloudTimeSection] || []).includes(key));
         }
         form.update();
+        if (controls._environment_preview) refreshEnvironmentPreview(null, 'navigation');
         const scrollContainer = environmentPanel.node?.querySelector?.('.form') || form.node;
         if (options.resetScroll) scrollContainer.scrollTop = 0;
         else if (options.restoreCategoryScroll) scrollContainer.scrollTop = environmentPanelCategoryScroll[environmentPanelCategory] || 0;
@@ -7166,7 +7385,7 @@ void main() {
         moon_blend_mode: { preset: 'auto_awesome', alpha: 'layers', additive: 'add', multiply: 'close' },
         moon_texture_layout: { atlas: 'grid_view', single: 'crop_square' },
         cloud_mode: { procedural: 'grain', vanilla: 'cloud', texture: 'texture' },
-        cloud_style: { vanilla: 'cloud_queue', rendercraft: 'view_in_ar', vibrant_visuals: 'auto_awesome' },
+        cloud_style: Object.fromEntries(Object.entries(CLOUD_STYLE_PROFILES).map(([id, profile]) => [id, profile.icon])),
         cloud_palette_mode: { preset: 'palette', custom: 'colorize' },
         shadow_resolution: { 256: 'grid_4x4', 512: 'grid_4x4', 1024: 'grid_on', 2048: 'grid_on', 4096: 'high_quality', 8192: 'high_quality' },
         studio_shadow_resolution: { 0: 'monitor', 256: 'switch_access', 512: 'high_density', 1024: '1k', 2048: '2k', 4096: '4k', 8192: '8k', 16384: 'pages' }
@@ -7411,6 +7630,66 @@ void main() {
             #lightflow_environment_composer_dialog .custom_checkbox:hover,
             #lightflow_environment_composer_dialog .light_manager_action_button:hover {
                 background: var(--color-button);
+            }
+            #panel_lightflow_environment_panel .form_bar__environment_preview.light_manager_bar_display_row,
+            #panel_lightflow_environment_panel .form_bar__environment_preview .bar_display {
+                height: auto !important; max-height: none !important; flex-shrink: 0;
+            }
+            #panel_lightflow_environment_panel .form_bar__environment_capture {
+                margin: 0 0 4px; min-height: 30px; height: auto;
+            }
+            #panel_lightflow_environment_panel .lf-environment-preview {
+                width: 100%; min-width: 0; margin: 2px 0 5px;
+                border: 1px solid var(--color-border); border-radius: 8px;
+                background: var(--color-back); overflow: hidden;
+            }
+            #panel_lightflow_environment_panel .lf-environment-preview-art {
+                height: clamp(58px, 9vh, 88px); position: relative; isolation: isolate;
+                background: var(--color-button); overflow: hidden;
+            }
+            #panel_lightflow_environment_panel .lf-environment-preview-art > :is(canvas, img) {
+                position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;
+            }
+            #panel_lightflow_environment_panel .lf-environment-preview-art > :is(canvas, img)[hidden] { display: none; }
+            #panel_lightflow_environment_panel .lf-environment-preview-art > canvas.lf-environment-preview-mask {
+                object-fit: cover; image-rendering: pixelated; mix-blend-mode: screen;
+            }
+            #panel_lightflow_environment_panel .lf-environment-preview-art > img {
+                object-fit: contain; background: var(--color-back);
+            }
+            #panel_lightflow_environment_panel .lf-environment-preview figcaption {
+                display: flex; justify-content: space-between; align-items: center; gap: 6px;
+                padding: 4px 8px; min-height: 23px; box-sizing: border-box;
+                font-size: 11px; line-height: 1.35; color: var(--color-text);
+            }
+            #panel_lightflow_environment_panel .lf-environment-preview figcaption > span:first-child {
+                min-width: 0; overflow-wrap: anywhere;
+            }
+            #panel_lightflow_environment_panel .lf-environment-preview-swatches { display: flex; gap: 3px; flex: none; }
+            #panel_lightflow_environment_panel .lf-environment-preview-swatches[hidden] { display: none; }
+            #panel_lightflow_environment_panel .lf-environment-preview-swatches > i {
+                width: 11px; height: 11px; border: 1px solid var(--color-border); border-radius: 3px;
+            }
+            #panel_lightflow_environment_panel [class*="form_bar__environment_focus_"] .light_manager_horizontal_select {
+                background: transparent !important; border-color: transparent !important;
+                gap: 3px; padding: 0 1px;
+            }
+            #panel_lightflow_environment_panel [class*="form_bar__environment_focus_"] .horizontal_select_btn {
+                border: 0 !important; border-radius: 6px !important;
+            }
+            #panel_lightflow_environment_panel [class*="form_bar__environment_focus_"] .horizontal_select_btn.selected {
+                background: color-mix(in srgb, var(--color-accent) 17%, var(--color-ui)) !important;
+                color: var(--color-text) !important;
+            }
+            #panel_lightflow_environment_panel .form_bar__environment_category .horizontal_select_btn,
+            #panel_lightflow_environment_panel [class*="form_bar__environment_focus_"] .horizontal_select_btn {
+                min-width: 0; padding-inline: 4px; column-gap: 4px;
+            }
+            #panel_lightflow_environment_panel :is(.form_bar__environment_category, [class*="form_bar__environment_focus_"]) .horizontal_select_icon {
+                flex: none; font-size: 15px; width: 15px;
+            }
+            #panel_lightflow_environment_panel :is(.form_bar__environment_category, [class*="form_bar__environment_focus_"]) .horizontal_select_label {
+                white-space: normal; overflow-wrap: anywhere; line-height: 1.15;
             }
             .lightflow_environment_sky_presets_menu {
                 min-width: 270px;
@@ -7707,7 +7986,9 @@ void main() {
             cloud_mode: { type: 'select', label: 'lightflow_environment.field.cloud_mode', value: settings.cloud_mode,
                 options: { procedural: 'lightflow_environment.option.cloud_procedural', vanilla: 'lightflow_environment.option.cloud_vanilla', texture: 'lightflow_environment.option.cloud_texture' }, condition: form => !!form.clouds_enabled },
             cloud_style: { type: 'select', label: 'lightflow_environment.field.cloud_style', value: settings.cloud_style,
-                options: { vanilla: 'lightflow_environment.option.cloud_style_vanilla', rendercraft: 'lightflow_environment.option.cloud_style_rendercraft', vibrant_visuals: 'lightflow_environment.option.cloud_style_vibrant' }, condition: form => !!form.clouds_enabled },
+                options: Object.fromEntries(Object.entries(CLOUD_STYLE_PROFILES).map(([id, profile]) => [id, {
+                    name: profile.label, icon: profile.icon, description: profile.label + '_desc'
+                }])), condition: form => !!form.clouds_enabled },
             cloud_palette_mode: { type: 'select', label: 'lightflow_environment.field.cloud_palette_mode', value: settings.cloud_palette_mode,
                 options: { preset: 'lightflow_environment.option.cloud_palette_preset', custom: 'lightflow_environment.option.cloud_palette_custom' },
                 condition: form => !!form.clouds_enabled },
@@ -7736,47 +8017,47 @@ void main() {
             cloud_bottom_color: { type: 'color', label: 'lightflow_environment.field.cloud_bottom_color', value: settings.cloud_bottom_color,
                 condition: form => !!form.clouds_enabled && form.cloud_palette_mode === 'custom' },
             cloud_edge_color: { type: 'color', label: 'lightflow_environment.field.cloud_edge_color', value: settings.cloud_edge_color,
-                condition: form => !!form.clouds_enabled && form.cloud_style !== 'vanilla' && form.cloud_palette_mode === 'custom' },
+                condition: form => !!form.clouds_enabled && ['rendercraft', 'silver_lining'].includes(form.cloud_style) && form.cloud_palette_mode === 'custom' },
             cloud_shadow_bevel_color: { type: 'color', label: 'lightflow_environment.field.cloud_shadow_bevel_color', value: settings.cloud_shadow_bevel_color,
-                condition: form => !!form.clouds_enabled && form.cloud_style !== 'vanilla' && form.cloud_bevel_enabled !== false && form.cloud_palette_mode === 'custom' },
+                condition: form => !!form.clouds_enabled && form.cloud_style === 'rendercraft' && form.cloud_bevel_enabled !== false && form.cloud_palette_mode === 'custom' },
             cloud_bevel_enabled: { type: 'checkbox', label: 'lightflow_environment.field.cloud_bevel_enabled', value: settings.cloud_bevel_enabled,
-                condition: form => !!form.clouds_enabled && form.cloud_style !== 'vanilla' },
+                condition: form => !!form.clouds_enabled && ['rendercraft','vibrant_visuals','silver_lining'].includes(form.cloud_style) },
             cloud_scattering_strength: { type: 'range', label: 'lightflow_environment.field.cloud_scattering_strength', description: 'lightflow_environment.info.cloud_scattering_strength', value: settings.cloud_scattering_strength, reset_value: DEFAULT_SETTINGS.cloud_scattering_strength, min: 0, max: 3, step: 0.02,
-                condition: form => !!form.clouds_enabled && form.cloud_style === 'vibrant_visuals' },
+                condition: form => !!form.clouds_enabled && usesOpticalCloudStyle(form.cloud_style) },
             cloud_gradient_thickness: { type: 'range', label: 'lightflow_environment.field.cloud_gradient_thickness', description: 'lightflow_environment.info.cloud_gradient_thickness', value: settings.cloud_gradient_thickness, reset_value: DEFAULT_SETTINGS.cloud_gradient_thickness, min: 0, max: 8, step: 0.05,
-                condition: form => !!form.clouds_enabled && form.cloud_style === 'vibrant_visuals' },
+                condition: form => !!form.clouds_enabled && usesOpticalCloudStyle(form.cloud_style) },
             cloud_gradient_alpha: { type: 'range', label: 'lightflow_environment.field.cloud_gradient_alpha', description: 'lightflow_environment.info.cloud_gradient_alpha', value: settings.cloud_gradient_alpha, reset_value: DEFAULT_SETTINGS.cloud_gradient_alpha, min: 0, max: 1, step: 0.01,
-                condition: form => !!form.clouds_enabled && form.cloud_style === 'vibrant_visuals' },
+                condition: form => !!form.clouds_enabled && usesOpticalCloudStyle(form.cloud_style) },
             cloud_view_response: { type: 'range', label: 'lightflow_environment.field.cloud_view_response', description: 'lightflow_environment.info.cloud_view_response', value: settings.cloud_view_response, reset_value: DEFAULT_SETTINGS.cloud_view_response, min: 0, max: 1, step: 0.01,
-                condition: form => !!form.clouds_enabled && form.cloud_style === 'vibrant_visuals' },
+                condition: form => !!form.clouds_enabled && usesOpticalCloudStyle(form.cloud_style) },
             cloud_edge_hardness: { type: 'range', label: 'lightflow_environment.field.cloud_edge_hardness', description: 'lightflow_environment.info.cloud_edge_hardness', value: settings.cloud_edge_hardness, reset_value: DEFAULT_SETTINGS.cloud_edge_hardness, min: 0, max: 1, step: 0.01,
-                condition: form => !!form.clouds_enabled && form.cloud_style === 'vibrant_visuals' },
+                condition: form => !!form.clouds_enabled && usesOpticalCloudStyle(form.cloud_style) },
             cloud_scattering_size: { type: 'range', label: 'lightflow_environment.field.cloud_scattering_size', description: 'lightflow_environment.info.cloud_scattering_size', value: settings.cloud_scattering_size, reset_value: DEFAULT_SETTINGS.cloud_scattering_size, min: 0.1, max: 4, step: 0.05,
-                condition: form => !!form.clouds_enabled && form.cloud_style === 'vibrant_visuals' },
+                condition: form => !!form.clouds_enabled && usesOpticalCloudStyle(form.cloud_style) },
             cloud_optical_thickness: { type: 'range', label: 'lightflow_environment.field.cloud_optical_thickness', description: 'lightflow_environment.info.cloud_optical_thickness', value: settings.cloud_optical_thickness, reset_value: DEFAULT_SETTINGS.cloud_optical_thickness, min: 0.05, max: 4, step: 0.05,
-                condition: form => !!form.clouds_enabled && form.cloud_style === 'vibrant_visuals' },
+                condition: form => !!form.clouds_enabled && usesOpticalCloudStyle(form.cloud_style) },
             cloud_phase_anisotropy: { type: 'range', label: 'lightflow_environment.field.cloud_phase_anisotropy', description: 'lightflow_environment.info.cloud_phase_anisotropy', value: settings.cloud_phase_anisotropy, reset_value: DEFAULT_SETTINGS.cloud_phase_anisotropy, min: 0, max: 0.85, step: 0.01,
-                condition: form => !!form.clouds_enabled && form.cloud_style === 'vibrant_visuals' },
+                condition: form => !!form.clouds_enabled && usesOpticalCloudStyle(form.cloud_style) },
             cloud_density_variation: { type: 'range', label: 'lightflow_environment.field.cloud_density_variation', description: 'lightflow_environment.info.cloud_density_variation', value: settings.cloud_density_variation, reset_value: DEFAULT_SETTINGS.cloud_density_variation, min: 0, max: 0.3, step: 0.01,
-                condition: form => !!form.clouds_enabled && form.cloud_style === 'vibrant_visuals' },
+                condition: form => !!form.clouds_enabled && usesOpticalCloudStyle(form.cloud_style) },
             cloud_bevel_width: { type: 'range', label: 'lightflow_environment.field.cloud_bevel_width', value: settings.cloud_bevel_width, reset_value: RENDERCRAFT_CLOUD_BEVEL_DEFAULTS.width, min: 0, max: 0.45, step: 0.005,
-                condition: form => !!form.clouds_enabled && form.cloud_style !== 'vanilla' && form.cloud_bevel_enabled !== false },
+                condition: form => !!form.clouds_enabled && ['rendercraft','vibrant_visuals','silver_lining'].includes(form.cloud_style) && form.cloud_bevel_enabled !== false },
             cloud_bevel_smooth: { type: 'checkbox', label: 'lightflow_environment.field.cloud_bevel_smooth', value: settings.cloud_bevel_smooth,
-                condition: form => !!form.clouds_enabled && form.cloud_style !== 'vanilla' && form.cloud_bevel_enabled !== false },
+                condition: form => !!form.clouds_enabled && form.cloud_style === 'rendercraft' && form.cloud_bevel_enabled !== false },
             cloud_bevel_softness: { type: 'range', label: 'lightflow_environment.field.cloud_bevel_softness', value: settings.cloud_bevel_softness, reset_value: RENDERCRAFT_CLOUD_BEVEL_DEFAULTS.softness, min: 0, max: 1, step: 0.01,
-                condition: form => !!form.clouds_enabled && form.cloud_style !== 'vanilla' && form.cloud_bevel_enabled !== false && !!form.cloud_bevel_smooth },
+                condition: form => !!form.clouds_enabled && form.cloud_style === 'rendercraft' && form.cloud_bevel_enabled !== false && !!form.cloud_bevel_smooth },
             cloud_bevel_roundness: { type: 'range', label: 'lightflow_environment.field.cloud_bevel_roundness', value: settings.cloud_bevel_roundness, reset_value: RENDERCRAFT_CLOUD_BEVEL_DEFAULTS.roundness, min: 0, max: 1, step: 0.01,
-                condition: form => !!form.clouds_enabled && form.cloud_style !== 'vanilla' && form.cloud_bevel_enabled !== false },
+                condition: form => !!form.clouds_enabled && form.cloud_style === 'rendercraft' && form.cloud_bevel_enabled !== false },
             cloud_bevel_strength: { type: 'range', label: 'lightflow_environment.field.cloud_bevel_strength', value: settings.cloud_bevel_strength, reset_value: RENDERCRAFT_CLOUD_BEVEL_DEFAULTS.strength, min: 0, max: 2, step: 0.02,
-                condition: form => !!form.clouds_enabled && form.cloud_style !== 'vanilla' && form.cloud_bevel_enabled !== false },
+                condition: form => !!form.clouds_enabled && ['rendercraft','vibrant_visuals','silver_lining'].includes(form.cloud_style) && form.cloud_bevel_enabled !== false },
             cloud_bevel_distance_fade: { type: 'checkbox', label: 'lightflow_environment.field.cloud_bevel_distance_fade', value: settings.cloud_bevel_distance_fade,
-                condition: form => !!form.clouds_enabled && form.cloud_style !== 'vanilla' && form.cloud_bevel_enabled !== false },
+                condition: form => !!form.clouds_enabled && form.cloud_style === 'rendercraft' && form.cloud_bevel_enabled !== false },
             cloud_bevel_distance_min_scale: { type: 'range', label: 'lightflow_environment.field.cloud_bevel_distance_min_scale', value: settings.cloud_bevel_distance_min_scale, min: 0.02, max: 1, step: 0.01,
-                condition: form => !!form.clouds_enabled && form.cloud_style !== 'vanilla' && form.cloud_bevel_enabled !== false && !!form.cloud_bevel_distance_fade },
+                condition: form => !!form.clouds_enabled && form.cloud_style === 'rendercraft' && form.cloud_bevel_enabled !== false && !!form.cloud_bevel_distance_fade },
             cloud_edge_strength: { type: 'range', label: 'lightflow_environment.field.cloud_edge_strength', value: settings.cloud_edge_strength, min: 0, max: 2, step: 0.02,
-                condition: form => !!form.clouds_enabled && form.cloud_style !== 'vanilla' },
+                condition: form => !!form.clouds_enabled && ['rendercraft','vibrant_visuals','silver_lining'].includes(form.cloud_style) },
             cloud_shadow_bevel_strength: { type: 'range', label: 'lightflow_environment.field.cloud_shadow_bevel_strength', value: settings.cloud_shadow_bevel_strength, min: 0, max: 2, step: 0.02,
-                condition: form => !!form.clouds_enabled && form.cloud_style !== 'vanilla' && form.cloud_bevel_enabled !== false },
+                condition: form => !!form.clouds_enabled && form.cloud_style === 'rendercraft' && form.cloud_bevel_enabled !== false },
             cloud_environment_influence: { type: 'range', label: 'lightflow_environment.field.cloud_environment_influence',
                 description: 'lightflow_environment.info.cloud_environment_influence', value: settings.cloud_environment_influence,
                 min: 0, max: 1, step: 0.01, condition: form => !!form.clouds_enabled },
@@ -8035,19 +8316,19 @@ void main() {
     // Full settings still live in the same destinations and search spans all.
     const ENVIRONMENT_PANEL_FOCUS = Object.freeze({
         sky: [
-            { id: 'time', label: 'lightflow_environment.focus.time', groups: ['time'] },
-            { id: 'colors', label: 'lightflow_environment.focus.colors', groups: ['sky'] },
-            { id: 'celestial', label: 'lightflow_environment.focus.celestial', groups: ['celestial', 'moon', 'stars'] }
+            { id: 'time', label: 'lightflow_environment.focus.time', icon: 'schedule', groups: ['time'] },
+            { id: 'colors', label: 'lightflow_environment.focus.colors', icon: 'gradient', groups: ['sky'] },
+            { id: 'celestial', label: 'lightflow_environment.focus.celestial', icon: 'nights_stay', groups: ['celestial', 'moon', 'stars'] }
         ],
         atmosphere: [
-            { id: 'clouds', label: 'lightflow_environment.focus.clouds', groups: ['clouds', 'cloud_motion'] },
-            { id: 'appearance', label: 'lightflow_environment.focus.appearance', groups: ['cloud_palette', 'cloud_lighting', 'cloud_detail'] },
-            { id: 'distance', label: 'lightflow_environment.focus.distance', groups: ['fog', 'fog_texture', 'distance_grade'] }
+            { id: 'clouds', label: 'lightflow_environment.focus.clouds', icon: 'cloud', groups: ['clouds', 'cloud_motion'] },
+            { id: 'appearance', label: 'lightflow_environment.focus.appearance', icon: 'palette', groups: ['cloud_palette', 'cloud_lighting', 'cloud_detail'] },
+            { id: 'distance', label: 'lightflow_environment.focus.distance', icon: 'foggy', groups: ['fog', 'fog_texture', 'distance_grade'] }
         ],
         lighting: [
-            { id: 'sources', label: 'lightflow_environment.focus.sources', groups: ['ambient', 'sun_light', 'moon_light'] },
-            { id: 'bloom', label: 'lightflow_environment.focus.bloom', groups: ['bloom'] },
-            { id: 'shadows', label: 'lightflow_environment.focus.shadows', groups: ['shadows'] }
+            { id: 'sources', label: 'lightflow_environment.focus.sources', icon: 'lightbulb', groups: ['ambient', 'sun_light', 'moon_light'] },
+            { id: 'bloom', label: 'lightflow_environment.focus.bloom', icon: 'flare', groups: ['bloom'] },
+            { id: 'shadows', label: 'lightflow_environment.focus.shadows', icon: 'ev_shadow', groups: ['shadows'] }
         ]
     });
     const BACKDROP_SKY_FIELDS = ['backdrop_color', 'sky_show_celestials'];
@@ -8102,12 +8383,13 @@ void main() {
         celestial: ['sun_mode', 'sun_color', 'celestial_size', 'sun_glare', 'lens_flare_enabled'],
         moon: ['moon_phase', 'moon_mode', 'moon_color', 'moon_size'],
         stars: ['stars_enabled', 'star_brightness'],
-        fog: ['distance_look_presets', 'distance_fog_enabled', 'distance_fog_color_mode', 'distance_fog_start', 'distance_fog_end', 'distance_fog_max_opacity'],
+        fog: ['distance_look_presets', 'distance_fog_enabled', 'distance_fog_color_mode', 'distance_fog_fixed_color', 'distance_fog_start', 'distance_fog_end', 'distance_fog_max_opacity'],
         distance_grade: ['distance_grade_enabled', 'distance_grade_saturation', 'distance_grade_contrast'],
-        clouds: ['clouds_enabled', 'cloud_mode', 'cloud_style', 'cloud_time_profiles_enabled',
+        clouds: ['clouds_enabled', 'cloud_mode', 'cloud_style', 'cloud_texture_uuid', 'cloud_time_profiles_enabled',
             'cloud_coverage', 'cloud_opacity', 'cloud_scale', 'cloud_height'],
         cloud_motion: ['cloud_paused', 'cloud_speed', 'cloud_direction'],
-        cloud_palette: ['cloud_palette_mode', 'cloud_color', 'cloud_brightness'],
+        cloud_palette: ['cloud_palette_mode', 'cloud_top_color', 'cloud_bottom_color', 'cloud_brightness'],
+        cloud_lighting: ['cloud_lighting_mode', 'cloud_environment_influence'],
         ambient: ['environment_strength', 'ambient_fill_color_mode', 'ambient_fill_shape'],
         sun_light: ['sun_enabled', 'sun_azimuth', 'sun_intensity', 'sun_light_color_mode', 'sun_key_light_enabled', 'sun_key_light_weight'],
         moon_light: ['moon_intensity', 'moon_light_color_mode'],
@@ -9336,13 +9618,23 @@ void main() {
                 color: 'var(--color-subtle_text)',
                 condition: form => form?.enabled === false
             },
+            _environment_preview: {
+                type: 'bar_display', paragraph: true, search_ignore: true, padding_left: 0, padding_right: 0,
+                condition: result => result.enabled !== false
+            },
+            _environment_capture: {
+                type: 'action_button', semantic_button: true, icon: 'photo_camera',
+                text: 'lightflow_environment.preview.capture',
+                description: 'lightflow_environment.preview.capture_hint', search_ignore: true,
+                condition: result => result.enabled !== false, click: () => captureEnvironmentPreview()
+            },
             _environment_category: design.tabs({
                 value: environmentPanelCategory,
                 description: 'light_manager.ui.sections',
                 options: {
-                    sky: { name: 'lightflow_environment.panel.category_sky' },
-                    atmosphere: { name: 'lightflow_environment.panel.category_atmosphere' },
-                    lighting: { name: 'lightflow_environment.panel.category_lighting' }
+                    sky: { name: 'lightflow_environment.panel.category_sky', icon: 'wb_twilight' },
+                    atmosphere: { name: 'lightflow_environment.panel.category_atmosphere', icon: 'cloud' },
+                    lighting: { name: 'lightflow_environment.panel.category_lighting', icon: 'light_mode' }
                 }
             }),
             _environment_edit_copy: {
@@ -9359,7 +9651,7 @@ void main() {
                     description: 'lightflow_environment.panel.focus_hint',
                     multi_select: false,
                     condition: () => environmentPanelCategory === category,
-                    options: Object.fromEntries(getEnvironmentPanelTopics(category).map(topic => [topic.id, { name: topic.label }]))
+                    options: Object.fromEntries(getEnvironmentPanelTopics(category).map(topic => [topic.id, { name: topic.label, icon: topic.icon }]))
                 })
             ])),
             _environment_search: design.search({
@@ -9371,7 +9663,7 @@ void main() {
                 value: environmentPanelDetail === 'all',
                 label: 'lightflow_environment.panel.advanced',
                 description: 'lightflow_environment.panel.detail_hint',
-                layout: 'space_between', padding: '0 6px', icon_size: '18px'
+                layout: 'space_between', padding: '0 6px', icon_size: '18px', search_ignore: true
             })
         };
         const activeFocus = getEnvironmentPanelFocus(environmentPanelCategory);
@@ -9895,10 +10187,11 @@ void main() {
                 {cloud_time_profiles_enabled:false, cloud_palette_mode:'custom'});
             if (values.cloud_time_section !== fieldCategory(key)) return false;
             if (definition.condition && !Condition(definition.condition,context)) return false;
-            const sculpted = settings.cloud_style === 'vibrant_visuals';
+            const sculpted = usesOpticalCloudStyle(settings.cloud_style);
             // These older bevel controls have no consumer in the optical shader.
             if (sculpted && ['cloud_bevel_softness','cloud_bevel_roundness','cloud_bevel_distance_min_scale',
-                'cloud_shadow_bevel_color','cloud_shadow_bevel_strength','cloud_edge_color'].includes(key)) return false;
+                'cloud_shadow_bevel_color','cloud_shadow_bevel_strength'].includes(key)) return false;
+            if (settings.cloud_style === 'vibrant_visuals' && key === 'cloud_edge_color') return false;
             if (!settings.cloud_bevel_enabled && key.startsWith('cloud_bevel_')) return false;
             const gradient = context.cloud_gradient_thickness > 0 && context.cloud_gradient_alpha < 1;
             if (sculpted && ['cloud_edge_hardness','cloud_view_response'].includes(key) && !gradient) return false;
@@ -9941,7 +10234,7 @@ void main() {
             }
             form._cloud_effect_status = {type:'bar_display', icon:'info', paragraph:true, expand:true,
                 value:tr('lightflow_environment.info.cloud_effect_inactive'),
-                condition:values => settings.cloud_style === 'vibrant_visuals' && values.cloud_time_section === 'edges' &&
+                condition:values => usesOpticalCloudStyle(settings.cloud_style) && values.cloud_time_section === 'edges' &&
                     (values.cloud_gradient_thickness <= 0 || values.cloud_gradient_alpha >= 1 || values.cloud_scattering_strength <= 0)};
             form.add_time = {type: 'number', label: 'lightflow_environment.field.cloud_time_new',
                 value: newTime, min: 0, max: 23999, step: 1};
@@ -10345,6 +10638,13 @@ void main() {
             'lightflow_environment.panel.essentials_hint': 'Show everyday controls for the selected task',
             'lightflow_environment.panel.all_settings': 'Complete',
             'lightflow_environment.panel.all_settings_hint': 'Show all controls for the selected task; search finds everything',
+        'lightflow_environment.preview.sky': "Sky color sample",
+        'lightflow_environment.preview.clouds': "Cloud mask and colors",
+        'lightflow_environment.preview.light': "Light color sample",
+        'lightflow_environment.preview.frame': "Captured viewport",
+        'lightflow_environment.preview.capture': "Capture viewport",
+        'lightflow_environment.preview.capture_hint': "Shows the current view, including clouds and effects. Capture again to refresh it.",
+        'lightflow_environment.preview.unavailable': "The viewport is not ready to capture yet.",
         'lightflow_environment.panel.category_sky': 'Sky',
         'lightflow_environment.field.frame_clock': 'Selected time',
         'lightflow_environment.preview.coverage': 'Coverage',
@@ -10656,6 +10956,15 @@ void main() {
             'lightflow_environment.option.cloud_style_vanilla': 'Vanilla Flat Faces',
             'lightflow_environment.option.cloud_style_rendercraft': 'Rendercraft Beveled Faces',
             'lightflow_environment.option.cloud_style_vibrant': 'Vibrant Visuals Sculpted Faces',
+        'lightflow_environment.option.cloud_style_world_slabs': "World Slabs",
+        'lightflow_environment.option.cloud_style_silver_lining': "Silver Lining",
+        'lightflow_environment.option.cloud_style_luminous_crown': "Luminous Crown",
+        'lightflow_environment.option.cloud_style_luminous_crown_desc': "Bright crowns descend into soft shadow on each cloud wall.",
+        'lightflow_environment.option.cloud_style_vanilla_desc': "Flat Minecraft faces with the existing palette.",
+        'lightflow_environment.option.cloud_style_rendercraft_desc': "Beveled voxel faces with directional light.",
+        'lightflow_environment.option.cloud_style_vibrant_desc': "Sculpted volume with a cooler underside and warmer transmission.",
+        'lightflow_environment.option.cloud_style_world_slabs_desc': "Crisp world-height blocks. Matte sides, no bevel, sky-colored haze at distance.",
+        'lightflow_environment.option.cloud_style_silver_lining_desc': "Sculpted blocks with a brighter sun-facing contour and cooler center.",
             'lightflow_environment.field.cloud_coverage': 'Cloud Coverage',
             'lightflow_environment.field.cloud_opacity': 'Cloud Opacity',
             'lightflow_environment.field.cloud_speed': 'Cloud Speed',
@@ -10801,6 +11110,13 @@ void main() {
             'lightflow_environment.plugin.title': 'Entorno Lightflow',
             'lightflow_environment.panel.title': 'ENTORNO',
             'lightflow_environment.panel.disabled_hint': 'Activa Renderizar entorno para editar.',
+        'lightflow_environment.preview.sky': "Muestra de cielo",
+        'lightflow_environment.preview.clouds': "Máscara y colores de nubes",
+        'lightflow_environment.preview.light': "Muestra de iluminación",
+        'lightflow_environment.preview.frame': "Captura de la vista 3D",
+        'lightflow_environment.preview.capture': "Capturar vista 3D",
+        'lightflow_environment.preview.capture_hint': "Muestra la vista actual, incluidas las nubes y los efectos. Vuelve a capturar para actualizarla.",
+        'lightflow_environment.preview.unavailable': "La vista 3D todavía no está lista para capturar.",
         'lightflow_environment.panel.category_sky': 'Cielo',
         'lightflow_environment.field.frame_clock': 'Hora seleccionada',
         'lightflow_environment.preview.coverage': 'Cobertura',
@@ -11147,6 +11463,15 @@ void main() {
             'lightflow_environment.option.cloud_style_vanilla': 'Caras planas Vanilla',
             'lightflow_environment.option.cloud_style_rendercraft': 'Caras biseladas Rendercraft',
             'lightflow_environment.option.cloud_style_vibrant': 'Caras estilizadas Vibrant Visuals',
+        'lightflow_environment.option.cloud_style_world_slabs': "Losas de mundo",
+        'lightflow_environment.option.cloud_style_silver_lining': "Borde iluminado",
+        'lightflow_environment.option.cloud_style_luminous_crown': "Cima luminosa",
+        'lightflow_environment.option.cloud_style_luminous_crown_desc': "La luz de la cima se difumina hacia la base en cada nube.",
+        'lightflow_environment.option.cloud_style_vanilla_desc': "Caras planas de Minecraft con la paleta actual.",
+        'lightflow_environment.option.cloud_style_rendercraft_desc': "Caras voxel biseladas con luz direccional.",
+        'lightflow_environment.option.cloud_style_vibrant_desc': "Volumen esculpido con base más fría y luz cálida a contraluz.",
+        'lightflow_environment.option.cloud_style_world_slabs_desc': "Bloques a la altura del mundo. Caras mate, sin bisel y bruma con el color del cielo.",
+        'lightflow_environment.option.cloud_style_silver_lining_desc': "Bloques esculpidos con un borde más luminoso hacia el sol y centro más frío.",
             'lightflow_environment.field.cloud_coverage': 'Cobertura de nubes',
             'lightflow_environment.field.cloud_opacity': 'Opacidad de las nubes',
             'lightflow_environment.field.cloud_speed': 'Velocidad de las nubes',

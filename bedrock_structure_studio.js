@@ -4631,7 +4631,7 @@ const BedrockStructureParser = (() => {
         let name = originalName;
         const dye = value => JAVA_LEGACY_DYE_ALIASES[String(value || '').toLowerCase()] || String(value || '').toLowerCase();
         const wood = value => String(value || 'oak').toLowerCase().replace(/^roofed_oak$/, 'dark_oak');
-        const slabType = () => String(properties.type || (properties.half === 'top' ? 'top' : properties.half === 'bottom' ? 'bottom' : 'bottom')).toLowerCase();
+        const slabType = () => String(properties.type || (properties.half === 'top' ? 'top' : 'bottom')).toLowerCase();
 
         if (bare === 'planks' && properties.variant != null) {
             name = `minecraft:${wood(properties.variant)}_planks`;
@@ -6374,6 +6374,7 @@ const BedrockStructureStudioPlugin = (() => {
         rotate:'bedrock_structure_rotate_gizmo',
         line:'bedrock_structure_editor_line',shape:'bedrock_structure_editor_draw_shape',brush:'bedrock_structure_editor_brush',connected:'bedrock_structure_editor_connected',extrude:'bedrock_structure_editor_extrude',
         world_brush: 'bedrock_structure_world_brush',
+        feature_brush: 'bedrock_structure_feature_brush',
         select: 'bedrock_structure_select_tool',
         region: 'bedrock_structure_region_tool',
         place: 'bedrock_structure_place_tool',
@@ -7406,8 +7407,16 @@ const BedrockStructureStudioPlugin = (() => {
         },
     });
 
+    // A decoration over a support face is never an opaque full face, even
+    // when its flipbook bypasses the atlas or its shape is supplied by a pack.
+    const SURFACE_ATTACHMENT_BLOCK_NAMES = ['glow_lichen', 'sculk_vein', 'resin_clump'];
+    const SURFACE_ATTACHMENT_BLOCKS = new Set(SURFACE_ATTACHMENT_BLOCK_NAMES);
+    function isSurfaceAttachmentBlock(block) {
+        return SURFACE_ATTACHMENT_BLOCKS.has(String(block || '').replace(/^minecraft:/, ''));
+    }
+
     defineBlockShape('surface_attachments', {
-        names: ['glow_lichen','sculk_vein','resin_clump'],
+        names: SURFACE_ATTACHMENT_BLOCK_NAMES,
         occludes: false,
         build: ({states}) => {
             const bits = Math.floor(stateNumber(states,0,'multi_face_direction_bits','vine_direction_bits'));
@@ -8750,13 +8759,6 @@ const BedrockStructureStudioPlugin = (() => {
         return BedrockStructureParser.NBT.fromJS(value);
     }
 
-    function parseSourcePosition(value) {
-        if (typeof value !== 'string' || !value) return null;
-        const parts = value.split(',').map(Number);
-        if (parts.length !== 4 || !parts.every(Number.isInteger)) return null;
-        return {x: parts[0], y: parts[1], z: parts[2], layer: parts[3]};
-    }
-
     function sourcePositionKey(x, y, z, layer) {
         return `${x},${y},${z},${layer}`;
     }
@@ -9294,6 +9296,7 @@ const BedrockStructureStudioPlugin = (() => {
     let structureInspectorPanel = null;
     let structureWorkspacePanel = null;
     let structureSelectionPanel = null;
+    let structureFeaturePanel = null;
     const structurePanelListeners = [];
     const structurePanelStyles = [];
     let structurePanelSyncing = false;
@@ -9403,6 +9406,7 @@ const BedrockStructureStudioPlugin = (() => {
     let unregisterBlockDictionaryChange = null;
     const structureModePanelOwnership = [];
     const activeFlipbookAnimations = new Set();
+    const terrainFlipbookClocks = new WeakMap();
     const blockElementProperties = [];
     const bakedChunkElementProperties = [];
     const blockMaterialCache = new Map();
@@ -11741,6 +11745,7 @@ const BedrockStructureStudioPlugin = (() => {
     }
 
     const TERRAIN_LAYER_UNDO = 'lightflow_terrain_layer_stack';
+    const TERRAIN_FEATURE_LIBRARY_UNDO = 'lightflow_terrain_feature_library';
     const terrainLayerStacks = new WeakMap();
 
     function newTerrainLayerRuntime(project, records = [], positionData = new Map()) {
@@ -12334,6 +12339,8 @@ const BedrockStructureStudioPlugin = (() => {
                 mcstructure_grass_color_override: project?.mcstructure_grass_color_override || '',
                 mcstructure_water_color_override: project?.mcstructure_water_color_override || '',
                 mcstructure_solid_water: project?.mcstructure_solid_water === true,
+                mcstructure_pack_pbr: project?.mcstructure_pack_pbr === true,
+                mcstructure_animate_flipbooks: project?.mcstructure_animate_flipbooks !== false,
                 mcstructure_shape_mappings_json: project?.mcstructure_shape_mappings_json || '',
                 mcstructure_fancy_leaves: project?.mcstructure_fancy_leaves !== false,
             },
@@ -12400,6 +12407,7 @@ const BedrockStructureStudioPlugin = (() => {
                 tintOverrides: [project.mcstructure_grass_color_override || '',project.mcstructure_water_color_override || ''].join('|'),
                 shapes: project.mcstructure_shape_mappings_json || '',
                 solidWater: project.mcstructure_solid_water === true,
+                packPbr: project.mcstructure_pack_pbr === true,
                 fancyLeaves: project.mcstructure_fancy_leaves !== false,
             };
             const dirtyPositions = [];
@@ -12457,6 +12465,12 @@ const BedrockStructureStudioPlugin = (() => {
                 project.mcstructure_grass_color_override = settings.mcstructure_grass_color_override || '';
                 project.mcstructure_water_color_override = settings.mcstructure_water_color_override || '';
                 project.mcstructure_solid_water = settings.mcstructure_solid_water === true;
+                project.mcstructure_pack_pbr = settings.mcstructure_pack_pbr === true;
+                const animateFlipbooks = settings.mcstructure_animate_flipbooks !== false;
+                if (animateFlipbooks !== (project.mcstructure_animate_flipbooks !== false)) {
+                    project.mcstructure_animate_flipbooks = animateFlipbooks;
+                    terrainFlipbookTime(project, performance.now());
+                }
                 project.mcstructure_shape_mappings_json = settings.mcstructure_shape_mappings_json || '';
                 project.mcstructure_fancy_leaves = settings.mcstructure_fancy_leaves !== false;
             }
@@ -12467,6 +12481,7 @@ const BedrockStructureStudioPlugin = (() => {
                 || previousRenderSettings.biomeTintIndex !== (Number(project.mcstructure_biome_tint_index) || 0)
                 || previousRenderSettings.tintOverrides !== [project.mcstructure_grass_color_override || '',project.mcstructure_water_color_override || ''].join('|')
                 || previousRenderSettings.solidWater !== (project.mcstructure_solid_water === true)
+                || previousRenderSettings.packPbr !== (project.mcstructure_pack_pbr === true)
                 || previousRenderSettings.shapes !== (project.mcstructure_shape_mappings_json || '')
                 || previousRenderSettings.fancyLeaves !== (project.mcstructure_fancy_leaves !== false);
 
@@ -12582,7 +12597,10 @@ const BedrockStructureStudioPlugin = (() => {
             project.mcstructure_optimized_preview = true;
             if (project === Project) {
                 Project.saved = false;
-                if (!targetedNonRegion || renderSettingsChanged || payload.fill) {
+                if (previousRenderSettings.packPbr !== (project.mcstructure_pack_pbr === true)
+                    && terrainWorldPreview?.project === project) {
+                    refreshTerrainPackMaterials();
+                } else if (!targetedNonRegion || renderSettingsChanged || payload.fill) {
                     scheduleOptimizedPreviewRebuild(0);
                 } else if (dirtyPositions.length) {
                     scheduleOptimizedPreviewRebuild(0, dirtyPositions);
@@ -12891,6 +12909,8 @@ const BedrockStructureStudioPlugin = (() => {
         const createSaveListener = Blockbench.on('create_undo_save', event => {
             const layers = event?.aspects?.[TERRAIN_LAYER_UNDO];
             if (layers && event.save) event.save[TERRAIN_LAYER_UNDO] = {aspect: layers, data: serializeTerrainLayers(Project, layers.content)};
+            if(event?.aspects?.[TERRAIN_FEATURE_LIBRARY_UNDO]&&event.save)
+                event.save[TERRAIN_FEATURE_LIBRARY_UNDO]=Project.mcstructure_feature_catalog_json||'';
             const aspect = event?.aspects?.[LOGICAL_UNDO_ASPECT];
             if (!aspect || !event.save) return;
             event.save[LOGICAL_UNDO_ASPECT] = serializeLogicalRuntimeForUndo(
@@ -12901,6 +12921,8 @@ const BedrockStructureStudioPlugin = (() => {
         const finishEditListener = Blockbench.on('finish_edit', event => {
             const layers = event && typeof Undo !== 'undefined' && Undo.current_save?.aspects?.[TERRAIN_LAYER_UNDO];
             if (layers) (event.aspects ||= {})[TERRAIN_LAYER_UNDO] = layers;
+            if(event&&Undo.current_save?.aspects?.[TERRAIN_FEATURE_LIBRARY_UNDO])
+                (event.aspects ||= {})[TERRAIN_FEATURE_LIBRARY_UNDO]=true;
             const aspect = typeof Undo !== 'undefined'
                 ? Undo.current_save?.aspects?.[LOGICAL_UNDO_ASPECT]
                 : null;
@@ -12910,7 +12932,19 @@ const BedrockStructureStudioPlugin = (() => {
         });
         const loadSaveListener = Blockbench.on('load_undo_save', event => {
             const layers = event?.save?.[TERRAIN_LAYER_UNDO];
-            if (layers && isStructureProject()) restoreTerrainLayers(layers.data, layers.aspect);
+            if (layers && isStructureProject()) {
+                restoreTerrainLayers(layers.data, layers.aspect);
+                terrainFeaturePlacement?.syncRestoredOrigin();
+                terrainFeatureDefinition?.restore();
+            }
+            const library=event?.save?.[TERRAIN_FEATURE_LIBRARY_UNDO];
+            if(typeof library==='string'&&isStructureProject()){
+                Project.mcstructure_feature_catalog_json=library;
+                syncLiveTerrainFeatureMarkers();
+                syncTerrainLayerOutliner();
+                terrainFeatureDefinition?.restore();
+                if(worldBrushPanelContext?.mode==='feature')showTerrainFeatureBrush(false);
+            }
             const serialized = event?.save?.[LOGICAL_UNDO_ASPECT];
             if (serialized === undefined || !isStructureProject()) return;
             restoreLogicalRuntimeFromUndo(serialized);
@@ -13035,10 +13069,6 @@ const BedrockStructureStudioPlugin = (() => {
         return typeof Cube !== 'undefined' && element instanceof Cube && element.mcstructure_managed === true;
     }
 
-    function isStructureBlock(element) {
-        return isLogicalStructureBlock(element) || isBedrockBlockElement(element) || isLegacyStructureCube(element);
-    }
-
     function allStructureBlocks() {
         if (isStructureProject()) return liveLogicalRecords(ensureLogicalRuntime());
         return [];
@@ -13059,7 +13089,7 @@ const BedrockStructureStudioPlugin = (() => {
             runtime = ensureLogicalRuntime();
             // ensureLogicalRuntime may already have consumed every legacy cube.
             if (!candidates.some(cube => Cube.all.includes(cube))) {
-                return runtime?.records?.filter(record => only ? true : true) || [];
+                return runtime?.records?.slice() || [];
             }
         }
         const replacements = [];
@@ -13120,10 +13150,6 @@ const BedrockStructureStudioPlugin = (() => {
         }
         if (isStructureProject() && Project.mcstructure_optimized_preview) scheduleOptimizedPreviewRebuild();
         return true;
-    }
-
-    function structureBlockKey(element, position = getStructureGridPosition(element), layer = Number(element?.mcstructure_layer || 0)) {
-        return `${position[0]},${position[1]},${position[2]},${layer}`;
     }
 
     function getBlockFallbackMaterial() {
@@ -13876,19 +13902,6 @@ const BedrockStructureStudioPlugin = (() => {
         return mask;
     }
 
-    function internalFaceCovered(shape, boxIndex, face) {
-        const box = shape.boxes[boxIndex];
-        const plane = facePlane(box, face);
-        const opposite = SHAPE_FACE_INFO[face].opposite;
-        const mask = new Uint8Array(256);
-        for (let index = 0; index < shape.boxes.length; index++) {
-            if (index === boxIndex) continue;
-            const other = shape.boxes[index];
-            if (Math.abs(facePlane(other, opposite) - plane) <= SHAPE_EPSILON) markCoverage(mask, faceRect(other, opposite));
-        }
-        return rectCovered(mask, faceRect(box, face));
-    }
-
     function bakedBlockClass(record) {
         const source = record?.block || record?.mcstructure_block || '';
         if (record?._bedrockBlockClass?.source === source) return record._bedrockBlockClass;
@@ -13897,7 +13910,7 @@ const BedrockStructureStudioPlugin = (() => {
             const name = String(source).replace(/^minecraft:/, '').toLowerCase();
             value = {source, name, leaves: /leaves/.test(name),
                 translucent: /(water|lava|glass|ice|portal|slime|honey)/.test(name),
-                cutout: /(leaves|sapling|flower|tulip|orchid|dandelion|poppy|daisy|azure_bluet|fern|grass$|vine|mushroom|crop|wheat|roots|bush|torch|rail|door|trapdoor|ladder|cobweb|lily_pad|seagrass|kelp|coral_fan)/.test(name)};
+                cutout: isSurfaceAttachmentBlock(source) || /(leaves|sapling|flower|tulip|orchid|dandelion|poppy|daisy|azure_bluet|fern|grass$|vine|mushroom|crop|wheat|roots|bush|torch|rail|door|trapdoor|ladder|cobweb|lily_pad|seagrass|kelp|coral_fan)/.test(name)};
             if (bakedBlockClasses.size >= 4096) bakedBlockClasses.clear();
             bakedBlockClasses.set(source, value);
         }
@@ -14155,7 +14168,7 @@ const BedrockStructureStudioPlugin = (() => {
 
     function generatedAtlasMode(blockName, renderOptions = null, face = '') {
         const id = String(blockName || '').replace(/^minecraft:/, '').toLowerCase();
-        if (face === 'cross') return 'alpha_test';
+        if (face === 'cross' || isSurfaceAttachmentBlock(blockName)) return 'alpha_test';
         if (/(water|lava|glass|ice|portal|slime|honey)/.test(id)) return 'blend';
         if (/^mangrove_roots(?:_side|_top)?$/.test(id)) return 'alpha_test_single_sided';
         if (/leaves/.test(id)) {
@@ -14570,24 +14583,6 @@ const BedrockStructureStudioPlugin = (() => {
         // Partial opaque neighbors (slabs, stairs, walls...) need the precise mask
         // path because they can hide only part of an otherwise full cube face.
         return null;
-    }
-
-    function neighborCoversFace(recordMap, record, box, face) {
-        if (Math.abs(facePlane(box, face) - SHAPE_FACE_INFO[face].boundary) > SHAPE_EPSILON) return false;
-        const neighbor = getNeighborRecord(recordMap, record, face);
-        if (!neighbor) return false;
-        const sameTransparentFull = !bakedRecordIsLeaves(record)
-            && !bakedRecordIsLeaves(neighbor)
-            && neighbor.block === record.block
-            && neighbor.shape.key === 'full'
-            && record.shape.key === 'full';
-        if (!bakedNeighborCanOccludeRecord(record, neighbor) && !sameTransparentFull) return false;
-        // The overwhelmingly common terrain case needs no 16×16 coverage mask.
-        // A canonical full neighbor covers a canonical full face by definition.
-        if (neighbor.shape.key === 'full' && neighbor.shape.boxes?.length === 1
-            && isFullGreedyBox(neighbor.shape, neighbor.shape.boxes[0])) return true;
-        const mask = boundaryCoverage(neighbor.shape, SHAPE_FACE_INFO[face].opposite);
-        return rectCovered(mask, faceRect(box, face));
     }
 
     function analyzeBlockTopology(entries, options = {}) {
@@ -16789,12 +16784,12 @@ const BedrockStructureStudioPlugin = (() => {
     function collectBridgeChunkMeshes() {
         const worldMeshes = terrainWorldPreview?.project === (typeof Project !== 'undefined' ? Project : null)
             ? Array.from(terrainWorldPreview.chunkMeshes) : [];
-        if (optimizedPreview?.chunkMeshes instanceof Set) return [...optimizedPreview.chunkMeshes, ...worldMeshes];
+        if (optimizedPreview?.chunkMeshes instanceof Set) return [...optimizedPreview.chunkMeshes,...collectLiveFeatureBridgeMeshes(),...worldMeshes];
         const meshes = [];
         optimizedPreview?.root?.traverse?.(object => {
             if (object?.isMesh && object.userData?.bedrockStructureOptimized) meshes.push(object);
         });
-        return [...meshes, ...worldMeshes];
+        return [...new Set([...meshes,...collectLiveFeatureBridgeMeshes(),...worldMeshes])];
     }
 
     function syncOptimizedPreviewVisibility() {
@@ -17111,12 +17106,14 @@ const BedrockStructureStudioPlugin = (() => {
     }
 
     function syncOptimizedChunkDistanceVisibility(options = {}) {
-        if (!optimizedPreview?.chunkMeshes?.size || typeof THREE === 'undefined') return null;
+        if (!optimizedPreview?.chunkMeshes || typeof THREE === 'undefined') return null;
+        const liveMeshes = options.meshes ? [] : collectSavedLiveFeatureMeshes();
+        if (!optimizedPreview.chunkMeshes.size && !liveMeshes.length && !options.meshes) return null;
         const started = typeof performance !== 'undefined' ? performance.now() : Date.now();
         const context = options.context || createStructureChunkCullContext();
         if (terrainDetailStudioActive) context.enabled = false;
         const previousCullEnabled = optimizedPreview.distanceCullEnabledRuntime;
-        if (!options.meshes && !context.enabled && previousCullEnabled === false && !optimizedPreview.chunkElements?.size) {
+        if (!options.meshes && !context.enabled && previousCullEnabled === false && !optimizedPreview.chunkElements?.size && !liveMeshes.length) {
             optimizedPreview.stats.distanceCullEnabled = false;
             optimizedPreview.stats.distanceCullDistance = 0;
             return {
@@ -17131,7 +17128,7 @@ const BedrockStructureStudioPlugin = (() => {
         if (!options.meshes) optimizedPreview.distanceCullEnabledRuntime = context.enabled === true;
         const meshes = options.meshes
             ? Array.from(options.meshes).filter(Boolean)
-            : optimizedPreview.chunkMeshes;
+            : liveMeshes.length ? [...optimizedPreview.chunkMeshes, ...liveMeshes] : optimizedPreview.chunkMeshes;
         if (!options.meshes && !context.worldMatricesReady) {
             try {
                 optimizedPreview.root?.updateWorldMatrix?.(true, true);
@@ -17145,7 +17142,7 @@ const BedrockStructureStudioPlugin = (() => {
         if (!options.meshes) {
             let visibleChunks = 0;
             let culledChunks = 0;
-            for (const mesh of optimizedPreview.chunkMeshes) {
+            for (const mesh of meshes) {
                 if (mesh.visible !== false) visibleChunks++;
                 if (mesh.userData?.bedrockDistanceCulled) culledChunks++;
             }
@@ -18205,6 +18202,15 @@ const BedrockStructureStudioPlugin = (() => {
         optimizedRebuildTimer = setTimeout(flush, Math.max(0, Number(delay) || 0));
     }
 
+    function refreshTerrainPackMaterials() {
+        if (terrainWorldPreview?.project === Project) {
+            const {sourceWorld, sourceOptions} = terrainWorldPreview;
+            previewTerrainWorld(sourceWorld, sourceOptions).catch(error => warnOnce('world preview PBR', error));
+        } else {
+            scheduleOptimizedPreviewRebuild(0);
+        }
+    }
+
     function setOptimizedPreviewEnabled(enabled, options = {}) {
         if (!isStructureProject()) return false;
         // 2.1+: baked chunk rendering is the only structure rendering path.
@@ -18809,8 +18815,7 @@ const BedrockStructureStudioPlugin = (() => {
         return allSelectedLocked;
     }
 
-    function styleStructureSelectionGizmoHandles(scale, moveScale) {
-        const allSelectedLocked = structureSelectionAllLocked();
+    function styleStructureSelectionGizmoHandles(scale, moveScale, allSelectedLocked = structureSelectionAllLocked()) {
         for (const [key, handleRoot] of structureSelectionGizmoHandles) {
             const state = handleRoot.userData?.bedrockStructureHandle;
             if (!state) continue;
@@ -18840,8 +18845,36 @@ const BedrockStructureStudioPlugin = (() => {
         return kind === 'select' || kind === 'extrude' && handle?.type === 'resize_face';
     }
 
+    function activeTerrainFeatureMove() {
+        return isStructureModeSelected() && structureToolKind() === 'feature_brush'
+            && terrainFeaturePlacement?.project === Project && terrainFeaturePlacement.moveAnchor
+            ? terrainFeaturePlacement : null;
+    }
+
+    function updateTerrainFeatureMoveGizmo(root, marker) {
+        structureSelectionGizmoXray.visible = structureSelectionGizmoOutline.visible = structureSelectionGizmoFill.visible = false;
+        structureSelectionGizmoHud?.classList.remove('is-visible');
+        const world = marker.getWorldPosition(new THREE.Vector3());
+        const local = root.worldToLocal(world.clone());
+        const scale = structureGizmoControlScale(world);
+        const nativeScale = Preview.selected?.calculateControlScale?.(world);
+        const configuredSize = typeof settings === 'undefined' ? 10 : Number(settings.control_size?.value) || 10;
+        for (const handle of structureSelectionGizmoHandles.values()) {
+            handle.visible = handle.userData.bedrockStructureHandle.handle.type === 'move_axis';
+            if (handle.visible) handle.position.copy(local);
+        }
+        styleStructureSelectionGizmoHandles(scale, (nativeScale || scale / 1.32) * configuredSize * 0.74, false);
+        root.updateMatrixWorld(true);
+    }
+
     function updateStructureSelectionGizmo() {
         const root = ensureStructureSelectionGizmo();
+        const feature = activeTerrainFeatureMove();
+        if (root && feature) {
+            root.visible = true;
+            updateTerrainFeatureMoveGizmo(root, feature.moveAnchor);
+            return;
+        }
         const bounds = currentStructureSelectionBounds();
         const kind = structureToolKind();
         const visible = Boolean(root && bounds && isStructureProject() && isStructureModeSelected() && ['select','extrude','move','rotate'].includes(kind));
@@ -18905,7 +18938,8 @@ const BedrockStructureStudioPlugin = (() => {
     }
 
     function raycastStructureSelectionGizmo(event) {
-        if (!structureSelectionGizmoRoot?.visible || !['select','extrude'].includes(structureToolKind())) return null;
+        const feature = activeTerrainFeatureMove();
+        if (!structureSelectionGizmoRoot?.visible || (!feature && !['select','extrude'].includes(structureToolKind()))) return null;
         const preview = structureSelectionGizmoPreviewFromEvent(event);
         if (!preview?.canvas || !preview?.camera || !structureSelectionGizmoRaycaster || !structureSelectionGizmoMouse) return null;
         const rect = preview.canvas.getBoundingClientRect();
@@ -18916,11 +18950,13 @@ const BedrockStructureStudioPlugin = (() => {
         structureSelectionGizmoRoot.traverse(object => {
             if (object.visible !== false && object.userData?.bedrockStructureGizmoHandle) {
                 const root = object.parent;
-                if (root?.visible && !root.userData?.bedrockStructureDisabled && structureGizmoHandleEnabled(structureToolKind(), object.userData.bedrockStructureGizmoHandle)) targets.push(object);
+                const handle = object.userData.bedrockStructureGizmoHandle;
+                if (root?.visible && !root.userData?.bedrockStructureDisabled
+                    && (feature ? handle.type === 'move_axis' : structureGizmoHandleEnabled(structureToolKind(), handle))) targets.push(object);
             }
         });
         if (!targets.length) return null;
-        const sceneHit = raycastOptimizedBlockHitFromEvent(event);
+        const sceneHit = feature ? null : raycastOptimizedBlockHitFromEvent(event);
         const hit = structureSelectionGizmoRaycaster.intersectObjects(targets, false).find(candidate => {
             const handle = candidate.object.userData.bedrockStructureGizmoHandle;
             return !handle.type.startsWith('resize_') || !sceneHit?.record || candidate.distance <= sceneHit.distance + 0.05;
@@ -18956,10 +18992,11 @@ const BedrockStructureStudioPlugin = (() => {
     }
 
     function beginStructureSelectionGizmoDrag(event) {
-        if (event?.button !== 0 || structureSelectionGizmoDrag || structureToolKind() !== 'select') return false;
+        const feature = activeTerrainFeatureMove();
+        if (event?.button !== 0 || structureSelectionGizmoDrag || (!feature && structureToolKind() !== 'select')) return false;
         const raycast = raycastStructureSelectionGizmo(event);
-        const bounds = currentStructureSelectionBounds();
-        if (!raycast || !bounds) return false;
+        const bounds = feature ? null : currentStructureSelectionBounds();
+        if (!raycast || (!feature && !bounds)) return false;
         const startWorld = raycast.hit.point.clone();
         const plane = structureGizmoDragPlane(raycast.preview, startWorld, raycast.handle);
         const projected = projectStructureGizmoEventToPlane(event, raycast.preview, plane) || startWorld;
@@ -18968,12 +19005,14 @@ const BedrockStructureStudioPlugin = (() => {
             project: Project,
             preview: raycast.preview,
             handle: raycast.handle,
-            originalBounds: normalizeStructureSelectionBounds(bounds.minimum, bounds.maximum),
+            originalBounds: bounds ? normalizeStructureSelectionBounds(bounds.minimum, bounds.maximum) : null,
+            feature,
+            originalOrigin: feature?.readOrigin(),
             plane,
             startLocal: structureWorldPointToLogical(projected),
             previewDelta: [0, 0, 0],
         };
-        structureSelectionGizmoPreviewBounds = normalizeStructureSelectionBounds(bounds.minimum, bounds.maximum);
+        structureSelectionGizmoPreviewBounds = structureSelectionGizmoDrag.originalBounds;
         structureSelectionGizmoHoveredHandle = raycast.handle.key;
         event.preventDefault?.();
         event.stopPropagation?.();
@@ -18999,7 +19038,14 @@ const BedrockStructureStudioPlugin = (() => {
             const axisIndex = ['x', 'y', 'z'].indexOf(drag.handle.axis);
             for (let i = 0; i < 3; i++) if (i !== axisIndex) delta[i] = 0;
         }
+        if (drag.feature && delta.every((value, axis) => value === drag.previewDelta[axis])) return true;
         drag.previewDelta = delta;
+        if (drag.feature) {
+            if (drag.feature === terrainFeaturePlacement) {
+                drag.feature.setOrigin(drag.originalOrigin.map((value, axis) => value + delta[axis]));
+            }
+            return true;
+        }
         const original = drag.originalBounds;
         let next;
         if (drag.handle.type === 'resize_face' || drag.handle.type === 'resize_corner') {
@@ -19034,6 +19080,14 @@ const BedrockStructureStudioPlugin = (() => {
         const delta = drag.previewDelta || [0, 0, 0];
         structureSelectionGizmoDrag = null;
         structureSelectionGizmoPreviewBounds = null;
+        if (drag.feature) {
+            if (drag.feature === terrainFeaturePlacement && Project === drag.project && isStructureModeSelected()) {
+                if (options.cancel) drag.feature.setOrigin(drag.originalOrigin);
+                else if (delta.some(Boolean)) drag.feature.commitOrigin(drag.originalOrigin);
+            }
+            updateStructureSelectionGizmo();
+            return true;
+        }
         if (options.cancel === true || Project !== drag.project || !isStructureModeSelected()) {
             setStructureSpatialSelection(drag.originalBounds.minimum, drag.originalBounds.maximum, {syncPanel: true});
             return true;
@@ -19073,7 +19127,7 @@ const BedrockStructureStudioPlugin = (() => {
     }
 
     function updateStructureSelectionGizmoHover(event) {
-        if (structureSelectionGizmoDrag || !['select','extrude'].includes(structureToolKind())) return false;
+        if (structureSelectionGizmoDrag || (!activeTerrainFeatureMove() && !['select','extrude'].includes(structureToolKind()))) return false;
         const hit = raycastStructureSelectionGizmo(event);
         const next = hit?.handle?.key || null;
         if (next === structureSelectionGizmoHoveredHandle) return Boolean(next);
@@ -19318,6 +19372,11 @@ const BedrockStructureStudioPlugin = (() => {
         }
         const kind = structureToolKind();
         if (kind === 'world_brush') { updateWorldBrushPreview(); return; }
+        if (kind === 'feature_brush') {
+            if (terrainFeaturePlacement?.project===Project) {structureToolPreviewHelper.visible=false;refreshStructureToolStatus();}
+            else updateTerrainOakBrushPreview();
+            return;
+        }
         if(kind==='rotate'){structureToolPreviewHelper.visible=false;if(terrainRotationDrag)previewNativeTerrainRotation(terrainRotationDrag);return;}
         if (isTerrainDirectKind(kind)) {updateTerrainDirectPreview();return;}
         if (kind === 'build') { updateStructureBuildPreview(); return; }
@@ -19863,11 +19922,78 @@ const BedrockStructureStudioPlugin = (() => {
         return kind === 'region' ? 'select' : kind;
     }
 
+    const terrainToolGroups=[
+        [['build','edit'],['brush','brush'],['world_brush','scatter_plot'],['feature_brush','forest'],['connected','format_color_fill']],
+        [['shape','category'],['line','timeline']],
+    ];
+    const terrainToolChoices=new WeakMap();
+
+    function terrainToolGroupIcon(kind,icon) {
+        if(kind==='world_brush'&&isStructureProject())return worldBrushState(Project).recipe.icon||icon;
+        if(kind==='shape'){
+            const style=structureToolKind()==='shape'?terrainDirectSettings.drawStyle:terrainToolSettings.get(kind)?.drawStyle;
+            return BarItems.bedrock_structure_editor_draw_style?.options?.[style]?.icon||icon;
+        }
+        return icon;
+    }
+
+    function terrainToolGroupMenu(group) {
+        return new Menu(group.map(([kind,icon])=>({
+            id:'terrain_tool_choice_'+kind,name:structureToolLabel(kind),
+            icon:()=>terrainToolGroupIcon(kind,icon),marked:()=>structureToolKind()===kind,
+            condition:()=>Boolean(BarItems[STRUCTURE_TOOL_IDS[kind]]),
+            click:()=>kind==='feature_brush'?activateTerrainFeatureBrush():selectStructureTool(STRUCTURE_TOOL_IDS[kind]),
+        })));
+    }
+
+    function syncTerrainToolGroups() {
+        if(!isStructureProject()||!isStructureModeSelected())return;
+        const active=structureToolKind(), choices=terrainToolChoices.get(Project)||{};
+        terrainToolChoices.set(Project,choices);
+        for(const group of terrainToolGroups){
+            const root=group[0][0], tool=BarItems[STRUCTURE_TOOL_IDS[root]];
+            if(!tool)continue;
+            const selected=group.find(([kind])=>kind===active);
+            if(selected)choices[root]=active;
+            const [kind,icon]=group.find(([kind])=>kind===choices[root])||group[0];
+            const shown=terrainToolGroupIcon(kind,icon);
+            if(tool.icon!==shown)tool.setIcon(shown);
+            for(const node of tool.nodes){
+                node.classList.toggle('enabled',Boolean(selected));
+                const title=structureToolLabel(kind);
+                node.setAttribute('aria-label',title);
+                const tooltip=node.querySelector('.tooltip');
+                if(tooltip?.firstChild)tooltip.firstChild.textContent=title;
+            }
+        }
+    }
+
+    function bindTerrainToolGroups() {
+        for(const group of terrainToolGroups){
+            const root=group[0][0], tool=BarItems[STRUCTURE_TOOL_IDS[root]], seen=new WeakSet();
+            if(!tool)continue;
+            const bind=node=>{
+                if(seen.has(node))return;
+                seen.add(node);
+                node.addEventListener('click',event=>{
+                    if(!isStructureModeSelected()||event.altKey||event.target.closest('.action_more_options'))return;
+                    const kind=terrainToolChoices.get(Project)?.[root]||root;
+                    event.stopImmediatePropagation();
+                    if(kind==='feature_brush')activateTerrainFeatureBrush();
+                    else selectStructureTool(STRUCTURE_TOOL_IDS[kind]);
+                },true);
+            };
+            for(const node of tool.nodes)bind(node);
+            listeners.push(tool.on('get_node',({node})=>{bind(node);syncTerrainToolGroups();}));
+        }
+    }
+
     function structureToolLabel(kind = structureToolKind()) {
         return ({build: tr('bedrock_structure.ui.build_tool', 'Pencil'), select: tr('bedrock_structure.ui.selection_tab', 'Selection'),
-            line: structurePackText('Line', 'Línea'), shape: structurePackText('Draw shape', 'Dibujar forma'), brush: structurePackText('Brush', 'Pincel'),
+            line: structurePackText('Line', 'Línea'), shape: structurePackText('Draw shape', 'Dibujar forma'), brush: structurePackText('Volume brush', 'Pincel volumétrico'),
             connected: structurePackText('Connected fill', 'Relleno conectado'), extrude: structurePackText('Extrude', 'Extrusión'),
             world_brush: structurePackText('World Brush', 'Pincel mundial'),
+            feature_brush: structurePackText('Place Feature', 'Colocar feature'),
             move: structurePackText('Move', 'Mover'), rotate: structurePackText('Rotate', 'Rotar')})[kind] || tr(`bedrock_structure.ui.tool_short.${kind}`, kind);
     }
 
@@ -19901,6 +20027,9 @@ const BedrockStructureStudioPlugin = (() => {
     }
 
     function structureToolStatusText(hit = structureToolHoverHit) {
+        if (structureToolKind() === 'feature_brush') return terrainFeaturePlacement?.project===Project
+            ? structurePackText('Click a top face to move the feature box.','Haz clic en una cara superior para mover la caja.')
+            : terrainOakBrushStatus(hit);
         if (!isStructureProject() || !isStructureModeSelected()) return '';
         if (structureSelectionGizmoDrag) {
             const drag = structureSelectionGizmoDrag;
@@ -21180,7 +21309,7 @@ const BedrockStructureStudioPlugin = (() => {
                 await structureBuildStepEach(samples.values(),sample=>{
                     if(large && ++applied%1024===0)Blockbench.setProgress?.(.5+.4*applied/samples.size);
                     const record=sample.record;
-                    if(planned ? !sample.placement : !sample.placement){if(record){removed.add(record);runtime.byKey.delete(sample.key);runtime.byId.delete(record.mcstructure_runtime_id);runtime.selected.delete(record);}}
+                    if(!sample.placement){if(record){removed.add(record);runtime.byKey.delete(sample.key);runtime.byId.delete(record.mcstructure_runtime_id);runtime.selected.delete(record);}}
                     else if(record){
                         if (!planned || record.mcstructure_block !== sample.placement.block) record.mcstructure_shape_override='auto';
                         record.mcstructure_block=sample.placement.block;record.mcstructure_states_json=sample.placement.statesJson;record.mcstructure_version=sample.placement.version;
@@ -21385,6 +21514,10 @@ const BedrockStructureStudioPlugin = (() => {
             project: Project,
             runtime,
             canvas,
+            featureClick: event.shiftKey || event.ctrlKey || event.metaKey ? null
+                : terrainFeatureFromViewport(canvas, event.clientX, event.clientY, hit),
+            startX: event.clientX,
+            startY: event.clientY,
             startPosition: position,
             startRecord: hit.record || null,
             currentPosition: position.slice(),
@@ -21425,6 +21558,10 @@ const BedrockStructureStudioPlugin = (() => {
             return true;
         }
         if (event) {
+            if (gesture.featureClick && Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY) <= 5) {
+                openLiveTerrainFeature(gesture.featureClick);
+                return true;
+            }
             const hit = raycastOptimizedBlockHitFromEvent(event);
             if (isLogicalStructureBlock(hit?.record) || (event.shiftKey && hit?.groundPosition)) gesture.currentPosition = (hit.groundPosition || getStructureGridPosition(hit.record)).slice();
         }
@@ -21485,18 +21622,6 @@ const BedrockStructureStudioPlugin = (() => {
             placement.layer,
             options.undo !== false
         );
-    }
-
-    function eraseStructureRecord(record, options = {}) {
-        if (!isLogicalStructureBlock(record)) return 0;
-        if (record.locked) {
-            if (options.notify !== false) Blockbench.showQuickMessage?.(tr('bedrock_structure.message.locked_cell', 'That structure cell is locked.'), 1800);
-            return 0;
-        }
-        return deleteLogicalSelection({
-            ...options,
-            _selectionRecords: new Set([record]),
-        });
     }
 
     function applyStructureViewportTool(hit, event, options = {}) {
@@ -21624,6 +21749,7 @@ const BedrockStructureStudioPlugin = (() => {
         if (optimizedRaycastHandler || typeof document === 'undefined') return;
         optimizedPointerDownHandler = event => {
             if (handleTerrainTouchNavigation(event)) return;
+            if (beginTerrainCameraOnlyDrag(event)) return;
             if (terrainCreativePointer(event)) return;
             const pointerButton = event.pointerType === 'touch' ? 0 : event.button;
             if ((pointerButton !== 0 && pointerButton !== 1) || !isStructureProject() || !isStructureModeSelected() || !optimizedPreview?.root) return;
@@ -21649,8 +21775,11 @@ const BedrockStructureStudioPlugin = (() => {
                 if(structureBuildJob){event.preventDefault();event.stopPropagation();return;}
                 beginStructureBuildGesture(event,canvas);return;
             }
-            if (event.altKey) { optimizedPointerGesture=null; return; }
-            if (pointerButton === 0 && kind === 'select' && !event.altKey && beginStructureSelectionGizmoDrag(event)) {
+            if (event.altKey || kind==='feature_brush' && (event.shiftKey || event.ctrlKey || event.metaKey || Dialog.open || Menu.open
+                || !Preview.all.some(preview=>preview.canvas===canvas))) {
+                optimizedPointerGesture=null; return;
+            }
+            if (pointerButton === 0 && !event.altKey && (kind === 'select' || activeTerrainFeatureMove()) && beginStructureSelectionGizmoDrag(event)) {
                 optimizedPointerGesture = null;
                 return;
             }
@@ -21678,6 +21807,7 @@ const BedrockStructureStudioPlugin = (() => {
         };
         optimizedRaycastHandler = event => {
             if (handleTerrainTouchNavigation(event)) return;
+            if (finishTerrainCameraOnlyDrag(event)) return;
             finishTerrainRightHold(event);
             if(finishTerrainDirectGesture(event))return;
             if(finishStructureBuildGesture(event))return;
@@ -21714,11 +21844,23 @@ const BedrockStructureStudioPlugin = (() => {
                     if (hit?.record) applyStructureViewportTool(hit, {button: 1}, {kind: 'pick'});
                     return;
                 }
+                if (gesture.toolKind === 'feature_brush') {
+                    if (structureToolKind() === 'feature_brush' && !Dialog.open && !Menu.open
+                        && !event.altKey && !event.shiftKey && !event.ctrlKey && !event.metaKey) {
+                        if(terrainFeaturePlacement?.project===selectionProject)terrainFeaturePlacement.pick(hit);
+                        else stampTerrainOak(hit,selectionProject);
+                    }
+                    return;
+                }
                 if (gesture.toolKind !== 'select') {
                     if (hit?.record || hit?.groundPosition) applyStructureViewportTool(hit, {button: 0}, {kind: gesture.toolKind, brush: gesture.brush});
                     structureToolHoverHit = null;
                     updateStructureToolPreview();
                     return;
+                }
+                if(!additive){
+                    const feature=terrainFeatureFromViewport(gesture.canvas,event.clientX,event.clientY,hit);
+                    if(feature){openLiveTerrainFeature(feature);return;}
                 }
                 const record = hit?.record || null;
                 if (!record) {
@@ -21738,6 +21880,8 @@ const BedrockStructureStudioPlugin = (() => {
         };
         optimizedHoverHandler = event => {
             if (handleTerrainTouchNavigation(event)) return;
+            if (moveTerrainCameraOnlyDrag(event)) return;
+            if (terrainCameraOnlySuppressEditingHover()) return;
             moveTerrainRightHold(event);
             if(terrainDirectGesture){try{sampleTerrainDirectGesture(event);}catch(error){cancelTerrainDirectGesture();Blockbench.showQuickMessage(error.message,3000);}return;}
             if(continueStructureBuildGesture(event))return;
@@ -21756,7 +21900,7 @@ const BedrockStructureStudioPlugin = (() => {
             const snapshot = event;
             const run = () => {
                 optimizedHoverFrame = null;
-                if (terrainTouchNavigation?.navigating) return;
+                if (terrainTouchNavigation?.navigating || terrainCameraOnlySuppressEditingHover()) return;
                 const runtime = ensureLogicalRuntime();
                 if (!runtime) return;
                 const hit = raycastOptimizedBlockHitFromEvent(snapshot);
@@ -21774,6 +21918,10 @@ const BedrockStructureStudioPlugin = (() => {
         };
         optimizedPointerCancelHandler = event => {
             if (handleTerrainTouchNavigation(event)) return;
+            if (event.type === 'pointercancel' || terrainCameraOnlyDrag && event.target === terrainCameraOnlyDrag.canvas
+                && !terrainCameraOnlyDrag.canvas.hasPointerCapture?.(event.pointerId)) {
+                if (finishTerrainCameraOnlyDrag(event, true)) return;
+            }
             if(event.type==='pointercancel')cancelTerrainRightHold(event);
             if(event.type==='lostpointercapture'&&terrainRightHold
                 &&event.pointerId===terrainRightHold.pointerId&&event.target===terrainRightHold.canvas
@@ -21796,6 +21944,7 @@ const BedrockStructureStudioPlugin = (() => {
             }
         };
         optimizedKeyDownHandler = event => {
+            if (handleTerrainCameraOnlyKeyDown(event)) return;
             if (event.code === 'KeyW' && !event.repeat && terrainRightHold && !terrainCreative
                 && !Dialog.open && !Menu.open && !structureInputTargetIsEditable(event.target)
                 && !event.ctrlKey && !event.metaKey && !event.altKey) {
@@ -21813,6 +21962,15 @@ const BedrockStructureStudioPlugin = (() => {
                 event.preventDefault(); event.stopImmediatePropagation();
                 selectWholeTerrainLayer(ensureTerrainLayers(Project)?.active);
                 return;
+            }
+            if (event.key === 'Escape' && isStructureProject() && isStructureModeSelected()
+                && structureToolKind() === 'feature_brush' && !Dialog.open && !Menu.open) {
+                optimizedPointerGesture = null;
+                structureToolHoverHit = null;
+                if (structureSelectionGizmoDrag?.feature) finishStructureSelectionGizmoDrag(null, {cancel:true});
+                else if(terrainFeaturePlacement?.project===Project)terrainFeaturePlacement.close();
+                else selectStructureTool(STRUCTURE_TOOL_IDS.select);
+                event.preventDefault(); event.stopPropagation(); return;
             }
             if (event.key === 'Escape' && terrainPointAnchor) { clearTerrainPointAnchor(); updateStructureToolPreview(); event.preventDefault(); event.stopPropagation(); return; }
             if ((event.key === 'Escape' || (event.ctrlKey || event.metaKey) && ['z','y'].includes(String(event.key).toLowerCase())) && cancelTerrainNativeTransform(event)) { event.preventDefault(); event.stopPropagation(); return; }
@@ -21844,10 +22002,16 @@ const BedrockStructureStudioPlugin = (() => {
         };
         installTerrainQuickInputs();
         structureBuildKeyUpHandler=event=>{
+            if (event.code === 'Space' && terrainCameraOnlyProject) {
+                setTerrainCameraOnlyKey(false);
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                return;
+            }
             structureBuildModifiers={ctrlKey:event.ctrlKey,shiftKey:event.shiftKey,altKey:event.altKey,metaKey:event.metaKey};
             if(isStructureProject()&&isStructureModeSelected()&&structureToolKind()==='build')updateStructureToolPreview();
         };
-        structureBuildBlurHandler=()=>{cancelTerrainRightHold();terrainLastRightDrag=null;cancelTerrainPendingSelectionMenu();terrainLastSelectionMenu=null;terrainTouchNavigation=null;cancelTerrainNativeTransform();clearTerrainRotationGizmo();cancelTerrainDirectGesture();cancelStructureBuildGesture();structureBuildModifiers={};structureToolHoverHit=null;if(structureBuildJob)structureBuildJob.cancelled=true;updateStructureToolPreview();};
+        structureBuildBlurHandler=()=>{resetTerrainCameraOnly();cancelTerrainRightHold();terrainLastRightDrag=null;cancelTerrainPendingSelectionMenu();terrainLastSelectionMenu=null;terrainTouchNavigation=null;cancelTerrainNativeTransform();clearTerrainRotationGizmo();cancelTerrainDirectGesture();cancelStructureBuildGesture();structureBuildModifiers={};structureToolHoverHit=null;if(structureBuildJob)structureBuildJob.cancelled=true;updateStructureToolPreview();};
         document.addEventListener('keyup',structureBuildKeyUpHandler,true);
         document.addEventListener('lostpointercapture',optimizedPointerCancelHandler,true);
         window.addEventListener('blur',structureBuildBlurHandler);
@@ -21856,6 +22020,8 @@ const BedrockStructureStudioPlugin = (() => {
         document.addEventListener('pointercancel', optimizedPointerCancelHandler, true);
         document.addEventListener('pointermove', optimizedHoverHandler, true);
         document.addEventListener('keydown', optimizedKeyDownHandler, true);
+        document.addEventListener('dragover',terrainFeatureCanvasDrag,true);
+        document.addEventListener('drop',terrainFeatureCanvasDrag,true);
         // Capture on window before Blockbench's document keybinding dispatcher
         // so Terrain's clipboard keys cannot be swallowed by native Edit actions.
         window.addEventListener('keydown', terrainClipboardShortcut, true);
@@ -21863,10 +22029,14 @@ const BedrockStructureStudioPlugin = (() => {
 
     function uninstallOptimizedRaycastSelection() {
         clearTerrainStatusHints();
+        resetTerrainCameraOnly();
         cancelTerrainRightHold();
         cancelStructureBuildGesture();if(structureBuildJob)structureBuildJob.cancelled=true;
         uninstallTerrainQuickInputs();
         if (typeof document !== 'undefined') {
+            document.removeEventListener('dragover',terrainFeatureCanvasDrag,true);
+            document.removeEventListener('drop',terrainFeatureCanvasDrag,true);
+            terrainFeatureDrag=null;
             document.removeEventListener('keyup',structureBuildKeyUpHandler,true);
             document.removeEventListener('lostpointercapture',optimizedPointerCancelHandler,true);
             window.removeEventListener('blur',structureBuildBlurHandler);
@@ -22015,7 +22185,7 @@ const BedrockStructureStudioPlugin = (() => {
             'bedrock_structure.ui.navigation.speed': 'Movement speed (blocks/s)',
             'bedrock_structure.ui.navigation.sensitivity': 'Mouse sensitivity',
             'bedrock_structure.ui.navigation.units': 'blocks/s',
-            'bedrock_structure.ui.navigation.help': 'Right-drag: grab and move terrain directly with the mouse (1:1 on screen) · Hold right mouse and tap W to fly · WASD: move · Space / Shift: up / down · Ctrl: faster · Release right mouse: return to Terrain grab navigation · Wheel: zoom · Esc: cancel',
+            'bedrock_structure.ui.navigation.help': 'Space + drag: orbit without editing; Space + Shift + drag: pan • Right-drag: move terrain directly with the mouse (1:1 on screen) · Hold right mouse and tap W to fly · WASD: move · Space / Shift: up / down · Ctrl: faster · Release right mouse: return to Terrain grab navigation · Wheel: zoom · Esc: cancel',
             'bedrock_structure.ui.shape.box': 'Box',
             'bedrock_structure.ui.shape.ellipsoid': 'Sphere / ellipsoid',
             'bedrock_structure.ui.shape.circle': 'Circle',
@@ -22111,7 +22281,7 @@ const BedrockStructureStudioPlugin = (() => {
             'bedrock_structure.action.position_data': 'Edit Position NBT…',
             'bedrock_structure.action.position_data.desc': 'Edit scheduled ticks and complete typed block-position NBT for one selected coordinate.',
             'bedrock_structure.action.bake': 'Bake to Editable Meshes',
-            'bedrock_structure.action.bake.desc': 'Convert selected cells, selected render layers, or the visible structure into native editable Blockbench meshes.',
+            'bedrock_structure.action.bake.desc': 'Convert Terrain to editable meshes with textures and the visible frame of each animated texture.',
             'bedrock_structure.action.rebuild': 'Rebuild Baked Structure',
             'bedrock_structure.action.rebuild.desc': 'Rebuild the culled structure chunk meshes from logical block data.',
             'bedrock_structure.ui.select_tool': 'Select structure cells',
@@ -22242,7 +22412,7 @@ const BedrockStructureStudioPlugin = (() => {
             'bedrock_structure.ui.workspace.generated_preview': 'Generated previews · choose a Bedrock resource pack for exact textures',
             'bedrock_structure.ui.workspace.choose_pack_desc': 'Choose a Bedrock resource-pack folder. A successful path is remembered for future structures.',
             'bedrock_structure.ui.workspace.custom_geometry_summary': 'Custom geometry: {0} missing geometry · {1} dangling material aliases.',
-            'bedrock_structure.ui.workspace.bake_desc': 'Bakes selected cells first, otherwise selected Outliner layers, otherwise the full visible structure.',
+            'bedrock_structure.ui.workspace.bake_desc': 'Bakes selected cells, Outliner sections or layers, or visible Terrain. Animated textures become still images.',
             'bedrock_structure.ui.workspace.rebuild_desc': 'Rebuild the baked chunk geometry and render layers from logical structure cells.',
             'bedrock_structure.ui.workspace.resource_controls': 'Resource pack controls',
             'bedrock_structure.ui.workspace.render_layer_controls': 'Render layer selection and bake controls',
@@ -22257,6 +22427,11 @@ const BedrockStructureStudioPlugin = (() => {
             'bedrock_structure.ui.chunk_size.desc': 'Minecraft-style X/Z chunk width. 16×16 is the balanced default; geometry is also sectioned every 16 blocks vertically.',
             'bedrock_structure.field.fancy_render': 'Fancy block rendering',
             'bedrock_structure.field.fancy_render.desc': 'Use fancy block rendering with Minecraft-style smooth block ambient occlusion. Leaves use transparent single-sided faces; enclosed leaves switch to their opaque behavior.',
+            'bedrock_structure.field.pack_pbr': 'Resource pack PBR',
+            'bedrock_structure.field.pack_pbr.desc': 'Use Bedrock texture set MER and MERS channels in the Lightflow view and Studio Render.',
+            'bedrock_structure.field.animate_flipbooks': 'Animate block textures',
+            'bedrock_structure.field.animate_flipbooks.desc': 'Pause or resume animated resource-pack textures in this Terrain project.',
+            'bedrock_structure.undo.animate_flipbooks': 'Toggle Terrain texture animation',
             'bedrock_structure.undo.move_selection': 'Move structure cells',
             'bedrock_structure.undo.duplicate_selection': 'Duplicate structure cells',
             'bedrock_structure.undo.delete_selection': 'Delete structure cells',
@@ -22401,6 +22576,9 @@ const BedrockStructureStudioPlugin = (() => {
             'bedrock_structure.message.pasted_cells': 'Pasted {0} cells.',
             'bedrock_structure.message.rebuild_before_bake': 'Rebuild the structure preview before baking.',
             'bedrock_structure.message.no_baked_faces': 'The current selection contains no baked faces.',
+            'bedrock_structure.message.bake_triangle_limit': 'The editable bake exceeds 250,000 triangles. Select fewer cells or a render layer.',
+            'bedrock_structure.message.bake_complete': 'Baked {meshes} meshes · {textures} textures',
+            'bedrock_structure.message.bake_failed': 'Terrain bake could not finish. Check the console for details.',
             'bedrock_structure.message.position_coordinates_invalid': 'Position data coordinates must be three safe integers.',
             'bedrock_structure.message.position_nbt_updated': 'Position NBT updated at ({0}).',
             'bedrock_structure.message.choose_apply_field': 'Choose at least one field to apply to the selection.',
@@ -22500,7 +22678,7 @@ const BedrockStructureStudioPlugin = (() => {
             'bedrock_structure.ui.navigation.speed': 'Velocidad (bloques/s)',
             'bedrock_structure.ui.navigation.sensitivity': 'Sensibilidad del ratón',
             'bedrock_structure.ui.navigation.units': 'bloques/s',
-            'bedrock_structure.ui.navigation.help': 'Arrastra con clic derecho para agarrar y desplazar el terreno directamente con el mouse (1:1 en pantalla) · Sin soltar clic derecho, pulsa W una vez para volar · WASD: mover · Espacio / Shift: subir / bajar · Ctrl: acelerar · Suelta clic derecho: volver al desplazamiento de Terrain · Rueda: zoom · Esc: cancelar',
+            'bedrock_structure.ui.navigation.help': 'Espacio + arrastre: orbita sin editar; Espacio + Mayús + arrastre: desplaza la vista • Arrastra con clic derecho para desplazar el terreno directamente con el mouse (1:1 en pantalla) · Sin soltar clic derecho, pulsa W una vez para volar · WASD: mover · Espacio / Shift: subir / bajar · Ctrl: acelerar · Suelta clic derecho: volver al desplazamiento de Terrain · Rueda: zoom · Esc: cancelar',
             'bedrock_structure.ui.shape.box': 'Caja',
             'bedrock_structure.ui.shape.ellipsoid': 'Esfera / elipsoide',
             'bedrock_structure.ui.shape.circle': 'Círculo',
@@ -22596,7 +22774,7 @@ const BedrockStructureStudioPlugin = (() => {
             'bedrock_structure.action.position_data': 'Editar NBT de Posición…',
             'bedrock_structure.action.position_data.desc': 'Edita ticks programados y el NBT tipado completo de una coordenada seleccionada.',
             'bedrock_structure.action.bake': 'Hornear a Mallas Editables',
-            'bedrock_structure.action.bake.desc': 'Convierte celdas, capas de render seleccionadas o la estructura visible en mallas editables nativas de Blockbench.',
+            'bedrock_structure.action.bake.desc': 'Convierte Terrain en mallas editables con texturas y el fotograma visible de cada textura animada.',
             'bedrock_structure.action.rebuild': 'Reconstruir Estructura Horneada',
             'bedrock_structure.action.rebuild.desc': 'Reconstruye las mallas de chunks de la estructura a partir de los datos lógicos.',
             'bedrock_structure.ui.select_tool': 'Seleccionar celdas de estructura',
@@ -22727,7 +22905,7 @@ const BedrockStructureStudioPlugin = (() => {
             'bedrock_structure.ui.workspace.generated_preview': 'Vistas generadas · elige un pack de recursos Bedrock para usar las texturas exactas',
             'bedrock_structure.ui.workspace.choose_pack_desc': 'Elige una carpeta de pack de recursos Bedrock. Una ruta válida se recordará para futuras estructuras.',
             'bedrock_structure.ui.workspace.custom_geometry_summary': 'Geometría personalizada: {0} geometrías faltantes · {1} alias de material sin destino.',
-            'bedrock_structure.ui.workspace.bake_desc': 'Hornea primero las celdas seleccionadas; si no hay, las capas seleccionadas del Outliner; y si no, toda la estructura visible.',
+            'bedrock_structure.ui.workspace.bake_desc': 'Hornea las celdas, secciones o capas seleccionadas, o el Terrain visible. Las texturas animadas se fijan como imágenes.',
             'bedrock_structure.ui.workspace.rebuild_desc': 'Reconstruye la geometría horneada por chunks y sus capas de render a partir de las celdas lógicas.',
             'bedrock_structure.ui.workspace.resource_controls': 'Controles del pack de recursos',
             'bedrock_structure.ui.workspace.render_layer_controls': 'Selección de capa de render y controles de horneado',
@@ -22742,6 +22920,11 @@ const BedrockStructureStudioPlugin = (() => {
             'bedrock_structure.ui.chunk_size.desc': 'Ancho X/Z al estilo Minecraft. 16×16 es el valor equilibrado; la geometría también se divide cada 16 bloques en vertical.',
             'bedrock_structure.field.fancy_render': 'Renderizado fancy de bloques',
             'bedrock_structure.field.fancy_render.desc': 'Usa renderizado fancy con oclusión ambiental suave de bloques al estilo Minecraft. Las hojas usan caras transparentes de un solo lado; las hojas encerradas cambian a su comportamiento opaco.',
+            'bedrock_structure.field.pack_pbr': 'PBR del paquete de recursos',
+            'bedrock_structure.field.pack_pbr.desc': 'Usa los canales MER y MERS de los texture sets de Bedrock en la vista Lightflow y Studio Render.',
+            'bedrock_structure.field.animate_flipbooks': 'Animar texturas de bloques',
+            'bedrock_structure.field.animate_flipbooks.desc': 'Pausa o reanuda las texturas animadas del paquete de recursos en este proyecto de Terreno.',
+            'bedrock_structure.undo.animate_flipbooks': 'Cambiar animación de texturas del Terreno',
             'bedrock_structure.undo.move_selection': 'Mover celdas de estructura',
             'bedrock_structure.undo.duplicate_selection': 'Duplicar celdas de estructura',
             'bedrock_structure.undo.delete_selection': 'Borrar celdas de estructura',
@@ -22886,6 +23069,9 @@ const BedrockStructureStudioPlugin = (() => {
             'bedrock_structure.message.pasted_cells': 'Se pegaron {0} celdas.',
             'bedrock_structure.message.rebuild_before_bake': 'Reconstruye la vista previa de la estructura antes de hornear.',
             'bedrock_structure.message.no_baked_faces': 'La selección actual no contiene caras horneadas.',
+            'bedrock_structure.message.bake_triangle_limit': 'El bake editable supera 250 000 triángulos. Selecciona menos celdas o una capa de render.',
+            'bedrock_structure.message.bake_complete': '{meshes} mallas horneadas · {textures} texturas',
+            'bedrock_structure.message.bake_failed': 'No se pudo completar el bake de Terrain. Consulta la consola para ver el detalle.',
             'bedrock_structure.message.position_coordinates_invalid': 'Las coordenadas de datos de posición deben ser tres enteros seguros.',
             'bedrock_structure.message.position_nbt_updated': 'NBT de posición actualizado en ({0}).',
             'bedrock_structure.message.choose_apply_field': 'Elige al menos un campo para aplicarlo a la selección.',
@@ -23058,43 +23244,6 @@ const BedrockStructureStudioPlugin = (() => {
         const identifier = String(block.name || 'minecraft:stone').replace(/^minecraft:/, '');
         const stateCount = block.states ? Object.keys(block.states).length : 0;
         return `${identifier}${stateCount ? ` [${stateCount}]` : ''}${layer ? ' · L2' : ''}`;
-    }
-
-    function createStructureBlock(cell, editor, groups, assignedPositionData) {
-        if (!BlockElementType) registerBlockElementType();
-        if (!BlockElementType) throw new Error('The Bedrock Block element type is unavailable.');
-        const block = cell.block;
-        const positionKey = `${cell.position.x},${cell.position.y},${cell.position.z}`;
-        const positionData = assignedPositionData.has(positionKey)
-            ? null
-            : editor.getBlockPositionData(
-                cell.position.x,
-                cell.position.y,
-                cell.position.z,
-                {typed: true}
-            );
-        if (positionData) assignedPositionData.add(positionKey);
-        return new BlockElementType({
-            name: makeBlockLabel(block, cell.layer),
-            visibility: cell.layer === 0 || Boolean(Project.mcstructure_secondary_visible),
-            mcstructure_grid_position: [cell.position.x, cell.position.y, cell.position.z],
-            mcstructure_shape_override: 'auto',
-            mcstructure_block: block.name,
-            mcstructure_states_json: JSON.stringify(
-                BedrockStructureParser.toJSONCompatible(block.states),
-                null,
-                2
-            ),
-            mcstructure_version: block.version,
-            mcstructure_layer: cell.layer,
-            mcstructure_source_position: sourcePositionKey(
-                cell.position.x,
-                cell.position.y,
-                cell.position.z,
-                cell.layer
-            ),
-            mcstructure_position_data_json: positionData ? stringifyTypedNBT(positionData) : '',
-        }).init().addTo(groups[cell.layer]);
     }
 
     function getEntityIdentifier(node, index) {
@@ -23303,7 +23452,6 @@ const BedrockStructureStudioPlugin = (() => {
         if (!isStructureProject()) {
             throw new Error(tr('bedrock_structure.message.not_structure', 'Open or create a Bedrock Structure project first.'));
         }
-        const sourceBytes = base64ToArrayBuffer(Project.mcstructure_source_base64);
         const runtime = ensureLogicalRuntime();
         const stack = terrainLayerStacks.get(Project);
         let primaryEmpty = null;
@@ -23362,6 +23510,13 @@ const BedrockStructureStudioPlugin = (() => {
         const origin = Array.isArray(Project.mcstructure_world_origin)
             ? Project.mcstructure_world_origin
             : [0, 0, 0];
+        const sourceBytes = Project.mcstructure_source_base64
+            ? base64ToArrayBuffer(Project.mcstructure_source_base64)
+            : BedrockStructureParser.MinecraftBedrockStructureEditor.create({
+                size: [1, 1, 1],
+                worldOrigin: origin,
+                blockVersion: Number(Project.mcstructure_default_version) || 18168865,
+            }).toUint8Array({validateOutput: false});
         const boundsMinimum = Array.isArray(Project.mcstructure_bounds_min)
             ? Project.mcstructure_bounds_min.slice(0, 3)
             : [0, 0, 0];
@@ -23496,7 +23651,7 @@ const BedrockStructureStudioPlugin = (() => {
             : [Number(delta?.x) || 0, Number(delta?.y) || 0, Number(delta?.z) || 0].map(Math.round);
     }
 
-    function logicalMoveSelectionSet(runtime, options = {}) {
+    function resolveLogicalSelectionRecords(runtime, options = {}) {
         if (options._selectionRecords instanceof Set) return options._selectionRecords;
         if (Array.isArray(options._selectionRecords)) return new Set(options._selectionRecords.filter(isLogicalStructureBlock));
         return runtime?.selected || new Set();
@@ -23636,7 +23791,7 @@ const BedrockStructureStudioPlugin = (() => {
 
     function moveLogicalSelection(delta, options = {}) {
         const runtime = ensureLogicalRuntime();
-        const selection = logicalMoveSelectionSet(runtime, options);
+        const selection = resolveLogicalSelectionRecords(runtime, options);
         const vector = Array.isArray(options._normalizedDelta)
             ? options._normalizedDelta
             : normalizeStructureDelta(delta);
@@ -23760,12 +23915,6 @@ const BedrockStructureStudioPlugin = (() => {
             };
             schedule(pump);
         });
-    }
-
-    function logicalDuplicateSelectionSet(runtime, options = {}) {
-        if (options._selectionRecords instanceof Set) return options._selectionRecords;
-        if (Array.isArray(options._selectionRecords)) return new Set(options._selectionRecords.filter(isLogicalStructureBlock));
-        return runtime?.selected || new Set();
     }
 
     function createLogicalDuplicatePreflight(runtime, selection, vector) {
@@ -23900,7 +24049,7 @@ const BedrockStructureStudioPlugin = (() => {
 
     function duplicateLogicalSelection(delta = [1,0,0], options = {}) {
         const runtime = ensureLogicalRuntime();
-        const selection = logicalDuplicateSelectionSet(runtime, options);
+        const selection = resolveLogicalSelectionRecords(runtime, options);
         const vector = Array.isArray(options._normalizedDelta)
             ? options._normalizedDelta
             : normalizeStructureDelta(delta);
@@ -24022,12 +24171,6 @@ const BedrockStructureStudioPlugin = (() => {
         });
     }
 
-    function logicalDeleteSelectionSet(runtime, options = {}) {
-        if (options._selectionRecords instanceof Set) return options._selectionRecords;
-        if (Array.isArray(options._selectionRecords)) return new Set(options._selectionRecords.filter(isLogicalStructureBlock));
-        return runtime?.selected || new Set();
-    }
-
     function createLogicalDeletePreflight(runtime, selection) {
         return {
             runtime,
@@ -24114,7 +24257,7 @@ const BedrockStructureStudioPlugin = (() => {
 
     function deleteLogicalSelection(options = {}) {
         const runtime = ensureLogicalRuntime();
-        const selection = logicalDeleteSelectionSet(runtime, options);
+        const selection = resolveLogicalSelectionRecords(runtime, options);
         if (!runtime || !selection.size) {
             Blockbench.showQuickMessage(tr('bedrock_structure.message.no_blocks', 'Select at least one structure block.'), 2200);
             return 0;
@@ -24260,6 +24403,7 @@ const BedrockStructureStudioPlugin = (() => {
             if (!record) continue;
             if (predicate(record)) selected.add(record);
         }
+        if (!selected.size && selectionOptions.keepWhenEmpty) return selectionOptions.returnArray === false ? 0 : [];
         return setLogicalSelection(selected, selectionOptions);
     }
 
@@ -24459,6 +24603,11 @@ const BedrockStructureStudioPlugin = (() => {
                         else setTimeout(pump, 0);
                         return;
                     }
+                    if (!selected.size && selectionOptions.keepWhenEmpty) {
+                        clearProgress();
+                        resolve(0);
+                        return;
+                    }
                     finalizeLogicalSelectionProgressive(runtime, selected, selectionOptions, {
                         helperBounds,
                         selectionBounds: logicalSelectionKnownBoundsFromAccumulator(selectionBounds),
@@ -24654,21 +24803,6 @@ const BedrockStructureStudioPlugin = (() => {
         });
     }
 
-    function structureBlockCatalog() {
-        const runtime = ensureLogicalRuntime();
-        const counts = new Map();
-        const add = name => {
-            const value = String(name || '').trim();
-            if (!value) return;
-            counts.set(value, Number(counts.get(value) || 0) + 1);
-        };
-        add(Project?.mcstructure_default_block || 'minecraft:stone');
-        for (const record of runtime?.records || []) if (record) add(record.mcstructure_block);
-        for (const entry of runtime?.palettePermutations || []) add(entry?.name);
-        return Array.from(counts, ([name, count]) => ({name, count}))
-            .sort((left, right) => right.count - left.count || left.name.localeCompare(right.name));
-    }
-
     function structureBlockPresetOptions() {
         const options = {'__custom__': tr('bedrock_structure.option.custom_identifier', 'Custom Identifier…')};
         for (const entry of structureInventoryCatalog()) options[entry.block] = entry.name;
@@ -24682,44 +24816,29 @@ const BedrockStructureStudioPlugin = (() => {
         return raw.includes(':') ? raw : `minecraft:${raw}`;
     }
 
-    function findAndSelectLogicalBlocks(options = {}) {
-        const runtime = ensureLogicalRuntime();
-        if (!runtime) return [];
-        const rawQuery = String(options.query || '').trim().toLowerCase();
+    function logicalBlockSearchPredicate(options = {}) {
+        const query = String(options.query || '').trim().toLowerCase();
         const exact = options.exact === true;
-        const normalizedExact = exact && rawQuery && !rawQuery.includes(':') ? `minecraft:${rawQuery}` : rawQuery;
+        const exactIdentifier = exact && query && !query.includes(':') ? 'minecraft:' + query : query;
         const states = options.states && isPlainObject(options.states) ? options.states : null;
         const layer = options.layer === 0 || options.layer === 1 ? Number(options.layer) : null;
-        return selectLogicalByPredicate(record => {
+        return record => {
             if (options.visibleOnly !== false && !isOptimizedRecordVisible(record)) return false;
             if (layer !== null && Number(record.mcstructure_layer || 0) !== layer) return false;
             const identifier = String(record.mcstructure_block || '').toLowerCase();
-            if (normalizedExact && identifier !== normalizedExact) return false;
-            if (!exact && rawQuery && !identifier.includes(rawQuery)) return false;
-            if (states && !logicalStatesEqual(cachedParsedBlockStates(record), states)) return false;
-            return true;
-        }, options.selection || {});
+            if (query && (exact ? identifier !== exactIdentifier : !identifier.includes(query))) return false;
+            return !states || logicalStatesEqual(cachedParsedBlockStates(record), states);
+        };
+    }
+
+    function findAndSelectLogicalBlocks(options = {}) {
+        return selectLogicalByPredicate(logicalBlockSearchPredicate(options), options.selection || {});
     }
 
     function findAndSelectLogicalBlocksProgressive(options = {}) {
-        const runtime = ensureLogicalRuntime();
-        if (!runtime) return Promise.resolve(0);
-        const rawQuery = String(options.query || '').trim().toLowerCase();
-        const exact = options.exact === true;
-        const normalizedExact = exact && rawQuery && !rawQuery.includes(':') ? `minecraft:${rawQuery}` : rawQuery;
-        const states = options.states && isPlainObject(options.states) ? options.states : null;
-        const layer = options.layer === 0 || options.layer === 1 ? Number(options.layer) : null;
-        return selectLogicalByPredicateProgressive(record => {
-            if (options.visibleOnly !== false && !isOptimizedRecordVisible(record)) return false;
-            if (layer !== null && Number(record.mcstructure_layer || 0) !== layer) return false;
-            const identifier = String(record.mcstructure_block || '').toLowerCase();
-            if (normalizedExact && identifier !== normalizedExact) return false;
-            if (!exact && rawQuery && !identifier.includes(rawQuery)) return false;
-            if (states && !logicalStatesEqual(cachedParsedBlockStates(record), states)) return false;
-            return true;
-        }, {
+        return selectLogicalByPredicateProgressive(logicalBlockSearchPredicate(options), {
             ...options,
-            statusText: tr('bedrock_structure.status.finding_blocks', 'Finding matching structure cells…'),
+            statusText: tr('bedrock_structure.status.finding_blocks', 'Finding matching structure cells.'),
         });
     }
 
@@ -26256,12 +26375,6 @@ const BedrockStructureStudioPlugin = (() => {
         return [x,y,z].map((v,i)=>v+bounds.minimum[i]);
     }
 
-    function logicalTransformSelectionSet(runtime, options = {}) {
-        if (options._selectionRecords instanceof Set) return options._selectionRecords;
-        if (Array.isArray(options._selectionRecords)) return new Set(options._selectionRecords.filter(isLogicalStructureBlock));
-        return runtime?.selected || new Set();
-    }
-
     function createLogicalTransformPreflight(runtime, selection, bounds, transform = {}) {
         return {
             runtime,
@@ -26415,7 +26528,7 @@ const BedrockStructureStudioPlugin = (() => {
 
     function transformLogicalSelection(transform = {}, options = {}) {
         const runtime = ensureLogicalRuntime();
-        const selection = logicalTransformSelectionSet(runtime, options);
+        const selection = resolveLogicalSelectionRecords(runtime, options);
         const bounds = options._selectionBounds || logicalSelectionBounds(selection);
         if (!runtime || !selection.size || !bounds) return false;
         runtime.positionData ||= new Map();
@@ -26784,6 +26897,7 @@ const BedrockStructureStudioPlugin = (() => {
     function showFindBlocksDialog() {
         if (!isStructureProject()) return;
         const first = selectedStructureBlocks()[0] || null;
+        let searching = false;
         createStructureDialog({
             id: 'bedrock_structure_find_blocks',
             title: 'bedrock_structure.dialog.find_blocks',
@@ -26793,7 +26907,7 @@ const BedrockStructureStudioPlugin = (() => {
                     label: 'bedrock_structure.field.block',
                     type: 'text',
                     value: first?.mcstructure_block || '',
-                    placeholder: 'minecraft:oak or oak',
+                    placeholder: structurePackText('e.g. oak or minecraft:oak_log', 'p. ej. oak o minecraft:oak_log'),
                     description: 'bedrock_structure.desc.find_identifier',
                 },
                 match: {
@@ -26810,6 +26924,7 @@ const BedrockStructureStudioPlugin = (() => {
                     label: 'bedrock_structure.field.exact_states',
                     type: 'textarea',
                     value: first?.mcstructure_states_json || '{}',
+                    condition: result => result.match_states === true,
                 },
                 layer: {
                     label: 'bedrock_structure.field.layer',
@@ -26824,23 +26939,39 @@ const BedrockStructureStudioPlugin = (() => {
                 visible_only: {label: 'bedrock_structure.field.visible_only', type: 'checkbox', value: true},
             },
             onConfirm(result) {
+                if (searching) return false;
+                searching = true;
+                this.object?.setAttribute('aria-busy', 'true');
+                this.form?.node?.querySelector('.bedrock-structure-form-error')?.remove();
                 (async () => {
-                try {
-                    const states = result.match_states === true
-                        ? parseObjectJSON(result.states || '{}', 'Block states')
-                        : null;
-                    const selectedCount = await findAndSelectLogicalBlocksProgressive({
-                        query: result.query,
-                        exact: result.match === 'exact',
-                        states,
-                        layer: result.layer === '0' || result.layer === 0 ? 0 : result.layer === '1' || result.layer === 1 ? 1 : null,
-                        visibleOnly: result.visible_only !== false,
-                    });
-                    this.hide();
-                    Blockbench.showQuickMessage(trf('bedrock_structure.message.selected_matching', 'Selected {0} matching cells.', [selectedCount.toLocaleString()]), 2600);
-                } catch (error) {
-                    showStructureFormError(this,error);
-                }
+                    try {
+                        const states = result.match_states === true
+                            ? parseObjectJSON(result.states || '{}', 'Block states')
+                            : null;
+                        const selectedCount = await findAndSelectLogicalBlocksProgressive({
+                            query: result.query,
+                            exact: result.match === 'exact',
+                            states,
+                            layer: result.layer === '0' || result.layer === 0 ? 0 : result.layer === '1' || result.layer === 1 ? 1 : null,
+                            visibleOnly: result.visible_only !== false,
+                            selection: {keepWhenEmpty: true},
+                        });
+                        if (Dialog.open !== this) return;
+                        if (!selectedCount) {
+                            showStructureFormError(this, structurePackText(
+                                'No matching blocks. The current selection is unchanged.',
+                                'No hay bloques que coincidan. Se conservó la selección actual.'
+                            ));
+                            return;
+                        }
+                        this.hide();
+                        Blockbench.showQuickMessage(trf('bedrock_structure.message.selected_matching', 'Selected {0} matching cells.', [selectedCount.toLocaleString()]), 2600);
+                    } catch (error) {
+                        if (Dialog.open === this) showStructureFormError(this,error);
+                    } finally {
+                        searching = false;
+                        this.object?.removeAttribute('aria-busy');
+                    }
                 })();
                 return false;
             },
@@ -26979,6 +27110,7 @@ const BedrockStructureStudioPlugin = (() => {
     }
 
     const WORLD_BRUSH_LIBRARY_KEY = 'lightflow_world_brush_library_v1';
+    const WORLD_BRUSH_DRAFTS_KEY = 'lightflow_world_brush_drafts_v1';
     const WORLD_BRUSH_EXTENSION = 'lightflow.brush.json';
     const worldBrushProjects = new WeakMap();
     const worldBrushWorkspaces = new WeakMap();
@@ -27016,9 +27148,10 @@ const BedrockStructureStudioPlugin = (() => {
     function worldBrushState(project = Project) {
         let session = worldBrushWorkspaces.get(project);
         if (!session) {
-            const {recipe, layer} = worldBrushSavedState(project);
-            session = {recipe, original: recipe, layer, page: 'shape', pass: 0, entry: 0, rule: 0,
-                relation: 0, path: [], fieldPath: [], logicView: 'rules', scope: 'all', search: '', category: '', favoriteOnly: false};
+            const {recipe, layer, presets} = worldBrushSavedState(project);
+            const presetScope = presets.some(preset => preset.id === recipe.id) ? 'project' : recipe.id.startsWith('builtin:') ? 'builtin' : null;
+            session = {recipe, original: recipe, presetScope, layer, page: 'shape', pass: 0, entry: 0, rule: 0,
+                relation: 0, fieldPath: [], logicView: 'rules', scope: 'all', search: '', category: '', favoriteOnly: false};
             worldBrushWorkspaces.set(project, session);
         }
         return session;
@@ -27035,35 +27168,66 @@ const BedrockStructureStudioPlugin = (() => {
         return next;
     }
 
-    function setWorldBrushActive(project, recipe, layer) {
+    function setWorldBrushActive(project, recipe, layer, scope = worldBrushState(project).presetScope) {
         const session = worldBrushState(project);
-        if (recipe === session.recipe && layer === session.layer) return;
+        if (recipe === session.recipe && layer === session.layer && scope === session.presetScope) return;
         const saved = worldBrushSavedState(project);
-        if (saved.presets.some(preset => preset.id === recipe.id)) {
+        if (scope === 'project' && saved.presets.some(preset => preset.id === recipe.id)) {
             if (saved.recipe !== recipe || saved.layer !== layer) {
                 storeWorldBrushState({recipe, layer, presets: saved.presets.map(preset => preset.id === recipe.id ? recipe : preset)}, project);
             }
         }
         const refreshLabel = recipe.name !== session.recipe.name || recipe.shape.radius !== session.recipe.shape.radius || layer !== session.layer;
-        Object.assign(session, {recipe, layer});
+        Object.assign(session, {recipe, layer, presetScope: scope});
         if (Project === project && structureToolKind() === 'world_brush') {
+            syncTerrainToolGroups();
             if (refreshLabel) refreshStructureHotbar();
             updateStructureToolPreview();
         }
     }
 
-    function reviseWorldBrush(project, candidate, layer) {
-        const {recipe} = worldBrushState(project);
+    function saveWorldBrushLocalEdit(candidate, expected) {
+        const library = worldBrushLibrary();
+        const original = library.presets.find(preset => preset.id === candidate.id);
+        if (!original || original.id !== expected?.id || JSON.stringify(original) !== JSON.stringify(expected)) {
+            throw Error('The local brush was changed or deleted elsewhere.');
+        }
+        const updated = getWorldBrushModule().validate({...candidate, version: original.version + 1});
+        storeWorldBrushLibrary({...library, presets: library.presets.map(preset => preset.id === updated.id ? updated : preset)});
+        return updated;
+    }
+
+    function reviseWorldBrush(project, candidate, layer, {copyName = true} = {}) {
+        const session = worldBrushState(project), {recipe, original} = session;
+        let scope = session.presetScope;
         if (JSON.stringify(candidate) === JSON.stringify(recipe)) {
             setWorldBrushActive(project, recipe, layer);
             return;
         }
         if (recipe.id.startsWith('builtin:')) {
-            const suffix = ' · ' + structurePackText('Copy', 'Copia');
+            const suffix = copyName ? ' · ' + structurePackText('Copy', 'Copia') : '';
             candidate = getWorldBrushModule().validate({...candidate, id: 'user:' + guid(), version: 1,
                 name: candidate.name.slice(0, 100 - suffix.length) + suffix});
+            scope = null;
         }
-        setWorldBrushActive(project, candidate, layer);
+        if (scope === 'local') {
+            try {
+                candidate = saveWorldBrushLocalEdit(candidate, original);
+            } catch (error) {
+                // Preserve the current edits without overwriting either a newer
+                // library copy or a pre-existing recovery entry with that ID.
+                warnOnce('autosave local World Brush preset', error);
+                candidate = getWorldBrushModule().validate({...candidate, id: 'user:' + guid(), version: 1});
+                scope = null;
+                session.original = candidate;
+                Blockbench.showQuickMessage(structurePackText(
+                    'The preset could not be updated. Your edits are open as a separate draft.',
+                    'No se pudo actualizar el preajuste. Los cambios siguen abiertos en un borrador aparte.'), 5500);
+            }
+        }
+        if (scope !== 'local') checkpointWorldBrush(candidate);
+        setWorldBrushActive(project, candidate, layer, scope);
+        if (scope === 'local' || scope === 'project') session.original = candidate;
     }
 
     function worldBrushLibrary() {
@@ -27083,6 +27247,49 @@ const BedrockStructureStudioPlugin = (() => {
         const serialized = JSON.stringify({version: 1, ...library});
         if (serialized.length > 2 * 1024 * 1024 || library.presets.length > 128) throw Error('The local brush library is full.');
         localStorage.setItem(WORLD_BRUSH_LIBRARY_KEY, serialized);
+    }
+
+    let worldBrushRecoveryCache, worldBrushRecoveryWarningShown = false;
+    function worldBrushRecoveryDrafts() {
+        const raw = localStorage.getItem(WORLD_BRUSH_DRAFTS_KEY);
+        if (!raw) return [];
+        if (worldBrushRecoveryCache?.raw === raw) return worldBrushRecoveryCache.drafts;
+        const data = JSON.parse(raw);
+        if (data.version !== 1 || !Array.isArray(data.drafts)) throw Error('Invalid brush recovery data.');
+        const drafts = data.drafts.map(getWorldBrushModule().validate);
+        worldBrushRecoveryCache = {raw, drafts};
+        return drafts;
+    }
+
+    function writeWorldBrushRecoveryDrafts(drafts) {
+        const serialized = JSON.stringify({version: 1, drafts});
+        if (drafts.length > 64 || serialized.length > 2 * 1024 * 1024) throw Error('Brush recovery storage is full.');
+        localStorage.setItem(WORLD_BRUSH_DRAFTS_KEY, serialized);
+        worldBrushRecoveryCache = {raw: serialized, drafts};
+        worldBrushRecoveryWarningShown = false;
+    }
+
+    function checkpointWorldBrush(recipe) {
+        if (recipe.id.startsWith('builtin:')) return;
+        try {
+            const drafts = worldBrushRecoveryDrafts();
+            const previous = drafts.find(draft => draft.id === recipe.id);
+            if (previous && JSON.stringify(previous) === JSON.stringify(recipe)) return;
+            writeWorldBrushRecoveryDrafts([recipe, ...drafts.filter(draft => draft.id !== recipe.id)]);
+        } catch (error) {
+            warnOnce('save World Brush recovery', error);
+            if (!worldBrushRecoveryWarningShown) {
+                worldBrushRecoveryWarningShown = true;
+                Blockbench.showQuickMessage(structurePackText(
+                    'Brush draft could not be backed up. Save a copy or export before switching.',
+                    'No se pudo respaldar el borrador. Guarda una copia o expórtalo antes de cambiar.'), 4800);
+            }
+        }
+    }
+
+    function forgetWorldBrushRecoveryDraft(id) {
+        const drafts = worldBrushRecoveryDrafts();
+        if (drafts.some(draft => draft.id === id)) writeWorldBrushRecoveryDrafts(drafts.filter(draft => draft.id !== id));
     }
 
     function closeWorldBrushPresetMenu() {
@@ -27107,7 +27314,11 @@ const BedrockStructureStudioPlugin = (() => {
         // keep the default gallery concise. Never delete or migrate their IDs.
         const history = worldBrushBuiltins.filter(preset => !featured.has(preset.id) &&
             (library.favorites.includes(preset.id) || preset.id === session.original?.id || preset.id === session.recipe?.id));
+        let recovery = [];
+        try { recovery = worldBrushRecoveryDrafts(); }
+        catch (error) { warnOnce('read World Brush recovery', error); }
         const all = [
+            ...recovery.map(preset => ({scope: 'recovery', group: 'recovery', preset})),
             ...api.FEATURED_BUILTIN_IDS.map(id => ({scope: 'builtin', group: byId.get(id)?.category, preset: byId.get(id)})),
             ...history.map(preset => ({scope: 'builtin', group: 'legacy', preset})),
             ...library.presets.map(preset => ({scope: 'local', group: 'local', preset})),
@@ -27152,7 +27363,7 @@ const BedrockStructureStudioPlugin = (() => {
                 title,
                 form: {
                     name: {type: 'text', label: text('Name', 'Nombre'), value: preset.name},
-                    description: {type: 'text', label: text('Description', 'Descripción'), value: preset.description},
+                    description: worldBrushDescriptionField(preset.description),
                     category: {type: 'text', label: text('Category', 'Categoría'), value: preset.category},
                     tags: {type: 'text', label: text('Tags, comma separated', 'Etiquetas separadas por comas'), value: preset.tags.join(', ')},
                     ...(!update && {destination: {type: 'select', label: text('Save to', 'Guardar en'), value: scope,
@@ -27165,12 +27376,30 @@ const BedrockStructureStudioPlugin = (() => {
                             tags: result.tags.split(',').map(tag => tag.trim()).filter(Boolean)};
                         const candidate = api.validate({...preset, ...metadata, id: update ? preset.id : 'user:' + guid(),
                             version: update ? preset.version + 1 : 1});
-                        writePresets(result.destination || scope, entries => update
-                            ? entries.map(entry => entry.id === preset.id ? candidate : entry) : [...entries, candidate]);
-                        if (activate) openRecipe(candidate);
-                        else if (update && session.recipe.id === preset.id) {
+                        const destination = result.destination || scope;
+                        if (update && destination === 'local') saveWorldBrushLocalEdit(candidate, preset);
+                        else writePresets(destination, entries => {
+                            if (!update) return [...entries, candidate];
+                            const latest = entries.find(entry => entry.id === preset.id);
+                            if (JSON.stringify(latest) !== JSON.stringify(preset)) throw Error(text(
+                                'This project preset changed. Reopen its details.', 'El preajuste del proyecto cambió. Vuelve a abrir sus datos.'));
+                            return entries.map(entry => entry.id === preset.id ? candidate : entry);
+                        });
+                        if (activate) {
+                            if (destination === 'local') {
+                                // The same working contents now have a durable named preset.
+                                // Don't remove a newer draft if the editor changed while this dialog was open.
+                                if (session.recipe === preset) {
+                                    try {
+                                        const backup = worldBrushRecoveryDrafts().find(entry => entry.id === preset.id);
+                                        if (JSON.stringify(backup) === JSON.stringify(preset)) forgetWorldBrushRecoveryDraft(preset.id);
+                                    } catch (error) { warnOnce('clear saved World Brush recovery', error); }
+                                }
+                            }
+                            openRecipe(candidate, destination);
+                        } else if (update && session.recipe.id === preset.id && session.presetScope === destination) {
                             session.original = candidate;
-                            setWorldBrushActive(project, api.validate({...session.recipe, ...metadata, version: candidate.version}), session.layer);
+                            setWorldBrushActive(project, candidate, session.layer);
                         }
                         reopen();
                     } catch (failure) {
@@ -27185,6 +27414,7 @@ const BedrockStructureStudioPlugin = (() => {
         const groups = {
             Terrain: text('Terrain', 'Terreno'), Ecosystem: text('Nature', 'Naturaleza'),
             Rules: text('World rules', 'Reglas del mundo'),
+            recovery: text('Recoverable drafts', 'Borradores recuperables'),
             legacy: text('From your brushes', 'De tus pinceles'),
             local: text('My presets', 'Mis preajustes'), project: text('Project presets', 'Preajustes del proyecto')
         };
@@ -27216,7 +27446,32 @@ const BedrockStructureStudioPlugin = (() => {
                 items.push(new MenuSeparator('world_brush_gallery_' + group, groups[group] || group));
                 lastGroup = group;
             }
+            if (scope === 'recovery') {
+                items.push({
+                    id: 'world_brush_preset_' + index, name: preset.name, icon: 'restore',
+                    click: guard(() => {
+                        readDraft();
+                        // Recovery opens an independent copy; it cannot overwrite a saved preset.
+                        const draft = worldBrushRecoveryDrafts().find(entry => entry.id === preset.id) || preset;
+                        const restored = api.validate({...draft, id: 'user:' + guid(), version: 1});
+                        openRecipe(restored);
+                        reopen();
+                        selectStructureTool(STRUCTURE_TOOL_IDS.world_brush);
+                    }),
+                    children: [
+                        action(text('Export draft', 'Exportar borrador'), 'file_save', () => exportPreset(preset)),
+                        action(text('Discard backup', 'Descartar respaldo'), 'delete', () => {
+                            Blockbench.showMessageBox({title: text('Discard this brush backup?', '¿Descartar el respaldo del pincel?'),
+                                message: preset.name, buttons: [text('Discard', 'Descartar'), text('Cancel', 'Cancelar')], confirm: 0, cancel: 1},
+                            index => { if (index === 0) guard(() => { forgetWorldBrushRecoveryDraft(preset.id); reopen(); })(); });
+                        })
+                    ]
+                });
+                return;
+            }
             const favorite = favorites.includes(preset.id);
+            const latestPreset = () => (scope === 'project' ? worldBrushSavedState(project).presets
+                : scope === 'local' ? worldBrushLibrary().presets : [preset]).find(entry => entry.id === preset.id);
             const children = [
                 action(favorite ? text('Remove from favorites', 'Quitar de favoritos') : text('Add to favorites', 'Añadir a favoritos'),
                     favorite ? 'star' : 'star_border', () => {
@@ -27237,7 +27492,8 @@ const BedrockStructureStudioPlugin = (() => {
                 '_',
                 action(text('Edit details…', 'Editar datos…'), 'edit', () => {
                     readDraft();
-                    editPreset(preset, {title: text('Edit brush preset', 'Editar preajuste de pincel'), scope, update: true, activate: false});
+                    const latest = latestPreset();
+                    if (latest) editPreset(latest, {title: text('Edit brush preset', 'Editar preajuste de pincel'), scope, update: true, activate: false});
                 }),
                 action(text('Delete preset…', 'Eliminar preajuste…'), 'delete', () => {
                     Blockbench.showMessageBox({title: text('Delete preset?', '¿Eliminar preajuste?'), message: preset.name,
@@ -27257,9 +27513,13 @@ const BedrockStructureStudioPlugin = (() => {
             );
             items.push({
                 id: 'world_brush_preset_' + index, name: preset.name, icon: favorite ? 'star' : preset.icon,
-                marked: session.recipe.id === preset.id,
+                marked: session.recipe.id === preset.id && session.presetScope === scope,
                 click: guard(() => {
-                    if (session.recipe.id !== preset.id) openRecipe(preset);
+                    readDraft();
+                    const latest = latestPreset();
+                    if (!latest) throw Error(text('This preset no longer exists.', 'Este preajuste ya no existe.'));
+                    if (session.recipe.id !== preset.id || session.presetScope !== scope
+                        || JSON.stringify(session.recipe) !== JSON.stringify(latest)) openRecipe(latest, scope);
                     reopen();
                     selectStructureTool(STRUCTURE_TOOL_IDS.world_brush);
                 }),
@@ -27267,11 +27527,6 @@ const BedrockStructureStudioPlugin = (() => {
             });
         });
         if (!matches.length) items.push({id: 'world_brush_preset_empty', name: text('No matching presets', 'No hay preajustes que coincidan'), icon: 'search', disabled: true, click() {}});
-        const local = all.find(({scope, preset}) => scope === 'local' && preset.id === session.recipe.id);
-        if (local) items.push('_', action(text('Update local preset…', 'Actualizar preajuste local…'), 'save', () => {
-            readDraft();
-            editPreset(session.recipe, {title: text('Update local preset', 'Actualizar preajuste local'), scope: local.scope, update: true});
-        }));
         items.push(
             '_',
             action(text('Save a copy…', 'Guardar una copia…'), 'content_copy', () => {
@@ -27416,11 +27671,42 @@ const BedrockStructureStudioPlugin = (() => {
             })) return null;
             return {block: id, states, version: same ? prior.version : version ?? (Number(project.mcstructure_default_version) || 18168865)};
         };
+        const attachmentKey = value => isSurfaceAttachmentBlock(value?.block)
+            && Object.keys(value.states).find(key => key.replace(/^minecraft:/, '') === 'multi_face_direction_bits');
+        const supportGeometry = (support, side) => {
+            if (isSurfaceAttachmentBlock(support.block) || traits(support).nonSolid === true) return false;
+            const override = support.record?.mcstructure_shape_override || 'auto';
+            const key = blockShapeCacheKey(support.block, support.states, override);
+            if (!shapeCache.has(key)) shapeCache.set(key, resolveBlockShape(support.block, support.states, override));
+            return rectCovered(boundaryCoverage(shapeCache.get(key), side), FULL_BLOCK_FACE_RECT);
+        };
         const adapter = {
             worldOffset: origin,
             capabilities: {blocks: 'available', states: 'available', biome: 'unsupported', temperature: 'unsupported', humidity: 'estimated'},
             read: p => descriptor(getRecord(p, layer)),
             traits, resolve,
+            requiresFaceAttachment: value => isSurfaceAttachmentBlock(value.block),
+            attachFaces(p, value, {read, normal, sample, options, recheck}) {
+                const key = attachmentKey(value);
+                if (!key) return null;
+                const {multifaceDirectionMask} = getWorldBrushModule();
+                const preferred = SHAPE_FACE_INFO[structureDirectionFromNormal(normal, 'up')].opposite;
+                const requested = Number(value.states[key]) & 63;
+                const mask = multifaceDirectionMask({requested, preferred, sample, options, recheck,
+                    canAttach(face, bit) {
+                        const {normal: offset, opposite} = SHAPE_FACE_INFO[face];
+                        const q = p.map((n, axis) => n + offset[axis]);
+                        const support = read(q) || (layer === 1 ? descriptor(getRecord(q, 0)) : null);
+                        if (!support) return false;
+                        const states = {...value.states, [key]: bit};
+                        return blockDictionary?.canPlace(value.block, states, opposite, support) !== false
+                            && supportGeometry(support, opposite);
+                    }
+                });
+                if (!mask) return null;
+                // Reuse the ordinary permutation validator for the real Bedrock state.
+                return resolve({block: value.block, states: {...value.states, [key]: mask}}, value);
+            },
             canWrite(p, value, {normal, prior, support}) {
                 if (layer === 1 && !secondary || activeLayer && !targetLayer && (!activeLayer.visible || !terrainMaskIncludes(activeLayer.mask, ...p))) return false;
                 const owner = getLayer(p);
@@ -27439,6 +27725,7 @@ const BedrockStructureStudioPlugin = (() => {
                 const custom = after && definition(after);
                 if (before !== after && custom?.components?.['minecraft:placement_filter']) return false;
                 if (!value) return true;
+                if (isSurfaceAttachmentBlock(after)) return Boolean(value.states[attachmentKey(value)]);
                 const supportValue = support || (layer === 1 ? descriptor(getRecord(p.map((n, i) => n - normal[i]), 0)) : null);
                 if (WORLD_BRUSH_GROUND_PLANT.test(bareBlockName(after))) {
                     const name = bareBlockName(supportValue?.block);
@@ -27753,9 +28040,19 @@ const BedrockStructureStudioPlugin = (() => {
         return host;
     }
 
+    function worldBrushDescriptionField(value) {
+        return {type: 'lightflow_textarea', label: structurePackText('Description', 'Descripción'),
+            value, height: 96, expand: true};
+    }
+
     function showWorldBrushStudio(session = null, reveal = true) {
         const panel = worldBrushPanel;
         if (!panel?.form || !isStructureProject() || !isStructureModeSelected() || !getWorldBrushModule()) return;
+        if (structureToolKind()==='feature_brush' && !terrainFeaturePlacement) {
+            if (worldBrushPanelContext?.project!==Project || worldBrushPanelContext?.mode!=='feature') showTerrainFeatureBrush(reveal);
+            return;
+        }
+        if (worldBrushPanelContext?.mode==='feature') worldBrushPanelContext=null;
         migrateWorldBrushDock(panel);
         const api = getWorldBrushModule(), text = structurePackText, project = Project;
         if (!session && worldBrushPanelContext?.project === project) {
@@ -27781,7 +28078,9 @@ const BedrockStructureStudioPlugin = (() => {
         const owner = {project, session};
         const current = () => Project === project && worldBrushPanelContext === owner;
         const {recipe, page} = session;
-        const pass = recipe.passes[session.pass], palette = pass.palette, rule = pass.rules[session.rule];
+        const passIndex = session.pass;
+        const pass = recipe.passes[passIndex], palette = pass.palette, rule = pass.rules[session.rule];
+        const ownsPass = () => current() && session.pass === passIndex && session.recipe.passes[passIndex]?.id === pass.id;
         const relation = pass.relations[session.relation];
         const shape = recipe.shape;
         const design = window.LightManagerUI.formDesign;
@@ -27805,6 +28104,7 @@ const BedrockStructureStudioPlugin = (() => {
         const form = {
             draft: {type: 'bar_display', value: recipe.name, icon: recipe.icon, expand: true,
                 text_alignment: 'left', padding_vertical: 0, title: text('Active brush draft', 'Borrador activo del pincel')},
+            edit_details: null,
             presets: null,
             section: design.tabs({type: 'tab_select', presentation: 'inline', dock: false,
                 label: text('Brush sections', 'Secciones del pincel'), value: page, options: pages}),
@@ -27815,9 +28115,9 @@ const BedrockStructureStudioPlugin = (() => {
         const error = e => Blockbench.showQuickMessage(e.message, 4800);
         const controls = () => panel.form.getResult();
         const reopen = () => { if (current()) showWorldBrushStudio(session, false); };
-        const resetEditor = () => { session.pass = session.entry = session.rule = session.relation = 0; session.path = []; session.fieldPath = []; };
-        const openRecipe = chosen => {
-            setWorldBrushActive(project, chosen, session.layer);
+        const resetEditor = () => { session.pass = session.entry = session.rule = session.relation = 0; session.fieldPath = []; };
+        const openRecipe = (chosen, scope = chosen.id.startsWith('builtin:') ? 'builtin' : null) => {
+            setWorldBrushActive(project, chosen, session.layer, scope);
             session.original = chosen;
             resetEditor();
         };
@@ -27836,8 +28136,7 @@ const BedrockStructureStudioPlugin = (() => {
                         if (saved.presets.length >= 64) throw Error(text('The project brush library is full.', 'La biblioteca de pinceles del proyecto está llena.'));
                         const candidate = api.validate({...draft, name: result.name, id: 'user:' + guid(), version: 1});
                         storeWorldBrushState({recipe: candidate, layer: session.layer, presets: [...saved.presets, candidate]}, project);
-                        setWorldBrushActive(project, candidate, session.layer);
-                        session.original = candidate;
+                        openRecipe(candidate, 'project');
                         reopen();
                         Blockbench.showQuickMessage(text('Brush included. Save the project to keep it.',
                             'Pincel incluido. Guarda el proyecto para conservarlo.'), 2400);
@@ -27847,6 +28146,7 @@ const BedrockStructureStudioPlugin = (() => {
             worldBrushPresetDialog.show();
         };
         const newBrush = () => {
+            worldBrushPanelContext?.flush?.();
             openRecipe(api.validate({schema: 1, id: 'user:' + guid(), name: text('Untitled brush', 'Pincel sin nombre'),
                 passes: [{id: 'pass_1', mode: 'surface'}]}));
             session.page = 'palette';
@@ -27854,13 +28154,14 @@ const BedrockStructureStudioPlugin = (() => {
             reopen();
             selectStructureTool(STRUCTURE_TOOL_IDS.world_brush);
         };
-        let edit = () => {};
+        let edit = () => {}, conditionTree;
         let formValues = {};
         const remember = r => {
+            if (!ownsPass()) throw Error(text('The active pass changed. Reopen its editor.', 'La pasada activa cambió. Vuelve a abrir su editor.'));
             const changed = key => JSON.stringify(r[key]) !== JSON.stringify(formValues[key]);
             if (!Object.keys(r).some(key => !['draft', 'section', 'advanced'].includes(key) && changed(key))) return;
             const copy = JSON.parse(JSON.stringify(session.recipe));
-            edit(r, copy, copy.passes[session.pass], changed);
+            edit(r, copy, copy.passes[passIndex], changed);
             reviseWorldBrush(project, api.validate(copy), page === 'shape' ? Number(r.layer) : session.layer);
             formValues = structuredClone(r);
             owner.refreshValues?.();
@@ -27876,8 +28177,9 @@ const BedrockStructureStudioPlugin = (() => {
         };
         const button = (label, icon, click, condition) => ({type: 'action_button', text: label, icon, click, condition, semantic_button: true});
         const change = fn => {
+            if (!ownsPass()) throw Error(text('The active pass changed. Reopen its editor.', 'La pasada activa cambió. Vuelve a abrir su editor.'));
             const copy = JSON.parse(JSON.stringify(session.recipe));
-            fn(copy, copy.passes[session.pass]);
+            fn(copy, copy.passes[passIndex]);
             reviseWorldBrush(project, api.validate(copy), session.layer);
         };
         const deriveRecipe = () => {
@@ -27909,10 +28211,38 @@ const BedrockStructureStudioPlugin = (() => {
                         field: radius > 1 ? {type: 'patches', scale: radius * 3, minRadius: radius, maxRadius: radius * 2} : {type: 'uniform'},
                         palette: entries.map(entry => ({block: entry.block, weight: entry.count}))}]
                 });
+                checkpointWorldBrush(proposed);
                 openRecipe(proposed); session.page = 'palette'; reopen();
             }).catch(e => { if (current()) error(e); });
         };
 
+        form.edit_details = {
+            type: 'action_button', icon: 'edit', semantic_button: true, background: 'transparent',
+            title: text('Rename brush or edit description', 'Renombrar pincel o editar descripción'),
+            click: run(() => {
+                const draft = session.recipe;
+                worldBrushPresetDialog?.hide();
+                const dialog = worldBrushPresetDialog = createStructureDialog({
+                    id: 'bedrock_world_brush_edit_details',
+                    title: text('Brush details', 'Datos del pincel'),
+                    form: {
+                        name: {type: 'text', label: text('Name', 'Nombre'), value: draft.name},
+                        description: worldBrushDescriptionField(draft.description)
+                    },
+                    onConfirm(result) {
+                        if (!ownsPass() || session.recipe !== draft) return false;
+                        try {
+                            const metadata = {name: result.name, description: result.description};
+                            const candidate = api.validate({...draft, ...metadata});
+                            if (candidate.name === draft.name && candidate.description === draft.description) return;
+                            reviseWorldBrush(project, candidate, session.layer, {copyName: false});
+                            reopen();
+                        } catch (failure) { showStructureFormError(this, failure); return false; }
+                    }
+                });
+                dialog.show();
+            }, true, false)
+        };
         form.presets = {
             type: 'action_button', icon: 'more_horiz', semantic_button: true, background: 'transparent',
             title: text('Brush presets', 'Preajustes de pincel'),
@@ -28038,6 +28368,19 @@ const BedrockStructureStudioPlugin = (() => {
         if (page === 'distribution') {
             const node = session.fieldPath.reduce((f, i) => f.inputs[i], pass.field);
             form.density = percent(text('Density', 'Densidad'), pass.density);
+            const usesAttachment = block => isSurfaceAttachmentBlock(block);
+            const showAttachment = Boolean(pass.attachment) || pass.palette.some(entry => usesAttachment(entry.block))
+                || pass.rules.some(rule => usesAttachment(rule.action.block)) || pass.relations.some(relation => usesAttachment(relation.output));
+            if (showAttachment) {
+                form.attachment_faces = select(text('Attach to', 'Apoyo'), pass.attachment?.faces ?? 'any', {
+                    any: text('Any valid face', 'Cualquier cara válida'), floor: text('Floor', 'Suelo'),
+                    walls: text('Walls', 'Paredes'), ceiling: text('Ceiling', 'Techo'),
+                    north: text('North', 'Norte'), south: text('South', 'Sur'), west: text('West', 'Oeste'), east: text('East', 'Este')
+                });
+                form.attachment_chance = {...percent(text('Extras', 'Extra'), pass.attachment?.chance ?? 0),
+                    title: text('Chance for each additional supported face. One valid face is always kept.',
+                        'Probabilidad de añadir cada cara válida extra. Siempre se conserva una cara con apoyo.')};
+            }
             form.field = select(text('Field', 'Campo'), node.type, choices(api.FIELDS, {
                 uniform: text('Uniform', 'Uniforme'), white: text('White noise', 'Ruido blanco'), fbm: 'FBM',
                 gaussian: text('Gaussian falloff', 'Caída gaussiana'), gaussianRandom: text('Gaussian variation', 'Variación gaussiana'),
@@ -28083,6 +28426,7 @@ const BedrockStructureStudioPlugin = (() => {
             }
             edit = (r, _, p) => {
                 p.density = r.density === undefined ? p.density : Number(r.density) / 100;
+                if (r.attachment_faces !== undefined) p.attachment = {faces: r.attachment_faces, chance: Number(r.attachment_chance) / 100};
                 const next = r.field === node.type ? {...node} : worldBrushFieldDefaults(r.field);
                 if (scales.includes(r.field)) next.scale = r.scale;
                 if (strengths.includes(r.field)) next.strength = r.strength;
@@ -28134,6 +28478,7 @@ const BedrockStructureStudioPlugin = (() => {
 
         if (page === 'logic' && session.logicView === 'rules') {
             edit = worldBrushRuleForm({api, text, session, pass, rule, form, select, choices, number, percent, input, toggle, info, heading, button, run, change, list});
+            conditionTree = edit.conditionTree;
         }
         if (page === 'layers') {
             const stack = terrainLayerStacks.get(project);
@@ -28147,10 +28492,7 @@ const BedrockStructureStudioPlugin = (() => {
             }, false, false));
             if (active?.worldBrush) {
                 form.load_layer = button(text('Load layer recipe', 'Cargar receta de capa'), 'folder_open', run(() => {
-                    let recipe = api.validate(active.worldBrush.recipe);
-                    if (worldBrushSavedState(project).presets.some(preset => preset.id === recipe.id)) {
-                        recipe = api.validate({...recipe, id: 'user:' + guid(), version: 1});
-                    }
+                    const recipe = api.validate({...active.worldBrush.recipe, id: 'user:' + guid(), version: 1});
                     openRecipe(recipe); session.page = 'shape';
                 }, false));
                 form.recalc = button(text('Recalculate layer', 'Recalcular capa'), 'refresh', run(() => {
@@ -28180,25 +28522,27 @@ const BedrockStructureStudioPlugin = (() => {
             }
         }
 
-        form.apply_region = {...button(text('Preview region', 'Vista previa'), 'select_all', run(() => {
+        form.apply_region = {...button(text('Preview', 'Vista previa'), 'select_all', run(() => {
             previewWorldBrushRegion(session.recipe, session.layer);
         }, true, false), page !== 'layers'), title: text('Preview selected region', 'Previsualizar región seleccionada')};
-        form.use_brush = {...button(text('Use brush', 'Usar pincel'), 'brush', run(() => {
+        form.use_brush = {...button(text('Use', 'Usar'), 'brush', run(() => {
             selectStructureTool(STRUCTURE_TOOL_IDS.world_brush);
             updateStructureToolPreview();
-        }, true, false), () => structureToolKind() !== 'world_brush')};
-        const projectBrush = () => worldBrushSavedState(project).presets.some(preset => preset.id === session.recipe.id);
-        form.save_project_brush = {...button(text('Keep in project…', 'Conservar en proyecto…'), 'save', run(saveWithProject, true, false),
+        }, true, false), () => structureToolKind() !== 'world_brush'), title: text('Use this brush', 'Usar este pincel')};
+        const projectBrush = () => session.presetScope === 'project'
+            && worldBrushSavedState(project).presets.some(preset => preset.id === session.recipe.id);
+        form.save_project_brush = {...button(text('Keep', 'Conservar'), 'save', run(saveWithProject, true, false),
             () => !projectBrush()), title: text('Include this brush when saving the project', 'Incluir este pincel al guardar el proyecto')};
         owner.flush = () => { if (current()) remember(controls()); };
         owner.onChange = result => {
-                if (!current() || owner.building) return;
+                if (!ownsPass() || owner.building) return;
                 const section = result.section && result.section !== page ? result.section : null;
                 const detailChanged = result.advanced !== undefined && Boolean(result.advanced) !== Boolean(session.advanced);
                 const fieldChanged = page === 'distribution' && result.field && result.field !==
                     session.fieldPath.reduce((node, i) => node.inputs[i], pass.field).type;
-                const ruleChanged = page === 'logic' && session.logicView === 'rules' && rule && (result.condition_op !== undefined && result.condition_op !==
-                    session.path.reduce((node, i) => node.children[i], rule.when).op || result.action !== rule.action.type);
+                const ruleChanged = conditionTree && (Object.keys(result).some(key =>
+                    (key === 'condition_op' || /^condition_node_\d+(?:_\d+)*_condition_op$/.test(key))
+                    && result[key] !== formValues[key]) || result.action !== formValues.action);
                 const relationChanged = page === 'logic' && session.logicView === 'relations' && relation && result.relation_type && result.relation_type !== relation.type;
                 const paletteLockChanged = page === 'palette' && palette[session.entry] &&
                     result.locked !== undefined && result.locked !== palette[session.entry].locked;
@@ -28242,7 +28586,7 @@ const BedrockStructureStudioPlugin = (() => {
                 presetAnchor.tabIndex = 0;
                 presetAnchor.setAttribute('role', 'button');
                 presetAnchor.setAttribute('aria-label', text('Choose brush preset', 'Elegir pincel'));
-                presetAnchor.title = text('Choose a brush or search presets', 'Elegir o buscar pinceles');
+                presetAnchor.title = session.recipe.name + ' · ' + text('Choose a brush or search presets', 'Elegir o buscar pinceles');
                 const chevron = Blockbench.getIconNode('expand_more');
                 chevron.classList.add('bedrock_world_brush_picker_chevron');
                 chevron.setAttribute('aria-hidden', 'true');
@@ -28258,6 +28602,14 @@ const BedrockStructureStudioPlugin = (() => {
                     event.preventDefault(); openPresets();
                 });
             }
+            panel.form.form_data.edit_details?.node?.addEventListener('keydown', event => {
+                if (event.key !== 'Enter' && event.key !== ' ') return;
+                // Blockbench's global keymap otherwise consumes Enter and blurs
+                // the focused toolbar control before the browser clicks it.
+                event.preventDefault();
+                event.stopPropagation();
+                if (!event.repeat) event.currentTarget.click();
+            });
             const passbar = document.createElement('div');
             passbar.className = 'bedrock_world_brush_passbar';
             const passModes = {
@@ -28276,29 +28628,34 @@ const BedrockStructureStudioPlugin = (() => {
             passPicker.setAttribute('aria-haspopup', 'menu');
             const passLabel = document.createElement('span');
             passLabel.className = 'bedrock_world_brush_pass_label';
-            passLabel.textContent = passName(pass, session.pass);
+            passLabel.textContent = passName(pass, passIndex);
             const passChevron = Blockbench.getIconNode('expand_more');
             passChevron.setAttribute('aria-hidden', 'true');
             passPicker.append(passLabel, passChevron);
             passPicker.title = `${text('Passes apply in order', 'Las pasadas se aplican en orden')}\n${pass.id} · ${passModes[pass.mode]}`;
             passPicker.setAttribute('aria-label', `${text('Select pass', 'Seleccionar pasada')}: ${passName(pass, session.pass)} · ${passModes[pass.mode]}`);
             passPicker.addEventListener('click', () => {
-                if (!current()) return;
+                if (!ownsPass()) return;
                 const mutate = fn => {
-                    if (!current()) return;
+                    if (!ownsPass()) return;
                     try { remember(controls()); fn(); reopen(); } catch (failure) { error(failure); }
                 };
-                const selectPass = index => mutate(() => {
-                    session.pass = index;
-                    session.entry = session.rule = session.relation = 0;
-                    session.path = []; session.fieldPath = [];
-                });
+                const selectPass = id => {
+                    if (id === pass.id) return;
+                    mutate(() => {
+                        const index = session.recipe.passes.findIndex(item => item.id === id);
+                        if (index < 0) throw Error(text('This pass no longer exists.', 'Esta pasada ya no existe.'));
+                        session.pass = index;
+                        session.entry = session.rule = session.relation = 0;
+                        session.fieldPath = [];
+                    });
+                };
                 const items = recipe.passes.map((item, index) => ({
                     id: 'world_brush_pass_' + index,
                     name: `${passName(item, index)} · ${passModes[item.mode]}`,
-                    icon: item.mode === 'rules' ? 'rule' : item.mode === 'decorate' ? 'grass' : 'brush',
-                    marked: index === session.pass,
-                    click: () => selectPass(index)
+                    icon: index === passIndex ? 'check' : item.mode === 'rules' ? 'rule' : item.mode === 'decorate' ? 'grass' : 'brush',
+                    marked: index === passIndex,
+                    click: () => selectPass(item.id)
                 }));
                 items.unshift({id:'world_brush_pass_guide',name:text('Passes apply in order', 'Las pasadas se aplican en orden'),
                     icon:'info',disabled:true},'_');
@@ -28314,7 +28671,7 @@ const BedrockStructureStudioPlugin = (() => {
                     });
                     session.pass = session.recipe.passes.length - 1;
                     session.entry = session.rule = session.relation = 0;
-                    session.path = []; session.fieldPath = [];
+                    session.fieldPath = [];
                 });
                 items.push('_', {
                     name: text('Add pass', 'Añadir pasada'), icon: 'add', disabled: recipe.passes.length >= 12,
@@ -28326,7 +28683,7 @@ const BedrockStructureStudioPlugin = (() => {
                         form: {name: {type: 'text', label: text('Pass ID', 'ID de pasada'), value: pass.id,
                             title: text('Letters, numbers, _, -, . or :; no spaces', 'Letras, números, _, -, . o :; sin espacios')}},
                         onConfirm(result) {
-                            if (!current()) return false;
+                            if (!ownsPass()) return false;
                             try {
                                 const id = String(result.name ?? '').trim();
                                 if (!id) throw Error(text('A name is required.', 'Introduce un nombre.'));
@@ -28354,7 +28711,7 @@ const BedrockStructureStudioPlugin = (() => {
                         change(copy => copy.passes.splice(session.pass, 1));
                         session.pass = Math.min(session.pass, session.recipe.passes.length - 1);
                         session.entry = session.rule = session.relation = 0;
-                        session.path = []; session.fieldPath = [];
+                        session.fieldPath = [];
                     })
                 });
                 const menu = new Menu('bedrock_world_brush_passes', items);
@@ -28486,7 +28843,7 @@ const BedrockStructureStudioPlugin = (() => {
                         if (!current() || selected) return;
                         try {
                             remember(controls());
-                            if (isRule) { session.rule = index; session.path = []; }
+                            if (isRule) { session.rule = index; }
                             else session.relation = index;
                             reopen();
                         } catch (failure) { error(failure); }
@@ -28494,6 +28851,32 @@ const BedrockStructureStudioPlugin = (() => {
                     summary.append(item);
                 });
                 if (entries.length) switcher.after(summary);
+                if (session.logicView === 'rules' && rule) {
+                    const first = panel.form.form_data.enabled?.bar;
+                    const removeBar = panel.form.form_data.remove_rule?.bar;
+                    const last = removeBar?.closest('.bedrock_world_brush_action_row') ?? removeBar;
+                    if (first?.parentElement === content && last?.parentElement === content) {
+                        const group = document.createElement('section');
+                        group.className = 'bedrock_world_brush_rule_editor';
+                        const title = document.createElement('h3');
+                        title.id = 'bedrock_world_brush_rule_editor_title';
+                        title.className = 'bedrock_world_brush_rule_editor_title';
+                        title.textContent = text('Rule', 'Regla') + ' ' + (session.rule + 1);
+                        group.setAttribute('aria-labelledby', title.id);
+                        group.append(title);
+                        content.insertBefore(group, first);
+                        const end = last.nextSibling;
+                        for (let node = first; node && node !== end;) {
+                            const next = node.nextSibling;
+                            group.append(node);
+                            node = next;
+                        }
+                        if (conditionTree) {
+                            const rows = panel.form.form_data;
+                            group.insertBefore(mountWorldBrushConditionTree(conditionTree, rows, run), rows.then.bar);
+                        }
+                    }
+                }
             }
             if (page === 'distribution') {
                 const field = session.fieldPath.reduce((node, index) => node.inputs[index], pass.field);
@@ -28627,16 +29010,22 @@ const BedrockStructureStudioPlugin = (() => {
                 p.mode = 'rules';
                 p.rules.push({id: 'rule-' + guid(), when: {op: 'is', value: 'grass_block'}, action: {type: 'replace', block: 'dirt'}});
             });
-            session.rule = session.recipe.passes[session.pass].rules.length - 1; session.path = [];
+            session.rule = session.recipe.passes[session.pass].rules.length - 1;
         }), pass.rules.length < 32);
         if (!rule) {
             form.no_rules = info(text('Choose a condition and what happens when it matches.',
                 'Define una condición y qué ocurre cuando se cumple.'));
             return (r, _, p) => { p.iterations = r.iterations ?? p.iterations; };
         }
-        const path = session.path;
-        const conditionAt = (root, indices) => indices.reduce((c, i) => c.children[i], root);
-        const current = conditionAt(rule.when, path);
+        const conditionAt = (root, indices) => indices.reduce((c, i) => c?.children?.[i], root);
+        const folds = session.conditionFolds ||= new Map();
+        const foldScope = JSON.stringify([session.recipe?.id, pass.id, rule.id]) + ':';
+        let autoOpen = 6;
+        const forgetChildren = path => {
+            const parent = foldScope + (path.length ? path.join('.') + '.' : '');
+            for (const key of folds.keys()) if (key.startsWith(parent)) folds.delete(key);
+        };
+        const conditionEdits = [];
         const conditions = {is: text('Block is', 'El bloque es'), isNot: text('Block is different', 'El bloque es distinto'),
             in: text('Block is in set', 'El bloque está en el conjunto'), exists: text('Occupied', 'Ocupado'), missing: text('Air', 'Aire'),
             trait: text('Has block trait', 'Tiene propiedad de bloque'), hasState: text('Has state', 'Tiene estado'),
@@ -28651,66 +29040,107 @@ const BedrockStructureStudioPlugin = (() => {
             decorate: text('Decorate', 'Decorar'), rule: text('Run rule', 'Ejecutar regla'), tag: text('Tag candidate', 'Etiquetar candidato')};
         if (pass.rules.length < 2) delete actions.rule;
         const many = ['neighbors', 'horizontal', 'vertical', 'radius', 'box'];
-        const atLeaf = r => !logical.includes(r.condition_op);
         const vec = (label, value, condition) => ({type: 'custom_vector', dimensions: 3, axis_labels: true, integer: true,
             label, value, step: 1, condition});
         form.enabled = toggle(text('Enabled', 'Activa'), rule.enabled);
         form.phase = number(text('Phase', 'Fase'), rule.phase, 0, 15, 1, () => session.advanced);
         form.priority = input(text('Priority', 'Prioridad'), String(rule.priority), () => session.advanced);
-        form.when = heading(text('When', 'Cuando') + (path.length ? ' › ' + path.map(i => i + 1).join(' › ') : ''));
-        form.condition_op = select(text('Test', 'Prueba'), current.op, conditions);
-        form.query = select(text('Where', 'Dónde'), current.query ?? 'current', choices(api.QUERIES, {
-            current: text('Current block', 'Bloque actual'), above: text('Above', 'Encima'), below: text('Below', 'Debajo')
-        }), atLeaf);
-        form.query_radius = number(text('Radius', 'Radio'), current.radius ?? 1, 1, 8, 1, r => atLeaf(r) && ['radius', 'box'].includes(r.query));
-        form.query_metric = select(text('Metric', 'Métrica'), current.metric ?? 'euclidean', choices(api.METRICS), r => atLeaf(r) && r.query === 'radius');
-        form.query_offset = vec(text('Query offset', 'Desplazamiento de consulta'), current.offset ?? [0, 1, 0], r => atLeaf(r) && r.query === 'offset');
-        form.quantifier = select(text('Neighbor test', 'Prueba de vecinos'), current.quantifier ?? 'atLeast',
-            {atLeast: text('At least N', 'Al menos N'), exactly: text('Exactly N', 'Exactamente N'), fraction: text('Fraction', 'Proporción')},
-            r => atLeaf(r) && many.includes(r.query));
-        form.count = number(text('Matches / fraction', 'Coincidencias / proporción'), current.count ?? 1, 0, 4912, .01,
-            r => atLeaf(r) && many.includes(r.query));
-        form.condition_block = structureBlockControl({label: text('Block', 'Bloque'),
-            value: ['is', 'isNot'].includes(current.op) ? current.value : 'minecraft:grass_block',
-            condition: r => ['is', 'isNot'].includes(r.condition_op)});
-        form.condition_set = input(text('Block IDs', 'IDs de bloques'),
-            current.op === 'in' ? current.value.join(', ') : 'minecraft:grass_block, minecraft:dirt', r => r.condition_op === 'in');
-        form.condition_trait = select(text('Trait', 'Propiedad'), current.op === 'trait' ? current.value : 'nonSolid', choices(api.TRAITS, {
-            nonSolid: text('Occupied and non-solid', 'Ocupado y no sólido')
-        }), r => r.condition_op === 'trait');
-        form.state_name = input(text('State name', 'Nombre de estado'), current.op !== 'contextRange' ? current.state ?? 'pillar_axis' : 'pillar_axis',
-            r => ['hasState', 'stateEquals', 'stateRange'].includes(r.condition_op));
-        const exactValue = r => ['stateEquals', 'contextIs', 'tagged'].includes(r.condition_op);
-        form.state_value = input(text('Expected value', 'Valor esperado'), exactValue({condition_op: current.op}) ? String(current.value) : 'y', exactValue);
-        form.context = select(text('Context', 'Contexto'), current.op.startsWith('context') ? current.state : 'humidity', choices(api.CONTEXTS),
-            r => ['contextIs', 'contextRange'].includes(r.condition_op));
-        const rangeCondition = r => ['stateRange', 'contextRange'].includes(r.condition_op);
-        form.min_value = number(text('Minimum', 'Mínimo'), Array.isArray(current.value) && rangeCondition({condition_op: current.op}) ? current.value[0] : 0,
-            -2147483000, 2147483000, .01, rangeCondition);
-        form.max_value = number(text('Maximum', 'Máximo'), Array.isArray(current.value) && rangeCondition({condition_op: current.op}) ? current.value[1] : 1,
-            -2147483000, 2147483000, .01, rangeCondition);
-        form.chance = percent(text('Chance', 'Probabilidad'), current.op === 'chance' ? current.value : .5,
-            r => r.condition_op === 'chance');
-        form.condition_parent = button(text('Back to parent condition', 'Volver a la condición padre'), 'arrow_upward', run(() => path.pop()), !!path.length);
-        if (current.children?.length) form.condition_hint = info(text('Select a condition to expand and edit it.',
-            'Selecciona una condición para desplegarla y editarla.'));
-        for (let i = 0; i < (current.children?.length ?? 0); i++) {
-            const child = current.children[i];
-            form['condition_' + i] = {...button(`${i + 1} · ${conditions[child.op]}`, 'chevron_right', run(() => path.push(i)),
-                r => r.condition_op === current.op), title: text('Open condition settings', 'Abrir ajustes de la condición')};
+        form.when = heading(text('When', 'Cuando'));
+        function buildCondition(current, path, parentSize = 0) {
+            const pathId = path.join('_'), prefix = path.length ? 'condition_node_' + pathId + '_' : '';
+            const foldKey = foldScope + path.join('.');
+            const open = !path.length || (folds.get(foldKey) ?? (autoOpen > 0 && (parentSize <= 4 || path.at(-1) < 2)));
+            const node = {pathId, label: path.map(i => i + 1).join('.') + ' · ' + conditions[current.op],
+                open, keys: [], children: [], controls: [], flip: () => folds.set(foldKey, !open)};
+            if (!open) return node;
+            if (path.length) autoOpen--;
+            const fields = {};
+            const atLeaf = r => !logical.includes(r.condition_op);
+            fields.condition_op = select(text('Test', 'Prueba'), current.op, conditions);
+            fields.query = select(text('Where', 'Dónde'), current.query ?? 'current', choices(api.QUERIES, {
+                current: text('Current block', 'Bloque actual'), above: text('Above', 'Encima'), below: text('Below', 'Debajo')
+            }), atLeaf);
+            fields.query_radius = number(text('Radius', 'Radio'), current.radius ?? 1, 1, 8, 1, r => atLeaf(r) && ['radius', 'box'].includes(r.query));
+            fields.query_metric = select(text('Metric', 'Métrica'), current.metric ?? 'euclidean', choices(api.METRICS), r => atLeaf(r) && r.query === 'radius');
+            fields.query_offset = vec(text('Query offset', 'Desplazamiento de consulta'), current.offset ?? [0, 1, 0], r => atLeaf(r) && r.query === 'offset');
+            fields.quantifier = select(text('Neighbors', 'Vecinos'), current.quantifier ?? 'atLeast',
+                {atLeast: text('At least N', 'Al menos N'), exactly: text('Exactly N', 'Exactamente N'), fraction: text('Fraction', 'Proporción')},
+                r => atLeaf(r) && many.includes(r.query));
+            const hasNeighbors = r => atLeaf(r) && many.includes(r.query);
+            fields.count = {...number(text('Blocks', 'Bloques'), current.quantifier === 'fraction' ? 1 : current.count ?? 1, 0, 4912, 1,
+                r => hasNeighbors(r) && r.quantifier !== 'fraction'),
+                title: text('Number of matching blocks', 'Cantidad de bloques coincidentes')};
+            fields.fraction_count = {...number(text('Fraction', 'Fracción'), current.quantifier === 'fraction' ? current.count : .5, 0, 1, .01,
+                r => hasNeighbors(r) && r.quantifier === 'fraction'),
+                title: text('Fraction of matching blocks (0 to 1)', 'Proporción de bloques coincidentes (0 a 1)')};
+            fields.condition_block = structureBlockControl({label: text('Block', 'Bloque'),
+                value: ['is', 'isNot'].includes(current.op) ? current.value : 'minecraft:grass_block',
+                condition: r => ['is', 'isNot'].includes(r.condition_op)});
+            fields.condition_set = input(text('Block IDs', 'IDs de bloques'),
+                current.op === 'in' ? current.value.join(', ') : 'minecraft:grass_block, minecraft:dirt', r => r.condition_op === 'in');
+            fields.condition_trait = select(text('Trait', 'Propiedad'), current.op === 'trait' ? current.value : 'nonSolid', choices(api.TRAITS, {
+                nonSolid: text('Occupied and non-solid', 'Ocupado y no sólido')
+            }), r => r.condition_op === 'trait');
+            fields.state_name = input(text('State name', 'Nombre de estado'), current.op !== 'contextRange' ? current.state ?? 'pillar_axis' : 'pillar_axis',
+                r => ['hasState', 'stateEquals', 'stateRange'].includes(r.condition_op));
+            const exactValue = r => ['stateEquals', 'contextIs', 'tagged'].includes(r.condition_op);
+            fields.state_value = input(text('Expected value', 'Valor esperado'), exactValue({condition_op: current.op}) ? String(current.value) : 'y', exactValue);
+            fields.context = select(text('Context', 'Contexto'), current.op.startsWith('context') ? current.state : 'humidity', choices(api.CONTEXTS),
+                r => ['contextIs', 'contextRange'].includes(r.condition_op));
+            const rangeCondition = r => ['stateRange', 'contextRange'].includes(r.condition_op);
+            fields.min_value = number(text('Minimum', 'Mínimo'), Array.isArray(current.value) && rangeCondition({condition_op: current.op}) ? current.value[0] : 0,
+                -2147483000, 2147483000, .01, rangeCondition);
+            fields.max_value = number(text('Maximum', 'Máximo'), Array.isArray(current.value) && rangeCondition({condition_op: current.op}) ? current.value[1] : 1,
+                -2147483000, 2147483000, .01, rangeCondition);
+            fields.chance = percent(text('Chance', 'Probabilidad'), current.op === 'chance' ? current.value : .5,
+                r => r.condition_op === 'chance');
+            // Keep one implementation for the controls and namespace each
+            // child so that siblings can be shown and edited independently.
+            const caches = new WeakMap();
+            const local = result => {
+                if (!prefix) return result;
+                if (!caches.has(result)) caches.set(result, new Proxy(result, {
+                    get: (value, key) => typeof key === 'string' ? value[prefix + key] : undefined
+                }));
+                return caches.get(result);
+            };
+            for (const [key, field] of Object.entries(fields)) {
+                form[prefix + key] = typeof field.condition === 'function' && prefix
+                    ? {...field, condition: r => field.condition(local(r))} : field;
+                node.keys.push(prefix + key);
+            }
+            conditionEdits.push({path, keys: node.keys, local, exactValue, rangeCondition});
+            const children = current.children ?? [];
+            node.children = children.map((child, i) => buildCondition(child, [...path, i], children.length));
+            if (['and', 'or'].includes(current.op) && children.length < 12 && path.length < 6) {
+                const key = prefix + 'add_condition';
+                form[key] = button(text('Add condition', 'Añadir condición'), 'add', run(() => {
+                    let index;
+                    change((_, p) => {
+                        const group = conditionAt(p.rules[session.rule].when, path);
+                        index = group.children.length;
+                        group.children.push(defaultCondition());
+                    });
+                    folds.set(foldScope + [...path, index].join('.'), true);
+                }));
+                node.controls.push(key);
+            }
+            if (path.length) {
+                const key = prefix + 'remove_condition';
+                form[key] = {...button('', 'delete', run(() => {
+                    const parent = path.slice(0, -1);
+                    change((_, p) => {
+                        const group = conditionAt(p.rules[session.rule].when, parent);
+                        group.children.splice(path.at(-1), 1);
+                        if (!group.children.length) group.children.push(defaultCondition());
+                    });
+                    forgetChildren(parent);
+                })), title: text('Remove condition', 'Quitar condición'), background: 'transparent'};
+                node.removeKey = key;
+            }
+            return node;
         }
-        form.add_condition = button(text('Add condition to group', 'Añadir condición al grupo'), 'add', run(() => {
-            change((_, p) => conditionAt(p.rules[session.rule].when, path).children.push(defaultCondition()));
-        }), r => ['and', 'or'].includes(r.condition_op) && (current.children?.length ?? 0) < 12 && path.length < 6);
-        form.remove_condition = button(text('Remove this condition', 'Quitar esta condición'), 'delete', run(() => {
-            const parent = path.slice(0, -1);
-            change((_, p) => {
-                const group = conditionAt(p.rules[session.rule].when, parent);
-                group.children.splice(path.at(-1), 1);
-                if (!group.children.length) group.children.push(defaultCondition());
-            });
-            path.pop();
-        }), path.length > 0);
+        const conditionTree = buildCondition(rule.when, []);
         form.then = heading(text('Then', 'Entonces'));
         form.action = select(text('Action', 'Acción'), rule.action.type, actions);
         form.action_block = structureBlockControl({label: text('Output block', 'Bloque de salida'), value: rule.action.block ?? 'minecraft:dirt',
@@ -28725,37 +29155,44 @@ const BedrockStructureStudioPlugin = (() => {
         form.action_tag = input(text('Candidate tag', 'Etiqueta de candidato'), rule.action.tag ?? 'marked', r => r.action === 'tag');
         form.copy_rule = button(text('Duplicate', 'Duplicar'), 'content_copy', run(() => {
             change((_, p) => p.rules.push({...p.rules[session.rule], id: 'rule-' + guid()}));
-            session.rule = session.recipe.passes[session.pass].rules.length - 1; session.path = [];
+            session.rule = session.recipe.passes[session.pass].rules.length - 1;
         }), pass.rules.length < 32);
         form.remove_rule = button(text('Remove', 'Eliminar'), 'delete', run(() => {
-            change((_, p) => p.rules.splice(session.rule, 1)); session.rule = 0; session.path = [];
+            change((_, p) => p.rules.splice(session.rule, 1)); session.rule = 0;
         }));
-        return (r, _, p, changedControl) => {
+        const edit = (r, _, p, changedControl) => {
             p.iterations = r.iterations ?? p.iterations;
             const changed = p.rules[session.rule];
             Object.assign(changed, {enabled: r.enabled ?? rule.enabled,
                 phase: r.phase ?? rule.phase, priority: r.priority === undefined ? rule.priority : Number(r.priority)});
-            const next = {op: r.condition_op};
-            if (logical.includes(next.op)) {
-                next.children = current.children ? current.children.slice(0, next.op === 'not' ? 1 : 12) : [defaultCondition()];
-            } else {
-                next.query = r.query;
-                if (['radius', 'box'].includes(r.query)) next.radius = r.query_radius;
-                if (r.query === 'radius') next.metric = r.query_metric;
-                if (r.query === 'offset') next.offset = r.query_offset;
-                if (many.includes(r.query)) { next.quantifier = r.quantifier; next.count = r.count; }
-                if (['is', 'isNot'].includes(next.op)) next.value = r.condition_block.trim();
-                if (next.op === 'in') next.value = r.condition_set.split(',').map(v => v.trim()).filter(Boolean);
-                if (next.op === 'trait') next.value = r.condition_trait;
-                if (['hasState', 'stateEquals', 'stateRange'].includes(next.op)) next.state = r.state_name.trim();
-                if (next.op.startsWith('context')) next.state = r.context;
-                if (next.op === 'tagged') next.value = r.state_value.trim();
-                else if (exactValue(r)) next.value = next.op === current.op && r.state_value === String(current.value) ? current.value : simpleValue(r.state_value);
-                if (rangeCondition(r)) next.value = [r.min_value, r.max_value];
-                if (next.op === 'chance') next.value = Number(r.chance) / 100;
-            }
-            if (['condition_op', 'query', 'query_radius', 'query_metric', 'query_offset', 'quantifier', 'count', 'condition_block',
-                'condition_set', 'condition_trait', 'state_name', 'state_value', 'context', 'min_value', 'max_value', 'chance'].some(changedControl)) {
+            for (const node of conditionEdits) {
+                if (!node.keys.some(changedControl)) continue;
+                const {path, exactValue, rangeCondition} = node;
+                const fields = node.local(r);
+                const current = conditionAt(changed.when, path);
+                if (!current) continue;
+                const next = {op: fields.condition_op};
+                if (logical.includes(next.op)) {
+                    next.children = current.children ? current.children.slice(0, next.op === 'not' ? 1 : 12) : [defaultCondition()];
+                } else {
+                    next.query = fields.query;
+                    if (['radius', 'box'].includes(fields.query)) next.radius = fields.query_radius;
+                    if (fields.query === 'radius') next.metric = fields.query_metric;
+                    if (fields.query === 'offset') next.offset = fields.query_offset;
+                    if (many.includes(fields.query)) {
+                        next.quantifier = fields.quantifier;
+                        next.count = fields.quantifier === 'fraction' ? Number(fields.fraction_count) : Math.round(Number(fields.count));
+                    }
+                    if (['is', 'isNot'].includes(next.op)) next.value = fields.condition_block.trim();
+                    if (next.op === 'in') next.value = fields.condition_set.split(',').map(v => v.trim()).filter(Boolean);
+                    if (next.op === 'trait') next.value = fields.condition_trait;
+                    if (['hasState', 'stateEquals', 'stateRange'].includes(next.op)) next.state = fields.state_name.trim();
+                    if (next.op.startsWith('context')) next.state = fields.context;
+                    if (next.op === 'tagged') next.value = fields.state_value.trim();
+                    else if (exactValue(fields)) next.value = next.op === current.op && fields.state_value === String(current.value) ? current.value : simpleValue(fields.state_value);
+                    if (rangeCondition(fields)) next.value = [fields.min_value, fields.max_value];
+                    if (next.op === 'chance') next.value = Number(fields.chance) / 100;
+                }
                 if (!path.length) changed.when = next;
                 else conditionAt(changed.when, path.slice(0, -1)).children[path.at(-1)] = next;
             }
@@ -28778,6 +29215,58 @@ const BedrockStructureStudioPlugin = (() => {
                 changed.action = action;
             }
         };
+        edit.conditionTree = conditionTree;
+        return edit;
+    }
+
+    function mountWorldBrushConditionTree(node, rows, run) {
+        const root = document.createElement('div');
+        root.className = node.pathId ? 'bedrock_world_brush_condition_node' : 'bedrock_world_brush_condition_tree';
+        const body = document.createElement('div');
+        body.className = 'bedrock_world_brush_condition_body';
+        if (node.pathId) {
+            const toggle = document.createElement('button');
+            toggle.type = 'button';
+            toggle.id = 'bedrock_world_brush_condition_fold_' + node.pathId;
+            toggle.className = 'bedrock_world_brush_condition_fold';
+            toggle.setAttribute('aria-expanded', String(node.open));
+            const icon = Blockbench.getIconNode(node.open ? 'expand_more' : 'chevron_right');
+            icon.setAttribute('aria-hidden', 'true');
+            const label = document.createElement('span');
+            label.textContent = toggle.title = node.label;
+            toggle.append(icon, label);
+            const activate = run(node.flip);
+            toggle.addEventListener('click', activate);
+            toggle.addEventListener('keydown', event => {
+                if (event.key !== 'Enter' && event.key !== ' ') return;
+                event.preventDefault(); event.stopPropagation();
+                if (!event.repeat) activate();
+            });
+            const header = document.createElement('div');
+            header.className = 'bedrock_world_brush_condition_header';
+            header.append(toggle);
+            const remove = rows[node.removeKey]?.bar;
+            if (remove) {
+                remove.classList.add('bedrock_world_brush_condition_remove');
+                const button = remove.querySelector('button,[role="button"]');
+                if (button) button.setAttribute('aria-label', rows[node.removeKey].options.title);
+                header.append(remove);
+            }
+            root.append(header);
+            if (!node.open) return root;
+            body.id = 'bedrock_world_brush_condition_fields_' + node.pathId;
+            toggle.setAttribute('aria-controls', body.id);
+        }
+        for (const key of node.keys) {
+            const bar = rows[key]?.bar;
+            if (!bar) continue;
+            if (/(^|_)count$/.test(key)) bar.classList.add('bedrock_world_brush_condition_count');
+            body.append(bar);
+        }
+        for (const child of node.children) body.append(mountWorldBrushConditionTree(child, rows, run));
+        for (const key of node.controls) if (rows[key]?.bar) body.append(rows[key].bar);
+        root.append(body);
+        return root;
     }
 
     function worldBrushLayerSignature(runtime) {
@@ -29404,6 +29893,7 @@ const BedrockStructureStudioPlugin = (() => {
 
     function syncTerrainNativeCamera(active = isStructureProject() && isStructureModeSelected()) {
         if (!active) {
+            resetTerrainCameraOnly();
             cancelTerrainRightHold();
             terrainLastRightDrag=null;
             cancelTerrainPendingSelectionMenu();
@@ -29431,11 +29921,128 @@ const BedrockStructureStudioPlugin = (() => {
     }
 
     let terrainCreative = null;
+    let terrainCameraOnlyProject = null, terrainCameraOnlyDrag = null, terrainCameraOnlyLastRelease = null;
     let terrainRightHold = null;
     let terrainLastRightDrag = null;
     let terrainTouchNavigation = null;
     let terrainPendingSelectionMenu = null;
     let terrainLastSelectionMenu = null;
+
+    function terrainCameraOnlyKeyActive() {
+        return !!terrainCameraOnlyProject && terrainCameraOnlyProject === Project
+            && isStructureModeSelected() && !terrainCreative;
+    }
+
+    function terrainCameraOnlySuppressEditingHover() {
+        return terrainCameraOnlyKeyActive() && !terrainRightHold && !terrainDirectGesture && !structureBuildGesture
+            && !structureSelectionGizmoDrag && !structureRegionGesture && !structureViewportStroke && !optimizedPointerGesture;
+    }
+
+    function setTerrainCameraOnlyKey(held) {
+        const project = held ? Project : null;
+        if (project === terrainCameraOnlyProject) return;
+        terrainCameraOnlyProject = project;
+        document.body?.classList?.toggle('lf-terrain-camera-ready', !!project);
+        if (project && terrainCameraOnlySuppressEditingHover()) {
+            structureToolHoverHit = null;
+            const runtime = logicalStructureRuntimes.get(project);
+            if (runtime) runtime.hovered = null;
+            updateStructureToolPreview();
+            updateLogicalSelectionHelpers();
+        }
+    }
+
+    function handleTerrainCameraOnlyKeyDown(event) {
+        if (event.code === 'Escape' && terrainCameraOnlyDrag) {
+            setTerrainCameraOnlyKey(false);
+        } else if (event.code === 'Space' && terrainCameraOnlyKeyActive()) {
+            // A held key must not begin scrolling or trigger playback on repeat.
+        } else {
+            const target = event.target;
+            if (event.code !== 'Space' || event.repeat || event.defaultPrevented
+                || event.ctrlKey || event.metaKey || event.altKey || terrainCreative || terrainRightHold
+                || !isStructureProject() || !isStructureModeSelected() || Dialog.open || Menu.open
+                || structureInputTargetIsEditable(target) || target?.closest?.('[role="spinbutton"], [role="combobox"]')) return false;
+            const fromViewport = !target || target === document.body || (target.closest?.('.preview')
+                && !target.closest?.('button, a, [role="button"], [role="tab"]'));
+            // Selecting a toolbar tool sometimes leaves DOM focus in that button.
+            // Moving the mouse back over the canvas should not require a block click.
+            if (!fromViewport && !Preview.all?.some(preview => preview.canvas?.matches?.(':hover'))) return false;
+            setTerrainCameraOnlyKey(true);
+        }
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return true;
+    }
+
+    function beginTerrainCameraOnlyDrag(event) {
+        if (!terrainCameraOnlyKeyActive() || terrainCameraOnlyDrag || terrainRightHold
+            || event.button !== 0 || event.pointerType === 'touch' || event.isPrimary === false || Dialog.open || Menu.open) return false;
+        const canvas = event.target?.closest?.('canvas');
+        const preview = Preview.all?.find(item => item.canvas === canvas);
+        if (!preview?.camera || !preview.controls?.target || preview.controls.enabled === false) return false;
+        const pan = event.shiftKey || preview.camera.isOrthographicCamera;
+        // Capture only this new gesture. Releasing Space first must not turn an
+        // already-started camera drag into a brush stroke or a block click.
+        if (!pan) focusTerrainCamera(preview);
+        terrainCameraOnlyDrag = {preview, canvas, project:Project, pointerId:event.pointerId, pan,
+            unitsPerPixel: pan ? terrainGrabWorldUnitsPerPixel(preview,event) : 0,
+            sensitivity: terrainNavigationSettings().sensitivity, x:event.clientX, y:event.clientY};
+        optimizedPointerGesture = null;
+        cancelTerrainPendingSelectionMenu();
+        terrainCameraOnlyLastRelease = null;
+        canvas.classList?.add('lf-terrain-camera-dragging');
+        try { canvas.setPointerCapture?.(event.pointerId); } catch {}
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return true;
+    }
+
+    function moveTerrainCameraOnlyDrag(event) {
+        const drag = terrainCameraOnlyDrag;
+        if (!drag || drag.pointerId !== event.pointerId) return false;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+        drag.x = event.clientX;
+        drag.y = event.clientY;
+        if (!terrainCameraOnlyKeyActive() || drag.project !== Project || !(dx || dy) || Dialog.open || Menu.open) return true;
+        const {camera, controls} = drag.preview;
+        if (drag.pan) {
+            if (controls.enablePan === false) return true;
+            panTerrainCamera(drag.preview, dx, dy, drag.unitsPerPixel);
+        } else if (controls.enableRotate !== false) {
+            const offset = new THREE.Spherical().setFromVector3(camera.position.clone().sub(controls.target));
+            const angle = .005 * drag.sensitivity;
+            offset.theta -= dx * angle;
+            offset.phi = THREE.MathUtils.clamp(offset.phi - dy * angle, controls.minPolarAngle ?? 0, controls.maxPolarAngle ?? Math.PI);
+            camera.position.setFromSpherical(offset.makeSafe()).add(controls.target);
+            camera.lookAt(controls.target);
+            camera.updateMatrixWorld(true);
+            controls.update?.();
+        }
+        return true;
+    }
+
+    function finishTerrainCameraOnlyDrag(event, cancel = false) {
+        const drag = terrainCameraOnlyDrag;
+        if (!drag || (event && (event.pointerId !== drag.pointerId || !cancel && event.button !== 0))) return false;
+        terrainCameraOnlyDrag = null;
+        drag.canvas.classList?.remove('lf-terrain-camera-dragging');
+        releaseTerrainRightPointerCapture(drag);
+        if (event) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            if (!cancel) terrainCameraOnlyLastRelease = {canvas:drag.canvas, x:event.clientX, y:event.clientY, time:performance.now()};
+        }
+        return true;
+    }
+
+    function resetTerrainCameraOnly() {
+        setTerrainCameraOnlyKey(false);
+        finishTerrainCameraOnlyDrag(null, true);
+        terrainCameraOnlyLastRelease = null;
+    }
 
     function cancelTerrainPendingSelectionMenu() {
         const pending = terrainPendingSelectionMenu;
@@ -29460,6 +30067,15 @@ const BedrockStructureStudioPlugin = (() => {
         }, 0);
     }
 
+    function panTerrainCamera({camera, controls}, dx, dy, scale) {
+        if (!(scale > 0)) return;
+        const delta = new THREE.Vector3(-dx * scale, dy * scale, 0).applyQuaternion(camera.quaternion);
+        camera.position.add(delta);
+        controls.target.add(delta);
+        camera.updateMatrixWorld(true);
+        controls.update?.();
+    }
+
     function moveTerrainRightHold(event) {
         const hold=terrainRightHold;
         if(!hold||hold.releasingNative||event.pointerId!==hold.pointerId)return;
@@ -29468,13 +30084,7 @@ const BedrockStructureStudioPlugin = (() => {
             hold.lastX=event.clientX;hold.lastY=event.clientY;
             if(Math.hypot(hold.lastX-hold.startX,hold.lastY-hold.startY)>2)hold.moved=true;
             if(!dx&&!dy||terrainCreative||hold.preview.controls?.enablePan===false)return;
-            const {camera,controls}=hold.preview,scale=hold.unitsPerPixel;
-            if(!(scale>0))return;
-            const delta=new THREE.Vector3(-dx*scale,dy*scale,0).applyQuaternion(camera.quaternion);
-            camera.position.add(delta);
-            controls.target.add(delta);
-            camera.updateMatrixWorld(true);
-            controls.update?.();
+            panTerrainCamera(hold.preview, dx, dy, hold.unitsPerPixel);
         }
     }
 
@@ -29975,7 +30585,7 @@ const BedrockStructureStudioPlugin = (() => {
         };
         terrainWheelHandler=event=>{
             if(!isStructureProject()||!isStructureModeSelected()||!event.target?.closest?.('canvas')||Dialog.open||Menu.open)return;
-            if(!terrainCreative && event.shiftKey && event.deltaY){
+            if(!terrainCreative && !terrainCameraOnlyKeyActive() && event.shiftKey && event.deltaY){
                 event.preventDefault();event.stopImmediatePropagation();
                 cycleStructureHotbar(event.deltaY > 0 ? 1 : -1);
                 refreshStructureToolStatus();
@@ -29992,6 +30602,12 @@ const BedrockStructureStudioPlugin = (() => {
         };
         terrainDoubleClickHandler=event=>{
             if(!isStructureProject()||!isStructureModeSelected()||terrainCreative||Toolbox.selected?.id!==STRUCTURE_TOOL_IDS.select||!event.target.closest?.('canvas'))return;
+            const release=terrainCameraOnlyLastRelease;
+            if (terrainCameraOnlyKeyActive() || release?.canvas === event.target.closest('canvas')
+                && performance.now() - release.time < 450
+                && Math.hypot(event.clientX - release.x, event.clientY - release.y) < 6) {
+                event.preventDefault();event.stopImmediatePropagation();return;
+            }
             const hit=raycastOptimizedBlockHitFromEvent(event);if(!hit?.record)return;
             event.preventDefault();event.stopImmediatePropagation();
             setTimeout(()=>selectTerrainConnected(hit.record).catch(error=>showError('select connected terrain',error)),0);
@@ -30009,71 +30625,6 @@ const BedrockStructureStudioPlugin = (() => {
         terrainThumbnailGeneration++;terrainThumbnailJobs.clear();
     }
 
-
-    function showFillRegionAdvancedDialog() {
-        const bounds = logicalSelectionBounds() || {minimum: [0,0,0], maximum: [0,0,0]};
-        const first = selectedStructureBlocks()[0];
-        createStructureDialog({
-            id: 'bedrock_structure_fill_region',
-            title: 'bedrock_structure.dialog.fill',
-            width: 620,
-            form: {
-                from: {label: 'bedrock_structure.field.from', type: 'vector', dimensions: 3, value: bounds.minimum, step: 1},
-                to: {label: 'bedrock_structure.field.to', type: 'vector', dimensions: 3, value: bounds.maximum, step: 1},
-                block_preset: {label: 'bedrock_structure.field.known_block', type: 'select', value: '__custom__', options: structureBlockPresetOptions()},
-                block: {label: 'bedrock_structure.field.block', type: 'text', value: first?.mcstructure_block || Project.mcstructure_default_block},
-                states: {label: 'bedrock_structure.field.states', type: 'textarea', value: first?.mcstructure_states_json || '{}'},
-                version: {label: 'bedrock_structure.field.version', type: 'number', value: first?.mcstructure_version || Project.mcstructure_default_version, step: 1},
-                layer: {
-                    label: 'bedrock_structure.field.layer', type: 'select', value: String(first?.mcstructure_layer || 0),
-                    options: {
-                        0: tr('bedrock_structure.field.layer_primary', 'Primary'),
-                        1: tr('bedrock_structure.field.layer_secondary', 'Secondary'),
-                    },
-                },
-            },
-            onConfirm(result) {
-                try {
-                    const states = parseObjectJSON(result.states || '{}', 'Block states');
-                    const block = blockIdentifierFromDialog(result, 'block', 'block_preset');
-                    const from = result.from || [0,0,0];
-                    const to = result.to || [0,0,0];
-                    const version = Number(result.version);
-                    const layer = Number(result.layer);
-                    const spec = logicalFillSpec(from, to, block, states, version, layer);
-                    const run = async () => {
-                        this.hide();
-                        try {
-                            const count = await fillLogicalRegionProgressive(from, to, block, states, version, layer);
-                            Blockbench.showQuickMessage(trf('bedrock_structure.message.filled_cells', 'Filled {0} cells.', [count.toLocaleString()]), 2600);
-                        } catch (error) {
-                            showError('fill region', error);
-                        }
-                    };
-                    if (spec.volume >= LOGICAL_FILL_WARNING_THRESHOLD) {
-                        Blockbench.showMessageBox({
-                            title: tr('bedrock_structure.dialog.fill_large', 'Fill a Large Structure Region?'),
-                            message: trf(
-                                'bedrock_structure.message.fill_large',
-                                'This will fill {0} cells ({1}). Large fills are processed progressively and remain undoable. To keep the editor responsive, results above 65,536 cells are not auto-selected. The resulting occupied cells still require structure memory. Continue?',
-                                [spec.volume.toLocaleString(), spec.size.join(' × ')]
-                            ),
-                            icon: 'warning',
-                            buttons: ['dialog.continue', 'dialog.cancel'],
-                            confirm: 0,
-                            cancel: 1,
-                        }, button => {
-                            if (button === 0 || button === tr('dialog.continue', 'Continue')) run();
-                        });
-                        return;
-                    }
-                    run();
-                } catch (error) {
-                    showError('fill region', error);
-                }
-            },
-        }).show();
-    }
 
     function showReplaceBlocksDialog() {
         if(!isStructureProject())return;
@@ -30101,71 +30652,6 @@ const BedrockStructureStudioPlugin = (() => {
                 }catch(error){showStructureFormError(this,error);return false;}
             },
         });dialog.show();return dialog;
-    }
-
-    function showReplaceBlocksAdvancedDialog() {
-        const first = selectedStructureBlocks()[0];
-        createStructureDialog({
-            id: 'bedrock_structure_replace_blocks',
-            title: 'bedrock_structure.dialog.replace',
-            width: 640,
-            form: {
-                find_preset: {label: 'bedrock_structure.field.known_find_block', type: 'select', value: '__custom__', options: structureBlockPresetOptions()},
-                find_block: {label: 'bedrock_structure.field.find_block', type: 'text', value: first?.mcstructure_block || ''},
-                match_states: {label: 'bedrock_structure.field.match_states', type: 'checkbox', value: false},
-                find_states: {label: 'bedrock_structure.field.states_match', type: 'textarea', value: first?.mcstructure_states_json || '{}'},
-                replace_preset: {label: 'bedrock_structure.field.known_replacement', type: 'select', value: '__custom__', options: structureBlockPresetOptions()},
-                replace_block: {label: 'bedrock_structure.field.replace_with', type: 'text', value: first?.mcstructure_block || Project.mcstructure_default_block},
-                replace_states: {label: 'bedrock_structure.field.replacement_states', type: 'textarea', value: first?.mcstructure_states_json || '{}'},
-                replace_version: {label: 'bedrock_structure.field.replacement_version', type: 'number', value: first?.mcstructure_version || Project.mcstructure_default_version, step: 1},
-                scope: {
-                    label: 'bedrock_structure.field.scope', type: 'select', value: selectedStructureBlocks().length ? 'selection' : 'all',
-                    options: {
-                        selection: tr('bedrock_structure.option.selection', 'Selection'),
-                        all: tr('bedrock_structure.option.whole_structure', 'Whole Structure'),
-                    },
-                },
-                layer: {
-                    label: 'bedrock_structure.field.layer_filter', type: 'select', value: 'both',
-                    options: {
-                        both: tr('bedrock_structure.option.both', 'Both'),
-                        0: tr('bedrock_structure.field.layer_primary', 'Primary'),
-                        1: tr('bedrock_structure.field.layer_secondary', 'Secondary'),
-                    },
-                },
-            },
-            onConfirm(result) {
-                try {
-                    const query = {
-                        name: result.find_preset !== '__custom__'
-                            ? String(result.find_preset || '').trim()
-                            : String(result.find_block || '').trim(),
-                        states: result.match_states ? parseObjectJSON(result.find_states || '{}', 'Find states') : undefined,
-                    };
-                    if (!query.name && !query.states) throw new Error('Choose a block or state filter to replace.');
-                    const replacement = {
-                        name: blockIdentifierFromDialog(result, 'replace_block', 'replace_preset'),
-                        states: parseObjectJSON(result.replace_states || '{}', 'Replacement states'),
-                        version: Number(result.replace_version),
-                    };
-                    const run = async () => {
-                        this.hide();
-                        try {
-                            const count = await replaceLogicalBlocksProgressive(query, replacement, {
-                                scope: result.scope === 'selection' ? 'selection' : 'all',
-                                layer: result.layer === '0' || result.layer === 0 ? 0 : result.layer === '1' || result.layer === 1 ? 1 : undefined,
-                            });
-                            Blockbench.showQuickMessage(trf('bedrock_structure.message.replaced_cells', 'Replaced {0} cells.', [count.toLocaleString()]), 2800);
-                        } catch (error) {
-                            showError('replace blocks', error);
-                        }
-                    };
-                    run();
-                } catch (error) {
-                    showError('replace blocks', error);
-                }
-            },
-        }).show();
     }
 
     async function copySelectedStructureCells() {
@@ -30378,6 +30864,7 @@ const BedrockStructureStudioPlugin = (() => {
 
     const terrainGeometrySnapshots = new WeakMap();
     const terrainConnectedClipSnapshots = new WeakMap();
+    const terrainMerSnapshotSources = new WeakMap();
     function* terrainLinkMeshEntries(preview, stack, temporary) {
         const layers = stack?.layers;
         for (const mesh of preview.chunkMeshes) {
@@ -30428,28 +30915,101 @@ const BedrockStructureStudioPlugin = (() => {
         if (worldPreview && !worldPreview.stats.complete) throw new Error('Wait for the world preview to finish before exporting its Scene Link.');
         // A saved terrain must contain the whole render cache, including sections
         // still queued or temporarily culled by the editor camera.
-        clearTimeout(optimizedRebuildTimer);
-        optimizedRebuildTimer = null;
-        if (!worldPreview) {
-            if (!optimizedPreview || optimizedPendingFullRebuild) buildOptimizedPreview();
-            else if (optimizedPendingDirtyPositions.size) rebuildOptimizedSections(Array.from(optimizedPendingDirtyPositions.values()), {allowDuringProgressive:true,preserveGeneration:true});
-            optimizedPendingFullRebuild = false;
-            optimizedPendingDirtyPositions.clear();
-            optimizedPreview?.finishPendingBuild?.();
-        }
+        if (!worldPreview) finishTerrainPreviewForSnapshot();
         const preview = worldPreview || optimizedPreview;
         if (!preview) return null;
+        if(!worldPreview)syncLiveTerrainFeatureMarkers();
         Canvas.scene.updateWorldMatrix(true,true);
         const temporary = [];
         try {
-            const entries = Array.from(terrainLinkMeshEntries(preview, worldPreview ? null : ensureTerrainLayers(Project), temporary));
+            const stack=worldPreview?null:ensureTerrainLayers(Project);
+            const entries=Array.from(terrainLinkMeshEntries(preview,stack,temporary));
+            for(const layer of stack?.layers||[]){
+                if(layer.featureDraft?.kind!=='live_feature')continue;
+                for(const mesh of liveTerrainFeatureMarkers.get(layer.id)?.meshes||[]){
+                    entries.push({mesh,source:mesh,layer,visibility:layer.visible});
+                }
+            }
             return serializeTerrainLinkMeshes(entries, preview, worldPreview, options);
         } finally {
             for (const mesh of temporary) mesh.geometry.dispose();
         }
     }
 
+    function finishTerrainPreviewForSnapshot() {
+        clearTimeout(optimizedRebuildTimer);
+        optimizedRebuildTimer = null;
+        if (!optimizedPreview || optimizedPendingFullRebuild) buildOptimizedPreview();
+        else if (optimizedPendingDirtyPositions.size) {
+            rebuildOptimizedSections(Array.from(optimizedPendingDirtyPositions.values()), {allowDuringProgressive:true,preserveGeneration:true});
+        }
+        optimizedPendingFullRebuild = false;
+        optimizedPendingDirtyPositions.clear();
+        optimizedPreview?.finishPendingBuild?.();
+    }
+
+    function terrainLinkFlipbook(texture) {
+        const animation = texture?.userData?.bedrockFlipbookAnimation;
+        if (!animation) return null;
+        const image = texture.image, width = Number(image?.naturalWidth || image?.width);
+        const height = Number(image?.naturalHeight || image?.height);
+        if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) return null;
+        const columns = width > height ? Math.round(width / height) : 1;
+        const rows = height >= width ? Math.round(height / width) : 1;
+        const count = columns * rows;
+        if (count <= 1 || count > 1024 || width % columns || height % rows) return null;
+        const definition = animation.definition;
+        const ticks = value => Math.min(65536, Math.max(1, Number(value) || 1));
+        const defaults = Array.from({length: count}, (_, index) => index);
+        const frames = Array.isArray(definition?.frames) && definition.frames.length && definition.frames.length <= 4096
+            ? definition.frames : defaults;
+        return {columns, rows, frames: frames.map(entry => {
+            const object = entry && typeof entry === 'object';
+            const index = Math.trunc(Number(object ? entry.index ?? entry.frame ?? entry.texture_index : entry) || 0);
+            return {index: Number.isFinite(index) ? ((index % count) + count) % count : 0,
+                ticks: ticks((object ? entry.time ?? entry.ticks : null) ?? definition?.ticks_per_frame)};
+        })};
+    }
+
+    function terrainLinkFrameLocalUvs(attribute, bindings, flipbookOf) {
+        let array = attribute.array;
+        for (const {animation, target} of bindings || []) {
+            if (!flipbookOf(animation?.map)) continue;
+            if (array === attribute.array) array = array.slice();
+            array.set(target.baseUv, target.start * attribute.itemSize);
+        }
+        return array;
+    }
+
+    function terrainLinkMerSource({data, width, height}, subsurface) {
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = subsurface ? height * 2 : height;
+        const ctx = canvas.getContext('2d');
+        const pixels = ctx.createImageData(width, canvas.height);
+        // Transparent PNG pixels would lose their RGB data when decoded into
+        // Canvas. Store MER as opaque RGB and the optional S in a second bank.
+        for (let offset = 0; offset < data.length; offset += 4) {
+            pixels.data[offset] = data[offset];
+            pixels.data[offset + 1] = data[offset + 1];
+            pixels.data[offset + 2] = data[offset + 2];
+            pixels.data[offset + 3] = 255;
+            if (subsurface) {
+                pixels.data[data.length + offset] = data[offset + 3];
+                pixels.data[data.length + offset + 3] = 255;
+            }
+        }
+        ctx.putImageData(pixels, 0, 0);
+        return canvas.toDataURL('image/png');
+    }
+
     function serializeTerrainLinkMeshes(entries, preview, worldPreview, options) {
+        const flipbooks = new WeakMap();
+        const flipbookOf = texture => {
+            if (!texture) return null;
+            if (!flipbooks.has(texture)) flipbooks.set(texture, terrainLinkFlipbook(texture));
+            return flipbooks.get(texture);
+        };
         // Explicit snapshot/save work only. Editing/preview does not rasterize
         // static terrain joins or add it to the live scene-wide clip search.
         // Fail before allocating base64 strings for an explicitly exported world.
@@ -30464,14 +31024,48 @@ const BedrockStructureStudioPlugin = (() => {
         if (worldPreview && (!Number.isFinite(snapshotMiB) || snapshotMiB <= 0 || vertexBytes * 4 / 3 > snapshotMiB * 1048576)) {
             throw new RangeError('World Scene Link exceeds maxSnapshotMiB; export a smaller region or set a larger explicit snapshot budget.');
         }
-        const clipMeshes = entries.map(entry => entry.mesh).filter(mesh => !mesh.userData.bedrockTerrainRenderOnly);
+        // Scene Links can hide these layers independently. A neighbor in a
+        // different layer must not suppress a bevel or extend a ramp here.
+        const clipLayers = new Map();
+        for (const {mesh, layer} of entries) {
+            if (mesh.userData.bedrockTerrainRenderOnly) continue;
+            const slot = Number(mesh.userData.bedrockChunkLayer || 0);
+            clipLayers.set(mesh, layer?.id ? `stack:${layer.id}` : `slot:${slot}`);
+        }
+        const clipMeshes = Array.from(clipLayers.keys());
         const connectedClip = clipMeshes.length && typeof window !== 'undefined'
-            ? window.RendercraftConnectedBevel?.bakeTerrainConnectedClip?.(clipMeshes) : null;
+            ? window.RendercraftConnectedBevel?.bakeTerrainConnectedClip?.(clipMeshes, clipLayers) : null;
         const connectedClipBytes = connectedClip ? Array.from(connectedClip.values()).reduce((bytes,clip)=>bytes+clip.data.byteLength,0) : 0;
         if (worldPreview && (vertexBytes + connectedClipBytes) * 4 / 3 > snapshotMiB * 1048576) {
             throw new RangeError('World Scene Link including connected clip exceeds maxSnapshotMiB.');
         }
-        const textures = [], textureIds = new Map(), sections = [];
+        const textures = [], textureIds = new Map(), merIds = new Map(), sections = [];
+        let merSnapshotBytes = 0;
+        const merRef = material => {
+            const packed = material.bedrockPackedMer;
+            const map = packed?.map;
+            const image = map?.image;
+            if (!image?.data || image.data.length !== image.width * image.height * 4) return null;
+            if (merIds.has(map)) return merIds.get(map);
+            const flipbook = flipbookOf(material.map);
+            if (flipbook && (image.width % flipbook.columns || image.height % flipbook.rows)) return null;
+            let encoded = terrainMerSnapshotSources.get(map);
+            if (encoded?.image !== image || encoded.version !== map.version || encoded.subsurface !== packed.subsurface) {
+                encoded = {image, version: map.version, subsurface: packed.subsurface,
+                    source: terrainLinkMerSource(image, packed.subsurface)};
+                terrainMerSnapshotSources.set(map, encoded);
+            }
+            const {source} = encoded;
+            merSnapshotBytes += source.length;
+            if (worldPreview && (vertexBytes + connectedClipBytes) * 4 / 3 + merSnapshotBytes > snapshotMiB * 1048576) {
+                throw new RangeError('World Scene Link including packed PBR maps exceeds maxSnapshotMiB.');
+            }
+            const uuid = `terrain-mer-${map.uuid}`;
+            merIds.set(map, uuid);
+            textures.push({uuid, name: map.name, source, terrain_mer: packed.subsurface ? 'mers' : 'mer',
+                ...(flipbook ? {terrain_flipbook: flipbook} : {})});
+            return uuid;
+        };
         const textureRef = texture => {
             if (!texture?.image) return null;
             if (textureIds.has(texture)) return textureIds.get(texture);
@@ -30496,14 +31090,23 @@ const BedrockStructureStudioPlugin = (() => {
             }
             const uuid = `terrain-texture-${texture.uuid}`;
             textureIds.set(texture,uuid);
-            textures.push({uuid,name:texture.name || 'Terrain atlas',source,uv_width:image.width,uv_height:image.height,
+            const flipbook = flipbookOf(texture);
+            textures.push({uuid,name:texture.name || 'Terrain atlas',source,
+                uv_width:flipbook ? image.width / flipbook.columns : image.width,
+                uv_height:flipbook ? image.height / flipbook.rows : image.height,
+                ...(flipbook ? {terrain_flipbook:flipbook} : {}),
                 terrain_atlas:texture.userData?.bedrockAtlas === true,encoding:texture.encoding,
                 wrapS:texture.wrapS,wrapT:texture.wrapT,flipY:texture.flipY,
                 repeat:texture.repeat?.toArray(),offset:texture.offset?.toArray(),center:texture.center?.toArray(),rotation:texture.rotation});
             return uuid;
         };
         const inverse = new THREE.Matrix4().copy(Canvas.scene.matrixWorld).invert();
-        for (const {mesh, source, layer} of entries) {
+        for (const {mesh, source, layer, visibility} of entries) {
+            const sourceMaterials = sourceMaterialsForChunk(mesh);
+            const slots = sourceMaterials.map(material => flipbookOf(material.map));
+            // Live terrain UVs already point into a frame of the strip. Scene Links
+            // animate a one-frame texture, so export the original face-local UVs.
+            // Layer-split and render-only sections without bindings already use them.
             const signature=Object.entries(mesh.geometry.attributes).map(([name,attribute])=>`${name}:${attribute.version}`).join('|')+`|${mesh.geometry.index?.version || 0}`;
             const cached=terrainGeometrySnapshots.get(mesh.geometry);
             const attributes = cached?.signature===signature ? cached.data.attributes : {};
@@ -30511,7 +31114,7 @@ const BedrockStructureStudioPlugin = (() => {
                 // Render attributes only: no cell records or triangle-owner arrays.
                 if (cached?.signature===signature) break;
                 if (!names.includes(name)) continue;
-                const array = attribute.array;
+                const array = name === 'uv' ? terrainLinkFrameLocalUvs(attribute, mesh.userData.bedrockFlipbookTargets, flipbookOf) : attribute.array;
                 attributes[name] = {itemSize:attribute.itemSize,type:array.constructor.name,normalized:attribute.normalized === true,
                     data:bytesToBase64(new Uint8Array(array.buffer,array.byteOffset,array.byteLength))};
             }
@@ -30521,10 +31124,12 @@ const BedrockStructureStudioPlugin = (() => {
             // group into one object per triangle on import scales with the world.
             const faceRuns = [];
             for (const range of mesh.geometry.userData?.saLogicalFaceRanges || []) {
+                const flipbook = slots[range.materialIndex], image = sourceMaterials[range.materialIndex]?.map?.image;
+                const uvTextureSize = flipbook && image ? [image.width / flipbook.columns, image.height / flipbook.rows] : range.uvTextureSize;
                 const run = {start:range.start,count:range.count,faceSize:range.count,materialIndex:range.materialIndex,
                     connectedClip:range.connectedClip !== false,
                     ...(range.noTextureRepeat === true ? {noTextureRepeat:true} : {}),
-                    ...(range.uvTextureSize ? {uvTextureSize:range.uvTextureSize.slice(0,2)} : {})};
+                    ...(uvTextureSize ? {uvTextureSize:uvTextureSize.slice(0,2)} : {})};
                 const previous = faceRuns[faceRuns.length - 1];
                 if (previous && previous.start + previous.count === run.start && previous.faceSize === run.faceSize &&
                     previous.materialIndex === run.materialIndex && previous.connectedClip === run.connectedClip &&
@@ -30550,12 +31155,15 @@ const BedrockStructureStudioPlugin = (() => {
                 geometryData.connected_clip = terrainConnectedClipSnapshots.get(clip);
             }
             terrainGeometrySnapshots.set(mesh.geometry,{signature,data:geometryData});
-            const materials = sourceMaterialsForChunk(mesh).map(material => ({map:textureRef(material.map),color:material.color?.getHex() ?? 0xffffff,
-                alphaTest:material.alphaTest || 0,transparent:material.transparent === true,opacity:material.opacity ?? 1,
-                depthWrite:material.depthWrite !== false,side:material.side,vertexColors:material.vertexColors === true,atlas:material.userData?.bedrockAtlas === true}));
+            const materials = sourceMaterials.map(material => {
+                const map = textureRef(material.map), mer = map && merRef(material);
+                return {map, ...(mer ? {mer} : {}), color:material.color?.getHex() ?? 0xffffff,
+                    alphaTest:material.alphaTest || 0,transparent:material.transparent === true,opacity:material.opacity ?? 1,
+                    depthWrite:material.depthWrite !== false,side:material.side,vertexColors:material.vertexColors === true,atlas:material.userData?.bedrockAtlas === true};
+            });
             const owner = preview.chunkElementByKey?.get(source.userData?.chunkId);
-            let visible = owner ? owner.visibility !== false : source.userData.bedrockManualVisible !== false;
-            for (let parent = source.parent; parent && parent !== Canvas.scene; parent = parent.parent) {
+            let visible = visibility ?? (owner ? owner.visibility !== false : source.userData.bedrockManualVisible !== false);
+            if(visibility===undefined)for (let parent = source.parent; parent && parent !== Canvas.scene; parent = parent.parent) {
                 if (!parent.userData?.bedrockTerrainCullGroup && !parent.visible) visible = false;
             }
             const id = source.userData.chunkId || source.uuid;
@@ -30583,235 +31191,247 @@ const BedrockStructureStudioPlugin = (() => {
         return Array.isArray(source) ? source : source ? [source] : [];
     }
 
-    function materialIndexAtVertex(geometry, vertexIndex) {
-        const group = (geometry?.groups || []).find(entry => (
-            vertexIndex >= entry.start && vertexIndex < entry.start + entry.count
-        ));
-        return Number(group?.materialIndex || 0);
+    const terrainBakeMaterialInputs = new WeakMap();
+
+    function terrainBakeFrame(map, displayed = map?.userData?.bedrockFlipbookAnimation?.frame) {
+        const image = map?.image;
+        const width = image ? Number(image.naturalWidth || image.width) : 1;
+        const height = image ? Number(image.naturalHeight || image.height) : 1;
+        if (!(width > 0 && height > 0)) throw new Error('The terrain texture has no pixels.');
+        const flipbook = terrainLinkFlipbook(map);
+        const columns = flipbook?.columns || 1, rows = flipbook?.rows || 1;
+        const frame = displayed >= 0 ? displayed % (columns * rows) : flipbook?.frames[0]?.index || 0;
+        return {columns, rows, column: frame % columns, row: Math.floor(frame / columns),
+            width: width / columns, height: height / rows};
     }
 
-    function markEditableBakeTexture(texture, material) {
-        if (!texture) return texture;
-        if (material?.userData?.bedrockAtlas) {
-            texture.mcstructure_baked_atlas_texture = true;
-            texture.userData ||= {};
-            texture.userData.bedrockAtlas = true;
+    function terrainBakeCanvas(material, map, frame) {
+        const canvas = document.createElement('canvas');
+        canvas.width = frame.width;
+        canvas.height = frame.height;
+        const ctx = canvas.getContext('2d');
+        ctx.imageSmoothingEnabled = false;
+        const image = map?.image;
+        const x = frame.column * frame.width, y = frame.row * frame.height;
+        if (map?.isDataTexture && map.format === THREE.RGBAFormat && map.type === THREE.UnsignedByteType) {
+            const pixels = ctx.createImageData(frame.width, frame.height);
+            for (let row = 0; row < frame.height; row++) {
+                const sourceY = map.flipY ? y + row : image.height - 1 - (y + row);
+                const start = (sourceY * image.width + x) * 4;
+                pixels.data.set(image.data.subarray(start, start + frame.width * 4), row * frame.width * 4);
+            }
+            ctx.putImageData(pixels, 0, 0);
+        } else if (image) {
+            if (map.flipY === false) {
+                ctx.translate(0, frame.height);
+                ctx.scale(1, -1);
+            }
+            const sourceY = map.flipY === false ? (frame.rows - frame.row - 1) * frame.height : y;
+            ctx.drawImage(image, x, sourceY, frame.width, frame.height, 0, 0, frame.width, frame.height);
+        } else {
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, frame.width, frame.height);
         }
-        return texture;
+
+        const color = material?.color?.getHex() ?? 0xffffff;
+        const opacity = material?.opacity ?? 1;
+        const cutoff = material?.alphaTest || 0;
+        const blend = material?.transparent === true;
+        const pixels = ctx.getImageData(0, 0, frame.width, frame.height);
+        for (let offset = 0; offset < pixels.data.length; offset += 4) {
+            const alpha = Math.round(pixels.data[offset + 3] * opacity);
+            pixels.data[offset] *= (color >> 16) / 255;
+            pixels.data[offset + 1] *= ((color >> 8) & 255) / 255;
+            pixels.data[offset + 2] *= (color & 255) / 255;
+            pixels.data[offset + 3] = cutoff > 0 && alpha < cutoff * 255 ? 0 : blend ? alpha : 255;
+        }
+        ctx.putImageData(pixels, 0, 0);
+        return canvas;
     }
 
-    function textureForBakedMaterial(material, cache, createdTextures) {
-        const map = material?.map || material?.uniforms?.map?.value || null;
-        if (!map || typeof Texture === 'undefined') return null;
-        if (cache.has(map)) return markEditableBakeTexture(cache.get(map), material);
-        const existing = Texture.all.find(texture => {
-            const nativeMaterial = typeof texture.getMaterial === 'function' ? texture.getMaterial() : texture.material;
-            const nativeMap = nativeMaterial?.map || nativeMaterial?.uniforms?.map?.value || texture.texture || texture.three_texture;
-            return nativeMap === map;
-        });
-        if (existing) {
-            markEditableBakeTexture(existing, material);
-            cache.set(map, existing);
-            return existing;
-        }
-        const image = map.image;
-        const width = Math.max(1, Number(image?.naturalWidth || image?.videoWidth || image?.width || 0));
-        const height = Math.max(1, Number(image?.naturalHeight || image?.videoHeight || image?.height || 0));
-        if (!image || typeof document === 'undefined') return null;
-        try {
+    function terrainBakeMerCanvases(packed, frame) {
+        const image = packed?.map?.image;
+        if (!image?.data) return {};
+        const width = image.width / frame.columns, height = image.height / frame.rows;
+        if (!Number.isInteger(width) || !Number.isInteger(height)) throw new Error('The terrain MER strip does not match the albedo frame grid.');
+        const channels = {};
+        // Opaque RGB PNGs preserve MER even at texels with zero scattering.
+        for (const channel of packed.subsurface ? ['mer', 'mer_subsurface'] : ['mer']) {
             const canvas = document.createElement('canvas');
             canvas.width = width;
             canvas.height = height;
-            const context = canvas.getContext('2d');
-            context.imageSmoothingEnabled = false;
-            context.drawImage(image, 0, 0, width, height);
-            const texture = new Texture({
-                name: `${material.userData?.bedrockAtlas ? 'structure_atlas' : 'structure_texture'}_${createdTextures.length + 1}.png`,
-                folder: 'bedrock_editable_bake',
-                mcstructure_baked_atlas_texture: !!material.userData?.bedrockAtlas,
-            });
-            texture.fromDataURL(canvas.toDataURL('image/png')).add(false);
-            texture.saved = false;
-            markEditableBakeTexture(texture, material);
-            createdTextures.push(texture);
-            cache.set(map, texture);
-            return texture;
-        } catch (error) {
-            warnOnce('bake texture', error);
-            cache.set(map, null);
-            return null;
-        }
-    }
-
-    function sourceVerticesMatch(position, uv, left, right, epsilon = 1e-6) {
-        if (!position || left == null || right == null) return false;
-        if (Math.abs(position.getX(left) - position.getX(right)) > epsilon) return false;
-        if (Math.abs(position.getY(left) - position.getY(right)) > epsilon) return false;
-        if (Math.abs(position.getZ(left) - position.getZ(right)) > epsilon) return false;
-        if (uv) {
-            if (Math.abs(uv.getX(left) - uv.getX(right)) > epsilon) return false;
-            if (Math.abs(uv.getY(left) - uv.getY(right)) > epsilon) return false;
-        }
-        return true;
-    }
-
-    function sourceQuadIndices(position, uv, vertexStart) {
-        if (!position || vertexStart + 5 >= position.count) return null;
-        const first = [vertexStart, vertexStart + 1, vertexStart + 2];
-        const second = [vertexStart + 3, vertexStart + 4, vertexStart + 5];
-        const firstMatches = first.map(sourceIndex => second.some(candidate => sourceVerticesMatch(position, uv, sourceIndex, candidate)));
-        const uniqueFirstLocal = firstMatches.findIndex(value => !value);
-        if (uniqueFirstLocal < 0 || firstMatches.filter(Boolean).length !== 2) return null;
-        const start = first[(uniqueFirstLocal + 2) % 3];
-        const uniqueFirst = first[uniqueFirstLocal];
-        const otherCommon = first[(uniqueFirstLocal + 1) % 3];
-        const uniqueSecond = second.find(sourceIndex => (
-            !sourceVerticesMatch(position, uv, sourceIndex, start) &&
-            !sourceVerticesMatch(position, uv, sourceIndex, otherCommon)
-        ));
-        if (uniqueSecond == null) return null;
-        const hasStart = second.some(sourceIndex => sourceVerticesMatch(position, uv, sourceIndex, start));
-        const hasOther = second.some(sourceIndex => sourceVerticesMatch(position, uv, sourceIndex, otherCommon));
-        if (!hasStart || !hasOther) return null;
-        return [start, uniqueFirst, otherCommon, uniqueSecond];
-    }
-
-    function addedMeshFaceKey(mesh, beforeKeys, addResult) {
-        if (Array.isArray(addResult) && addResult.length) return addResult[0];
-        if (typeof addResult === 'string') return addResult;
-        const after = Object.keys(mesh.faces || {});
-        return after.find(key => !beforeKeys.has(key)) || after[after.length - 1] || '';
-    }
-
-    function addEditableFaceFromSource(mesh, sourceMesh, sourceIndices, material, textureCache, createdTextures, greedyFaceData, autoTileOverrides) {
-        const geometry = sourceMesh.geometry;
-        const position = geometry.attributes.position;
-        const uv = geometry.attributes.uv;
-        const repeat = geometry.getAttribute?.('bedrockGreedyRepeat');
-        const tileUv = geometry.getAttribute?.('bedrockTileUv');
-        const atlasRect = geometry.getAttribute?.('bedrockAtlasRect');
-        const offset = sourceMesh.position;
-        const vectors = sourceIndices.map(sourceIndex => [
-            position.getX(sourceIndex) + (offset?.x || 0),
-            position.getY(sourceIndex) + (offset?.y || 0),
-            position.getZ(sourceIndex) + (offset?.z || 0),
-        ]);
-        const vertexKeys = mesh.addVertices(...vectors);
-        const texture = textureForBakedMaterial(material, textureCache, createdTextures);
-        const faceUv = {};
-        const textureWidth = Math.max(1, Number(texture?.getUVWidth?.() || texture?.width || material?.map?.image?.width || 16));
-        const textureHeight = Math.max(1, Number(texture?.getUVHeight?.() || texture?.display_height || material?.map?.image?.height || 16));
-        vertexKeys.forEach((key, offset) => {
-            const sourceIndex = sourceIndices[offset];
-            faceUv[key] = uv
-                ? [uv.getX(sourceIndex) * textureWidth, (1 - uv.getY(sourceIndex)) * textureHeight]
-                : [0,0];
-        });
-        const beforeKeys = new Set(Object.keys(mesh.faces || {}));
-        const addResult = mesh.addFaces(new MeshFace(mesh, {
-            vertices: vertexKeys,
-            uv: faceUv,
-            texture: texture?.uuid || false,
-        }));
-        const faceKey = addedMeshFaceKey(mesh, beforeKeys, addResult);
-        const greedy = !!(
-            faceKey && repeat && sourceIndices.length >= 3 &&
-            sourceIndices.every(sourceIndex => Number(repeat.getX(sourceIndex)) > 0.5)
-        );
-        if (greedy) {
-            autoTileOverrides[faceKey] = true;
-            const tiles = tileUv
-                ? sourceIndices.flatMap(sourceIndex => [tileUv.getX(sourceIndex), tileUv.getY(sourceIndex)])
-                : [];
-            const first = sourceIndices[0];
-            const rect = atlasRect
-                ? [
-                    atlasRect.getX(first), atlasRect.getY(first),
-                    atlasRect.getZ(first), atlasRect.getW(first)
-                ]
-                : null;
-            greedyFaceData[faceKey] = {t: tiles, r: rect};
-        }
-        return {faceKey, greedy};
-    }
-
-    function chunkToEditableMesh(sourceMesh, ownerFilter, textureCache, createdTextures) {
-        if (typeof Mesh === 'undefined' || typeof MeshFace === 'undefined') return null;
-        const geometry = sourceMesh?.geometry;
-        const position = geometry?.attributes?.position;
-        const uv = geometry?.attributes?.uv;
-        if (!position || position.count < 3) return null;
-        const owners = sourceMesh.userData?.triangleOwners || [];
-        const materials = sourceMaterialsForChunk(sourceMesh);
-        const renderLayer = sourceMesh.userData?.bedrockRenderLayer || 'solid';
-        const mesh = new Mesh({
-            name: `${RENDER_LAYER_DEFINITIONS[renderLayer]?.name || renderLayer} · ${sourceMesh.userData?.chunkId || 'chunk'}`,
-            vertices: {},
-            faces: {},
-            origin: [0,0,0],
-            rotation: [0,0,0],
-            shading: 'flat',
-            mcstructure_baked_mesh: true,
-            mcstructure_greedy_face_data_json: '',
-        });
-        const greedyFaceData = Object.create(null);
-        const autoTileOverrides = Object.create(null);
-        let faceCount = 0;
-        let greedyFaceCount = 0;
-        const groups = Array.isArray(geometry.groups) && geometry.groups.length
-            ? geometry.groups
-            : [{start: 0, count: position.count, materialIndex: 0}];
-
-        for (const group of groups) {
-            const start = Math.max(0, Number(group.start) || 0);
-            const end = Math.min(position.count, start + Math.max(0, Number(group.count) || 0));
-            const material = materials[Number(group.materialIndex || 0)] || materials[0] || null;
-            let cursor = start;
-            while (cursor + 2 < end) {
-                const firstTriangle = Math.floor(cursor / 3);
-                const canPair = cursor + 5 < end && (!ownerFilter || (
-                    ownerFilter.has(owners[firstTriangle]) && ownerFilter.has(owners[firstTriangle + 1])
-                ));
-                const quadIndices = canPair ? sourceQuadIndices(position, uv, cursor) : null;
-                if (quadIndices) {
-                    const result = addEditableFaceFromSource(
-                        mesh, sourceMesh, quadIndices, material,
-                        textureCache, createdTextures, greedyFaceData, autoTileOverrides
-                    );
-                    if (result.faceKey) {
-                        faceCount++;
-                        if (result.greedy) greedyFaceCount++;
+            const ctx = canvas.getContext('2d');
+            const pixels = ctx.createImageData(width, height);
+            for (let y = 0; y < height; y++) {
+                const sourceY = (frame.row * height) + y;
+                const row = (packed.map.flipY ? sourceY : image.height - 1 - sourceY) * image.width;
+                for (let x = 0; x < width; x++) {
+                    const src = (row + frame.column * width + x) * 4, dst = (y * width + x) * 4;
+                    for (let component = 0; component < 3; component++) {
+                        pixels.data[dst + component] = image.data[src + (channel === 'mer' ? component : 3)];
                     }
-                    cursor += 6;
-                    continue;
+                    pixels.data[dst + 3] = 255;
                 }
+            }
+            ctx.putImageData(pixels, 0, 0);
+            channels[channel] = canvas;
+        }
+        return channels;
+    }
 
-                if (!ownerFilter || ownerFilter.has(owners[firstTriangle])) {
-                    const triangleIndices = [cursor, cursor + 1, cursor + 2];
-                    const result = addEditableFaceFromSource(
-                        mesh, sourceMesh, triangleIndices, material,
-                        textureCache, createdTextures, greedyFaceData, autoTileOverrides
-                    );
-                    if (result.faceKey) {
-                        faceCount++;
-                        if (result.greedy) greedyFaceCount++;
+    async function terrainBakeMaterialAsset(material) {
+        const map = material?.map || material?.uniforms?.map?.value || null;
+        const displayed = map?.userData?.bedrockFlipbookAnimation?.frame;
+        const inputs = terrainBakeMaterialInputs.get(material);
+        const entries = inputs?.entries.slice() || [];
+        await Promise.all(entries.map(entry => entry.waitForAlbedo?.()));
+        const frame = terrainBakeFrame(map, displayed);
+        const color = terrainBakeCanvas(material, map, frame);
+        const maps = {};
+        if (inputs) {
+            const ready = await Promise.all(entries.map(entry => entry.merReady ?? entry.getMerReady?.()));
+            if (ready.includes(false)) throw new Error('Could not read or align a terrain MER map.');
+            for (const channel of ['normal', 'height']) {
+                const entriesWithMap = entries.filter(entry => entry[channel]);
+                if (!entriesWithMap.length) continue;
+                const width = frame.width * frame.columns, height = frame.height * frame.rows;
+                const image = {data: new Uint8Array(width * height * 4), width, height};
+                if (channel === 'normal') {
+                    for (let i = 0; i < image.data.length; i += 4) {
+                        image.data[i] = image.data[i + 1] = 128;
+                        image.data[i + 2] = 255;
                     }
                 }
-                cursor += 3;
+                await Promise.all(entriesWithMap.map(async entry => {
+                    const pixels = await inputs.readPixels(entry[channel]);
+                    if (!pixels || !copyBedrockMerPixels(pixels, image, entry.region || {x: 0, y: 0, width, height}, false, !entry.region && frame.columns * frame.rows > 1)) {
+                        throw new Error(`Could not align the terrain ${channel} map: ${entry[channel]}`);
+                    }
+                }));
+                maps[channel] = terrainBakeMerCanvases({map: {image, flipY: true}}, frame).mer;
             }
         }
-        if (!faceCount) return null;
+        Object.assign(maps, terrainBakeMerCanvases(material?.bedrockPackedMer, frame));
+        return {color, maps};
+    }
+
+    function createTerrainBakeTextures(material, asset, textures, groups) {
+        const {color, maps} = asset;
+        const stem = `${material?.userData?.bedrockAtlas ? 'terrain_atlas' : 'terrain_texture'}_${textures.length + 1}`;
+        const group = Object.keys(maps).length ? new TextureGroup({name: stem, is_material: true}) : null;
+        if (group) {
+            group.add();
+            groups.push(group);
+        }
+        const addTexture = ({width, height, source}, name, channel) => {
+            const texture = new Texture({
+                name: `${name}.png`, folder: 'bedrock_editable_bake',
+                uv_width: width, uv_height: height,
+                render_sides: material?.side === THREE.DoubleSide ? 'double' : 'front',
+                ...(group ? {group: group.uuid, pbr_channel: channel} : {}),
+            });
+            texture.fromDataURL(source).add(false);
+            textures.push(texture);
+            return texture;
+        };
+        const texture = addTexture(color, stem, 'color');
+        for (const [channel, canvas] of Object.entries(maps)) addTexture(canvas, `${stem}_${channel}`, channel);
+        group?.updateMaterial();
+        return texture;
+    }
+
+    function sourceVerticesMatch(position, uv, left, right) {
+        return Math.abs(position.getX(left) - position.getX(right)) <= 1e-6
+            && Math.abs(position.getY(left) - position.getY(right)) <= 1e-6
+            && Math.abs(position.getZ(left) - position.getZ(right)) <= 1e-6
+            && (!uv || (Math.abs(uv.getX(left) - uv.getX(right)) <= 1e-6
+                && Math.abs(uv.getY(left) - uv.getY(right)) <= 1e-6));
+    }
+
+    function sourceQuadIndices(position, uv, first, second) {
+        const shared = first.map(left => second.find(right => sourceVerticesMatch(position, uv, left, right)));
+        const unique = shared.findIndex(vertex => vertex === undefined);
+        if (unique === -1 || shared.filter(vertex => vertex !== undefined).length !== 2) return null;
+        const other = second.find(vertex => !shared.includes(vertex));
+        const previous = (unique + 2) % 3, next = (unique + 1) % 3;
+        // Keep the original winding and diagonal when turning two triangles into a quad.
+        if (second[(second.indexOf(shared[previous]) + 1) % 3] !== shared[next]) return null;
+        return [first[previous], first[unique], first[next], other];
+    }
+
+    function* terrainBakeSourceFaces(mesh) {
+        const geometry = mesh.geometry, {position, uv} = geometry.attributes;
+        const index = geometry.index, count = index?.count ?? position.count;
+        const triangle = cursor => index ? [index.getX(cursor), index.getX(cursor + 1), index.getX(cursor + 2)]
+            : [cursor, cursor + 1, cursor + 2];
+        const materials = sourceMaterialsForChunk(mesh);
+        const groups = geometry.groups.length ? geometry.groups : [{start: 0, count, materialIndex: 0}];
+        for (const group of groups) {
+            const material = materials[group.materialIndex] || materials[0] || null;
+            const end = Math.min(count, group.start + group.count);
+            for (let cursor = group.start; cursor + 2 < end;) {
+                const first = triangle(cursor);
+                const quad = cursor + 5 < end && sourceQuadIndices(position, uv, first, triangle(cursor + 3));
+                yield {indices: quad || first, material};
+                cursor += quad ? 6 : 3;
+            }
+        }
+    }
+
+    function terrainBakeRepeat(geometry, indices) {
+        const repeat = geometry.getAttribute('bedrockGreedyRepeat');
+        if (indices.length !== 4 || !repeat || repeat.getX(indices[0]) === 0) return null;
+        const tile = geometry.getAttribute('bedrockTileUv');
+        const us = indices.map(index => tile.getX(index));
+        const vs = indices.map(index => tile.getY(index));
+        const width = Math.round(Math.max(...us)), height = Math.round(Math.max(...vs));
+        return {width, height, corners: us.map((u, i) => [+(u > 0), +(vs[i] > 0)])};
+    }
+
+    function chunkToEditableMesh(source, faces, bakedTextures, transform) {
+        const geometry = source.geometry, {position, uv} = geometry.attributes;
+        const localUvs = terrainLinkFrameLocalUvs(uv, source.userData.bedrockFlipbookTargets, terrainLinkFlipbook);
+        const renderLayer = source.userData?.bedrockRenderLayer || 'solid';
+        const mesh = new Mesh({
+            name: `${RENDER_LAYER_DEFINITIONS[renderLayer]?.name || renderLayer} · ${source.userData?.chunkId || 'chunk'}`,
+            vertices: {}, faces: {}, origin: [0, 0, 0], rotation: [0, 0, 0], shading: 'flat',
+            mcstructure_baked_mesh: true,
+        });
+        const point = new THREE.Vector3();
+        const mirrored = transform.determinant() < 0;
+        const addFace = (vectors, coords, texture) => {
+            if (mirrored) {
+                vectors.reverse();
+                coords.reverse();
+            }
+            const vertices = mesh.addVertices(...vectors);
+            const faceUv = {};
+            vertices.forEach((key, i) => {
+                faceUv[key] = [coords[i][0] * texture.uv_width, (1 - coords[i][1]) * texture.uv_height];
+            });
+            mesh.addFaces(new MeshFace(mesh, {vertices, uv: faceUv, texture: texture.uuid}));
+        };
+        for (const {indices, material, repeat} of faces) {
+            const texture = bakedTextures.get(material);
+            const vectors = indices.map(index => point.fromBufferAttribute(position, index).applyMatrix4(transform).toArray());
+            const coords = indices.map(index => [localUvs[index * 2], localUvs[index * 2 + 1]]);
+            if (!repeat) {
+                // Live bindings provide frame-local UVs, as does freshly meshed selection geometry.
+                addFace(vectors, coords, texture);
+                continue;
+            }
+            const {width, height, corners} = repeat;
+            const at = (u, v) => vectors[0].map((_, axis) => vectors.reduce((sum, vertex, i) => {
+                const [cu, cv] = corners[i];
+                return sum + vertex[axis] * (cu ? u : 1 - u) * (cv ? v : 1 - v);
+            }, 0));
+            for (let v = 0; v < height; v++) {
+                for (let u = 0; u < width; u++) {
+                    addFace(corners.map(([cu, cv]) => at((u + cu) / width, (v + cv) / height)), coords, texture);
+                }
+            }
+        }
         if (renderLayer === 'vegetation') mesh.sa_lighting_normal = 'up';
-        mesh.userData ||= {};
-        mesh.userData.bedrockRenderLayer = renderLayer;
-        mesh.userData.bedrockEditableBakeFaceCount = faceCount;
-        mesh.userData.bedrockEditableBakeGreedyFaces = greedyFaceCount;
-        mesh.mcstructure_greedy_face_data_json = Object.keys(greedyFaceData).length
-            ? JSON.stringify(greedyFaceData)
-            : '';
-        mesh.sa_mesh_face_auto_tile = Object.keys(autoTileOverrides).length
-            ? JSON.stringify(autoTileOverrides)
-            : '';
         return mesh;
     }
 
@@ -30898,6 +31518,7 @@ const BedrockStructureStudioPlugin = (() => {
 
     function patchEditableGreedyMeshPreview(mesh) {
         if (!mesh?.mcstructure_baked_mesh || typeof THREE === 'undefined') return false;
+        if (!mesh.mcstructure_greedy_face_data_json) return restoreEditableGreedyPreviewMaterials(mesh);
         const data = parseEditableGreedyFaceData(mesh);
         const greedyKeys = Object.keys(data).filter(key => mesh.faces && Object.prototype.hasOwnProperty.call(mesh.faces, key));
         let existingOverrides = {};
@@ -31016,119 +31637,133 @@ const BedrockStructureStudioPlugin = (() => {
         }
     }
 
-    function bakeStructureToEditableMeshes() {
-        if (!optimizedPreview?.chunkMeshes?.size || typeof Mesh === 'undefined') {
+    const editableBakeProjects = new WeakSet();
+
+    async function bakeStructureToEditableMeshes() {
+        if (typeof Mesh === 'undefined' || typeof MeshFace === 'undefined') return [];
+        const project = Project;
+        if (editableBakeProjects.has(project)) return [];
+        const selectedCells = new Set(selectedStructureBlocks());
+        const nodes = selectedStructureOutlinerNodes();
+        const selectedLayers = new Set(nodes.map(node => node?.mcstructure_baked_layer).filter(Boolean));
+        const selectedChunks = new Set(nodes.map(node => node?.mcstructure_chunk_id).filter(Boolean));
+        const world = terrainWorldPreview?.project === project ? terrainWorldPreview : null;
+        if (!world) finishTerrainPreviewForSnapshot();
+        const preview = world || optimizedPreview;
+        if (!world) syncLiveTerrainFeatureMarkers();
+        const wholeTerrain = !world && !selectedCells.size && !selectedLayers.size && !selectedChunks.size;
+        const liveMeshes = wholeTerrain ? collectSavedLiveFeatureMeshes() : [];
+        if ((!preview?.chunkMeshes?.size && !liveMeshes.length) || (world && !world.stats.complete)) {
             Blockbench.showQuickMessage(tr('bedrock_structure.message.rebuild_before_bake', 'Rebuild the structure preview before baking.'), 2400);
             return [];
         }
-        const selectedCells = new Set(selectedStructureBlocks());
-        const selectedOutlinerNodes = selectedStructureOutlinerNodes();
-        const selectedLayers = new Set(
-            selectedOutlinerNodes
-                .map(item => item?.mcstructure_baked_layer)
-                .filter(Boolean)
-        );
-        const selectedChunks = new Set(
-            selectedOutlinerNodes
-                .map(item => item?.mcstructure_chunk_id)
-                .filter(Boolean)
-        );
-        const isEffectivelyVisible = mesh => {
+
+        const isVisible = mesh => {
             const data = mesh.userData;
-            if (data?.bedrockManualVisible === false) return false;
-            if (!mesh.visible && !data?.bedrockDetailHidden && !data?.bedrockDistanceCulled && !data?.bedrockRegionHidden) return false;
-            let current = mesh.parent;
-            while (current) {
-                if (current.visible === false && !current.userData?.bedrockTerrainCullGroup) return false;
-                current = current.parent;
+            if(data.bedrockLiveFeature)return data.bedrockFeatureShown===true;
+            if (data.bedrockManualVisible === false) return false;
+            if (!mesh.visible && !data.bedrockDetailHidden && !data.bedrockDistanceCulled && !data.bedrockRegionHidden) return false;
+            for (let parent = mesh.parent; parent && parent !== Canvas.scene; parent = parent.parent) {
+                if (!parent.visible && !parent.userData?.bedrockTerrainCullGroup) return false;
             }
             return true;
         };
-        const allSourceMeshes = Array.from(optimizedPreview.chunkMeshes);
-        const sourceMeshes = selectedCells.size
-            ? allSourceMeshes
-            : selectedChunks.size
-                ? allSourceMeshes.filter(mesh => selectedChunks.has(mesh.userData?.chunkId))
-                : selectedLayers.size
-                    ? allSourceMeshes.filter(mesh => selectedLayers.has(mesh.userData?.bedrockRenderLayer))
-                    : allSourceMeshes.filter(isEffectivelyVisible);
-
-        const bakeSources = sourceMeshes
-            .map(sourceMesh => createGreedyBakeSourceMesh(sourceMesh, selectedCells))
-            .filter(entry => entry?.mesh);
-        const triangleCount = bakeSources.reduce((sum, entry) => (
-            sum + Math.floor((entry.mesh.geometry?.attributes?.position?.count || 0) / 3)
-        ), 0);
-        if (!triangleCount) {
-            disposeBakeSources(bakeSources);
-            Blockbench.showQuickMessage(tr('bedrock_structure.message.no_baked_faces', 'The current selection contains no baked faces.'), 2400);
-            return [];
-        }
-        if (triangleCount > 250000) {
-            disposeBakeSources(bakeSources);
-            Blockbench.showMessageBox({
-                title: 'Bake is too large',
-                message: `This optimized bake would still create ${triangleCount.toLocaleString()} render triangles. Select one render layer or fewer cells first (limit: 250,000).`,
-                icon: 'warning',
-            });
-            return [];
-        }
-        const created = [];
-        const createdTextures = [];
-        const textureCache = new Map();
-        Undo.initEdit({outliner: true, elements: [], textures: [], selection: true});
-        const group = new Group({
-            name: `Editable Structure Bake ${Group.all.filter(item => item.mcstructure_editable_bake_group).length + 1}`,
-            mcstructure_editable_bake_group: true,
-        }).init().addTo();
+        const sources = [];
+        let undoActive = false;
+        editableBakeProjects.add(project);
         try {
-            for (const entry of bakeSources) {
-                const editable = chunkToEditableMesh(
-                    entry.mesh,
-                    null,
-                    textureCache,
-                    createdTextures
-                );
-                if (!editable) continue;
-                editable.init().addTo(group);
-                editable.preview_controller?.updateGeometry?.(editable);
-                editable.preview_controller?.updateFaces?.(editable);
-                editable.preview_controller?.updateUV?.(editable);
-                patchEditableGreedyMeshPreview(editable);
-                created.push(editable);
+            Canvas.scene.updateWorldMatrix(true, true);
+            const inverse = new THREE.Matrix4().copy(Canvas.scene.matrixWorld).invert();
+            const plans = [], materials = new Set();
+            let triangleCount = 0;
+            const limit = 250000;
+            for (const mesh of [...(preview?.chunkMeshes ?? []), ...liveMeshes]) {
+                if (!selectedCells.size) {
+                    if (selectedChunks.size ? !selectedChunks.has(mesh.userData.chunkId)
+                        : selectedLayers.size ? !selectedLayers.has(mesh.userData.bedrockRenderLayer)
+                        : !isVisible(mesh)) continue;
+                }
+                const entry = createGreedyBakeSourceMesh(mesh, selectedCells);
+                if (!entry.mesh) continue;
+                sources.push(entry);
+                const geometry = entry.mesh.geometry;
+                const transform = entry.temporary ? entry.mesh.matrix.clone()
+                    : new THREE.Matrix4().multiplyMatrices(inverse, mesh.matrixWorld);
+                const faces = [];
+                plans.push({mesh: entry.mesh, source: mesh, geometry, transform, faces});
+                for (const face of terrainBakeSourceFaces(entry.mesh)) {
+                    const repeat = terrainBakeRepeat(geometry, face.indices);
+                    triangleCount += repeat ? repeat.width * repeat.height * 2 : face.indices.length - 2;
+                    if (triangleCount > limit) {
+                    Blockbench.showQuickMessage(tr('bedrock_structure.message.bake_triangle_limit'), 4000);
+                        return [];
+                    }
+                    faces.push({...face, repeat});
+                    materials.add(face.material);
+                }
             }
-        } finally {
-            disposeBakeSources(bakeSources);
-        }
-        if (!created.length) {
-            group.remove?.();
-            Undo.cancelEdit?.(true);
+            if (!triangleCount) {
+                Blockbench.showQuickMessage(tr('bedrock_structure.message.no_baked_faces', 'The current selection contains no baked faces.'), 2400);
+                return [];
+            }
+
+            const encode = canvas => ({width: canvas.width, height: canvas.height, source: canvas.toDataURL('image/png')});
+            const assets = await Promise.all([...materials].map(async material => {
+                const {color, maps} = await terrainBakeMaterialAsset(material);
+                return [material, {color: encode(color), maps: Object.fromEntries(
+                    Object.entries(maps).map(([channel, canvas]) => [channel, encode(canvas)])
+                )}];
+            }));
+            if (project !== Project || !isStructureProject()) return [];
+            const currentLiveMeshes = liveMeshes.length ? new Set(collectSavedLiveFeatureMeshes()) : null;
+            if ((world ? terrainWorldPreview : optimizedPreview) !== preview || plans.some(plan => {
+                const isCurrent = plan.source.userData.bedrockLiveFeature
+                    ? currentLiveMeshes?.has(plan.source) : preview?.chunkMeshes.has(plan.source);
+                return !isCurrent || (plan.source === plan.mesh && plan.geometry !== plan.mesh.geometry);
+            })) {
+                throw new Error('The preview changed while the bake was preparing textures.');
+            }
+            const elements = [], textures = [], texture_groups = [];
+            const aspects = {outliner: true, elements, textures, texture_groups, selection: true};
+            Undo.initEdit(aspects);
+            undoActive = true;
+            const group = new Group({
+                name: `Editable Structure Bake ${Group.all.filter(item => item.mcstructure_editable_bake_group).length + 1}`,
+                mcstructure_editable_bake_group: true,
+            }).init().addTo();
+            const bakedTextures = new Map(assets.map(([material, asset]) => [
+                material, createTerrainBakeTextures(material, asset, textures, texture_groups)
+            ]));
+            for (const plan of plans) {
+                if (!plan.faces.length) continue;
+                const editable = chunkToEditableMesh(plan.mesh, plan.faces, bakedTextures, plan.transform);
+                elements.push(editable);
+                editable.init().addTo(group);
+            }
+            unselectAllElements();
+            group.select?.();
+            Undo.finishEdit('Bake structure to editable meshes', aspects);
+            undoActive = false;
+            const shaderEngine = getShaderArchitectEngine();
+            if (shaderEngine && isLightflowRenderMode()) {
+                try { shaderEngine.updateCubes?.(elements, 'bedrock_editable_bake'); }
+                catch (error) { warnOnce('editable terrain Lightflow', error); }
+            }
+            Canvas.updateAll?.();
+            Project.saved = false;
+            Blockbench.showQuickMessage(tr('bedrock_structure.message.bake_complete')
+                .replace('{meshes}', elements.length.toLocaleString())
+                .replace('{textures}', textures.length.toLocaleString()), 3600);
+            return elements;
+        } catch (error) {
+            if (undoActive) Undo.cancelEdit(true);
+            warnOnce('editable terrain bake', error);
+            if (project === Project) Blockbench.showQuickMessage(tr('bedrock_structure.message.bake_failed'), 4200);
             return [];
+        } finally {
+            disposeBakeSources(sources);
+            editableBakeProjects.delete(project);
         }
-        unselectAllElements();
-        group.select?.();
-        Undo.finishEdit('Bake structure to editable meshes', {
-            outliner: true,
-            elements: created,
-            textures: createdTextures,
-            selection: true,
-        });
-        const shaderEngine = getShaderArchitectEngine();
-        if (shaderEngine && isLightflowRenderMode() && typeof shaderEngine.updateCubes === 'function') {
-            try { shaderEngine.updateCubes(created, 'bedrock_editable_greedy_bake'); }
-            catch (error) { warnOnce('editable greedy lightflow', error); }
-        }
-        Canvas.updateAll?.();
-        scheduleEditableGreedyPreviewPatch(0);
-        Project.saved = false;
-        const editableFaceCount = created.reduce((sum, mesh) => sum + Object.keys(mesh.faces || {}).length, 0);
-        const greedyFaceCount = created.reduce((sum, mesh) => sum + Number(mesh.userData?.bedrockEditableBakeGreedyFaces || 0), 0);
-        const greedyText = greedyFaceCount ? ` · ${greedyFaceCount.toLocaleString()} greedy region${greedyFaceCount === 1 ? '' : 's'}` : '';
-        Blockbench.showQuickMessage(
-            `Baked ${created.length} editable mesh${created.length === 1 ? '' : 'es'} · ${editableFaceCount.toLocaleString()} faces${greedyText}.`,
-            3600
-        );
-        return created;
     }
 
     function adoptStructureCube(cube, options = {}) {
@@ -31154,6 +31789,1923 @@ const BedrockStructureStudioPlugin = (() => {
         // free-form Blockbench transform lands on an occupied cell.
         return cube;
     }
+
+    function isEditableOakLayer(layer) {
+        const draft = layer?.featureDraft;
+        if (draft?.kind !== 'classic_oak' || !layer.visible || layer.runtime.positionData.size) return false;
+        try {
+            const {cells} = getBedrockFeatureRuntimeModule().planTerrainOak(draft.config,draft.origin);
+            return logicalRuntimeRecordCount(layer.runtime) === cells.length && cells.every(({position:{x,y,z},block})=>{
+                const rec = layer.runtime.byKey.getCoordinates(x,y,z,0);
+                return rec && !rec.locked && rec.export!==false && rec.visibility!==false
+                    && !rec.mcstructure_position_data_json && ['','auto'].includes(rec.mcstructure_shape_override || '')
+                    && blockStateSignature({name:rec.mcstructure_block,states:cachedParsedBlockStates(rec)}) === blockStateSignature(block);
+            });
+        } catch { return false; }
+    }
+
+    function planTerrainOakPlacement(project, config, origin, destination) {
+        if (!project || project !== Project || !isStructureProject(project)) throw Error('Terrain project changed.');
+        const text = structurePackText;
+        const plan = getBedrockFeatureRuntimeModule().planTerrainOak(config, origin);
+        const stack = ensureTerrainLayers(project) || {
+            active:'base',
+            layers:[{id:'base',visible:true,mask:null,runtime:ensureLogicalRuntime(project)}],
+        };
+        const active = stack.layers.find(layer => layer.id === stack.active);
+        const newLayer = destination === 'new', replaceLayer = destination === 'replace';
+        if (replaceLayer && !isEditableOakLayer(active))
+            throw Error(text('This layer has other edits. Generate a new layer instead.','Esta capa tiene otros cambios. Genera una capa nueva.'));
+        const occupied = replaceLayer ? {...stack,layers:stack.layers.filter(layer=>layer!==active)} : stack;
+        if (!newLayer && !active?.visible) throw Error(text('Show the active terrain layer first.', 'Muestra primero la capa activa.'));
+        const [x, y, z] = origin;
+        const ground = terrainLayerOwner(occupied.layers, x, y - 1, z)?.runtime.byKey.getCoordinates(x, y - 1, z, 0);
+        if (!ground || AIR_BLOCKS.has(ground.mcstructure_block) || /:(?:water|flowing_water|lava|flowing_lava)$/.test(ground.mcstructure_block))
+            throw Error(text('Choose a base directly above a terrain block.', 'Coloca la base justo encima de un bloque de terreno.'));
+        for (const {position: {x, y, z}} of plan.cells) {
+            if (!newLayer && !terrainMaskIncludes(active.mask, x, y, z))
+                throw Error(text('Part of the tree is outside the active layer mask.', 'Parte del árbol queda fuera de la máscara de la capa activa.'));
+            if (terrainLayerOwner(occupied.layers, x, y, z)
+                || terrainPositionData(occupied, [x,y,z].join(',')) !== undefined
+                || (!newLayer && !replaceLayer && (active.runtime.byKey.getCoordinates(x, y, z, 0)
+                    || active.runtime.byKey.getCoordinates(x, y, z, 1)
+                    || active.runtime.positionData.has([x,y,z].join(',')))))
+                throw Error(text('Tree would overlap terrain at ', 'El árbol se cruzaría con el terreno en ') + [x,y,z].join(', '));
+        }
+        return plan;
+    }
+
+    const terrainOakBrush = new WeakMap();
+    const terrainFeatureBrushSettings = new WeakMap();
+    const TERRAIN_FEATURE_DRAG = 'application/x-lightflow-terrain-feature';
+    let terrainFeatureDrag = null;
+
+    function terrainFeatureAppearance(entry) {
+        const type=entry?.type||'', name=entry?.identifier||'';
+        if(type.includes('tree_feature'))return {icon:/fallen/.test(name)?'forest':/spruce|pine/.test(name)?'park':'nature',color:'green'};
+        if(type.includes('ore_feature'))return {icon:'diamond',color:'yellow'};
+        if(type.includes('carver_feature'))return {icon:'landscape',color:'purple'};
+        if(type.includes('fossil_feature'))return {icon:'pets',color:'orange'};
+        return ({
+            vegetation:{icon:'grass',color:'green'}, composition:{icon:'account_tree',color:'blue'},
+            structure:{icon:'fort',color:'orange'}, rules:{icon:'rule',color:'pink'},
+            terrain:{icon:'terrain',color:'purple'}, placement:{icon:'scatter_plot',color:'light_blue'},
+        })[entry?.category]||{icon:'category',color:'silver'};
+    }
+
+    function terrainFeatureTint(entry) {
+        const {color}=terrainFeatureAppearance(entry);
+        const marker=window.markerColors?.find(marker=>marker.id===color);
+        return marker ? `color-mix(in srgb, ${marker.standard} 38%, var(--color-text))` : 'var(--color-accent)';
+    }
+
+    function terrainFeatureLabel(entry) {
+        return entry.title || entry.identifier.split(':').at(-1).replace(/_feature$/,'').replace(/[_/.-]+/g,' ').replace(/^./,letter=>letter.toUpperCase());
+    }
+
+    function terrainFeatureBrushJob(project,entry,resolver=createTerrainProjectFeatureResolver(readTerrainFeatureLibrary(project))) {
+        const graph=entry.oak?null:resolver.resolve(entry.identifier,entry.kind);
+        if(!entry.oak&&!graph?.plan)return null;
+        return {identifier:entry.identifier,entry,title:terrainFeatureLabel(entry),graph,
+            library:project.mcstructure_feature_catalog_json,config:entry.oak?.config};
+    }
+
+    function activateTerrainFeatureBrush(entry=null) {
+        if(!isStructureProject()||!isStructureModeSelected())return;
+        if(terrainFeaturePlacement)terrainFeaturePlacement.close({restoreTool:false});
+        if(entry){
+            const brush=terrainFeatureBrushJob(Project,entry);
+            if(brush)terrainOakBrush.set(Project,brush);
+        }
+        selectStructureTool(STRUCTURE_TOOL_IDS.feature_brush);
+        if(worldBrushPanelContext?.mode!=='feature'||entry)showTerrainFeatureBrush(true);
+        else {
+            worldBrushPanel?.fold(false);
+            worldBrushPanel?.getContainerPanel?.().selectTab?.(worldBrushPanel);
+        }
+    }
+
+    function showTerrainFeatureBrush(reveal=true) {
+        const panel=worldBrushPanel, project=Project, text=structurePackText, ui=window.LightManagerUI;
+        if(!panel?.form||!ui?.formDesign||!isStructureProject(project))return;
+        const settings=terrainFeatureBrushSettings.get(project)||{shape:'point',radius:5,count:5,
+            distribution:'uniform',seedMode:'fixed',seed:'0',query:''};
+        terrainFeatureBrushSettings.set(project,settings);
+        const entries=readTerrainFeatureLibrary(project), resolver=createTerrainProjectFeatureResolver(entries);
+        const rank=entry=>{const index=TERRAIN_VANILLA_DEFAULTS.indexOf(entry.identifier);return index<0?Infinity:index;};
+        const categories={
+            vegetation:text('Vegetation','Vegetación'),terrain:text('Terrain','Terreno'),
+            structure:text('Structures','Estructuras'),placement:text('Placement','Colocación'),
+            composition:text('Composition','Composición'),rules:text('Rules','Reglas'),other:text('Other','Otros'),
+        };
+        const categoryFor=entry=>entry.category in categories?entry.category:'other';
+        const compareName=(a,b)=>a.title.localeCompare(b.title,undefined,{numeric:true})||a.identifier.localeCompare(b.identifier);
+        const available=entries.map(entry=>terrainFeatureBrushJob(project,entry,resolver)).filter(Boolean)
+            .sort((a,b)=>rank(a.entry)-rank(b.entry)||compareName(a,b));
+        const categoryOptions={all:text('All types','Todos')};
+        if(available.some(brush=>Number.isFinite(rank(brush.entry))))categoryOptions.vanilla='Vanilla';
+        for(const [key,label] of Object.entries(categories))if(available.some(brush=>categoryFor(brush.entry)===key))categoryOptions[key]=label;
+        if(!Object.hasOwn(categoryOptions,settings.category))settings.category='all';
+        const previous=terrainOakBrush.get(project);
+        const selected=available.find(brush=>brush.entry.identifier===previous?.identifier&&brush.entry.kind===previous.entry?.kind)
+            ||available[0];
+        if(selected)terrainOakBrush.set(project,selected);
+        else terrainOakBrush.delete(project);
+        worldBrushPanelContext?.disposeMaterialObserver?.();
+        const owner={project,mode:'feature',session:worldBrushState(project),building:true,
+            disposeMaterialObserver(){this.menu?.hide?.();this.menu=null;}};
+        worldBrushPanelContext=owner;
+        const action=(label,icon,click,options={})=>({type:'action_button',semantic_button:true,text:label,title:label,icon,click,...options});
+        const design=ui.formDesign, area=value=>value.shape!=='point';
+        panel.form.form_config=ui.prepareForm(structureSharedFormControls({
+            back:action(text('World Brush','Pincel mundial'),'arrow_back',()=>selectStructureTool(STRUCTURE_TOOL_IDS.world_brush),
+                {text:'',expand:false,button_size:'30px'}),
+            library:action(text('Library','Biblioteca'),'library_books',()=>showTerrainFeatureCatalog(),{expand:false}),
+            float:action(panel.slot==='float'?text('Dock palette','Acoplar paleta'):text('Float palette','Flotar paleta'),
+                panel.slot==='float'?'dock_to_left':'open_in_new',()=>{
+                    if(panel.slot==='float'){
+                        panel.moveTo('left_bar',structureSelectionPanel);
+                        panel.customizePosition({slot:'left_bar',attached_to:structureSelectionPanel.id});
+                        panel.updateSlot();
+                        window.updateInterfacePanels?.();
+                    }else{
+                        panel.moveTo('float');
+                        panel.moveToFront?.();
+                    }
+                    showTerrainFeatureBrush(true);
+                },{text:'',expand:false,button_size:'30px'}),
+            shape:design.enum({label:text('Shape','Forma'),value:settings.shape,options:{
+                point:text('Single','Individual'),disc:text('Disc','Disco'),square:text('Square','Cuadrado'),
+            }}),
+            radius:{type:'number',label:text('Radius','Radio'),min:1,max:24,step:1,value:settings.radius,condition:area},
+            count:{type:'number',label:text('Count','Cantidad'),min:1,max:16,step:1,value:settings.count,condition:area},
+            distribution:design.enum({label:text('Pattern','Patrón'),value:settings.distribution,condition:area,options:{
+                uniform:text('Uniform','Uniforme'),cluster:text('Clustered','Agrupada'),grid:text('Grid','Cuadrícula'),
+            }}),
+            seedMode:design.enum({label:text('Seed','Semilla'),value:settings.seedMode,options:{fixed:text('Fixed','Fija'),random:text('Random','Aleatoria')}}),
+            seed:{type:'compact_text',label:text('Fixed seed','Semilla fija'),value:String(settings.seed),condition:value=>value.seedMode==='fixed'},
+            query:design.search({value:settings.query,query_only:true,placeholder:text('Search features','Buscar features')}),
+            category:design.enum({label:false,value:settings.category,options:categoryOptions}),
+            order:design.enum({label:false,value:settings.order||'featured',options:{
+                featured:text('Featured','Destacadas'),az:'A–Z',za:'Z–A',type:text('By type','Por tipo'),
+            }}),
+        }));
+        panel.form.buildForm();
+        ui.applyFormGroups(panel.form,[{elements:['back','library','float'],gap:'5px',class_name:'lf-terrain-feature-toolbar',
+            flex:{back:'0 0 32px',library:'1 1 0',float:'0 0 32px'},aria_label:text('Brush and library','Pincel y biblioteca')},
+            {elements:['category','order'],gap:'6px',class_name:'lf-terrain-feature-filters',
+                flex:{category:'1 1 0',order:'1 1 0'},aria_label:text('Filter and sort features','Filtrar y ordenar features')}]);
+        for(const [key,label] of [['category',text('Feature type','Tipo de feature')],['order',text('Sort features','Ordenar features')]]){
+            const node=panel.form.form_data[key].node;
+            if(node.matches('button,[role="combobox"]'))node.setAttribute('aria-label',label);
+            else node.querySelector('button,[role="combobox"]')?.setAttribute('aria-label',label);
+        }
+        const search=panel.form.form_data.query.input, list=document.createElement('div');
+        list.className='lf-terrain-feature-palette';
+        list.setAttribute('role','listbox');
+        list.setAttribute('aria-label',text('Placeable features','Features colocables'));
+        const status=document.createElement('p');
+        status.className='lf-terrain-feature-palette-status';
+        status.setAttribute('role','status');
+        panel.form.node.append(list,status);
+        const select=brush=>{
+            terrainOakBrush.set(project,brush);
+            if(terrainFeaturePlacement)terrainFeaturePlacement.close({restoreTool:false});
+            selectStructureTool(STRUCTURE_TOOL_IDS.feature_brush);
+            for(const row of list.children){
+                const active=row.dataset.key===brush.entry.kind+':'+brush.identifier;
+                row.setAttribute('aria-selected',String(active));
+                row.tabIndex=active?0:-1;
+            }
+            updateTerrainOakBrushPreview();
+        };
+        function renderPalette(){
+            const phrase=String(search.value||'').trim().toLowerCase();
+            const matches=available.filter(brush=>(settings.category==='all'||(settings.category==='vanilla'
+                ? Number.isFinite(rank(brush.entry)):categoryFor(brush.entry)===settings.category))&&phrase.split(/\s+/).every(word=>
+                [brush.title,brush.identifier,brush.entry.type].some(value=>value.toLowerCase().includes(word))));
+            if(settings.order==='az')matches.sort(compareName);
+            if(settings.order==='za')matches.sort((a,b)=>compareName(b,a));
+            if(settings.order==='type')matches.sort((a,b)=>categories[categoryFor(a.entry)].localeCompare(categories[categoryFor(b.entry)])||compareName(a,b));
+            const titleCounts=new Map();
+            for(const brush of matches)titleCounts.set(brush.title,(titleCounts.get(brush.title)||0)+1);
+            const active=terrainOakBrush.get(project);
+            const fragment=document.createDocumentFragment();
+            let first=null;
+            for(const brush of matches){
+                const row=document.createElement('button');
+                row.type='button';row.draggable=true;row.className='lf-terrain-feature-tile';
+                row.dataset.key=brush.entry.kind+':'+brush.identifier;
+                row.title=brush.identifier+' · '+categories[categoryFor(brush.entry)];row.setAttribute('role','option');
+                row.setAttribute('aria-selected',String(brush===active));row.tabIndex=brush===active?0:-1;
+                const icon=Blockbench.getIconNode(terrainFeatureAppearance(brush.entry).icon);
+                const iconCell=document.createElement('span');
+                iconCell.className='lf-terrain-feature-icon';iconCell.setAttribute('aria-hidden','true');
+                icon.style.color=terrainFeatureTint(brush.entry);iconCell.append(icon);
+                const label=document.createElement('span');label.className='lf-terrain-feature-label';
+                const title=document.createElement('span');title.textContent=brush.title;label.append(title);
+                if(titleCounts.get(brush.title)>1){
+                    const detail=document.createElement('small');detail.textContent=brush.identifier;label.append(detail);
+                }
+                row.append(iconCell,label);
+                row.addEventListener('click',()=>select(brush));
+                const openOptions=event=>{
+                    event.preventDefault();event.stopPropagation();
+                    owner.menu?.hide?.();
+                    owner.menu=new Menu([
+                        {name:text('Edit definition…','Editar definición…'),icon:'code',click:()=>openTerrainFeatureDefinition(brush.entry)},
+                        {name:text('Configure placement…','Configurar colocación…'),icon:'tune',
+                            click:()=>openTerrainFeaturePlacement(brush.entry,brush.graph)},
+                    ]);
+                    owner.menu.open(row);
+                };
+                row.addEventListener('contextmenu',openOptions);
+                row.addEventListener('keydown',event=>{
+                    if(event.key==='ContextMenu'||event.shiftKey&&event.key==='F10')openOptions(event);
+                });
+                row.addEventListener('dragstart',event=>{
+                    if(!event.dataTransfer)return;
+                    select(brush);
+                    terrainFeatureDrag={project,brush};
+                    event.dataTransfer.effectAllowed='copy';
+                    event.dataTransfer.setData(TERRAIN_FEATURE_DRAG,brush.identifier);
+                });
+                row.addEventListener('dragend',clearTerrainFeatureDrag);
+                if(!first)first=row;
+                fragment.append(row);
+            }
+            list.replaceChildren(fragment);
+            if(first&&!list.querySelector('[tabindex="0"]'))first.tabIndex=0;
+            status.textContent=matches.length
+                ? text(`${matches.length} features`,`${matches.length} features`)
+                : available.length?text('No matching features.','No hay coincidencias.')
+                    :text('Import a pack in Library to begin.','Importa un pack desde Biblioteca para empezar.');
+        }
+        list.addEventListener('keydown',event=>{
+            const rows=[...list.children], index=rows.indexOf(event.target);
+            const offset={ArrowDown:1,ArrowRight:1,ArrowUp:-1,ArrowLeft:-1}[event.key];
+            if(index<0||offset===undefined)return;
+            event.preventDefault();event.stopPropagation();
+            const next=rows[Math.max(0,Math.min(rows.length-1,index+offset))];
+            next.focus();next.click();
+        });
+        search.addEventListener('keydown',event=>{
+            if(event.key==='ArrowDown'&&list.firstElementChild){event.preventDefault();list.querySelector('[tabindex="0"]')?.focus();}
+        });
+        owner.onChange=result=>{
+            if(owner.building||worldBrushPanelContext!==owner)return;
+            const query=String(result.query??search.value);
+            const paletteChanged=query!==settings.query || result.category!==settings.category || result.order!==settings.order;
+            Object.assign(settings,result,{query});
+            if(paletteChanged)renderPalette();
+            const brush=terrainOakBrush.get(project);
+            if(brush)brush.target=null;
+            updateTerrainOakBrushPreview();
+        };
+        panel.form.updateValues?.({cause:'setup'});
+        owner.building=false;
+        renderPalette();
+        if(reveal){panel.fold(false);panel.getContainerPanel?.().selectTab?.(panel);}
+    }
+
+    function clearTerrainFeatureDrag() {
+        if(!terrainFeatureDrag)return;
+        terrainFeatureDrag=null;
+        structureToolHoverHit=null;
+        updateStructureToolPreview();
+    }
+
+    function terrainFeatureCanvasDrag(event) {
+        if(terrainFeatureDrag?.project!==Project||!isStructureModeSelected()||Dialog.open||Menu.open
+            || !Array.from(event.dataTransfer?.types||[]).includes(TERRAIN_FEATURE_DRAG)
+            || !Preview.all.some(preview=>preview.canvas===event.target))return;
+        event.preventDefault();event.stopImmediatePropagation();
+        const hit=raycastOptimizedBlockHitFromEvent(event);
+        if(event.type==='drop'){
+            const {brush}=terrainFeatureDrag;
+            clearTerrainFeatureDrag();
+            stampTerrainOak(hit,Project,brush);
+        }else {
+            event.dataTransfer.dropEffect='copy';
+            structureToolHoverHit=hit;
+            updateTerrainOakBrushPreview();
+        }
+    }
+
+    function planTerrainBrushPlacement(project, brush, origin, destination, trace=false, reserved=null) {
+        if (!brush.graph) return planTerrainOakPlacement(project,brush.config,origin,destination);
+        const text = structurePackText;
+        if (project !== Project || !isStructureProject(project)) throw Error('Terrain project changed.');
+        if (brush.library !== project.mcstructure_feature_catalog_json)
+            throw Error(text('Library changed. Activate the brush again.','La biblioteca cambió. Vuelve a activar el pincel.'));
+        const stack = ensureTerrainLayers(project) || {
+            active:'base',
+            layers:[{id:'base',visible:true,mask:null,runtime:ensureLogicalRuntime(project)}],
+        };
+        const active = stack.layers.find(layer=>layer.id===stack.active), newLayer = destination==='new';
+        if (!newLayer && !active?.visible)
+            throw Error(text('Show the active terrain layer first.','Muestra primero la capa activa.'));
+        const occupied = {name:'lightflow:occupied',states:{}};
+        const plan = brush.graph.plan(origin,({x,y,z})=>{
+            const staged=reserved?.get([x,y,z].join(','));
+            if(staged)return staged;
+            const owner = terrainLayerOwner(stack.layers,x,y,z), key = [x,y,z].join(',');
+            if (!owner) return terrainPositionData(stack,key)===undefined ? null : occupied;
+            const record = owner.runtime.byKey.getCoordinates(x,y,z,0);
+            if(!record || record.export===false)return occupied;
+            if(AIR_BLOCKS.has(record.mcstructure_block))return null;
+            return {name:record.mcstructure_block,states:cachedParsedBlockStates(record)};
+        },({x,y,z})=>{
+            if(reserved?.has([x,y,z].join(',')))return false;
+            const owner=terrainLayerOwner(stack.layers,x,y,z), key=[x,y,z].join(',');
+            if(terrainPositionData(stack,key)!==undefined || owner?.runtime.byKey.getCoordinates(x,y,z,1)
+                || owner?.runtime.byKey.getCoordinates(x,y,z,0)?.locked)return false;
+            return newLayer || (terrainMaskIncludes(active.mask,x,y,z)
+                && !active.runtime.byKey.getCoordinates(x,y,z,0));
+        },{seed:brush.seed??0,trace,biomeTags:brush.biomeTags});
+        if (!plan.success && !trace)
+            throw Error(text('This feature cannot be placed here. Check clearance and placement rules.',
+                'La feature no cabe aquí o no cumple sus reglas de colocación.'));
+        return plan;
+    }
+
+    function terrainOakBrushTarget(hit, owner) {
+        const brush = owner && terrainOakBrush.get(owner);
+        const origin=terrainFeatureBrushOrigin(hit);
+        if (!brush||!origin) return null;
+        const stack = ensureTerrainLayers(owner), runtime = ensureLogicalRuntime(owner);
+        const cache = brush.target;
+        const revision = stack?.editRevision, layers = stack?.layers;
+        const key = origin.join(',');
+        if (cache?.key===key && cache.runtime===runtime && cache.runtimeRevision===runtime?.revision
+            && cache.revision===revision && cache.layers===layers && cache.library===owner.mcstructure_feature_catalog_json) return cache;
+        const target = {key,origin,runtime,runtimeRevision:runtime?.revision,revision,layers,library:owner.mcstructure_feature_catalog_json};
+        try {
+            const settings=terrainFeatureBrushSettings.get(owner), radius=settings?.shape!=='point' ? Number(settings?.radius)||0 : 0;
+            const seed=settings?.seedMode==='random'?(Math.random()*0x100000000)|0:Number(settings?.seed)||0;
+            const destination='new';
+            if(radius){
+                Object.assign(target,{destination,count:settings.count,area:true,
+                    low:[origin[0]-radius,origin[1],origin[2]-radius],high:[origin[0]+radius+1,origin[1]+1,origin[2]+radius+1]});
+                return brush.target=target;
+            }
+            if(stack?.layers.some(layer=>layer.featureDraft?.identifier===brush.identifier
+                && (layer.featureDraft.sourceKind||'feature')===(brush.entry?.kind||'feature')
+                && layer.featureDraft.origin.join(',')===key))
+                throw Error(structurePackText('This feature is already here.','Esta feature ya está aquí.'));
+            const plan=planTerrainBrushPlacement(owner,{...brush,seed},origin,destination);
+            const low=origin.slice(), high=origin.map(n=>n+1);
+            for(const {position:{x,y,z}} of plan.cells){
+                low[0]=Math.min(low[0],x); low[1]=Math.min(low[1],y); low[2]=Math.min(low[2],z);
+                high[0]=Math.max(high[0],x+1); high[1]=Math.max(high[1],y+1); high[2]=Math.max(high[2],z+1);
+            }
+            Object.assign(target,{destination,seed,count:plan.cells.length,low,high});
+        } catch(error) {target.error=error.message;}
+        return brush.target = target;
+    }
+
+    function terrainOakBrushStatus(hit) {
+        const text=structurePackText, brush=terrainOakBrush.get(Project);
+        const target = terrainOakBrushTarget(hit,Project);
+        const label = brush?.title || structureToolLabel('feature_brush');
+        const state = target?.error || (target?.area
+            ? text(`Click to scatter · up to ${target.count} features`,`Clic para dispersar · hasta ${target.count} features`) : target?.count
+            ? text(`Click to place · ${target.count} blocks`,`Clic para colocar · ${target.count} bloques`)
+            : text('Aim at the top of a block','Apunta a la cara superior de un bloque'));
+        return [label,state,text('Esc to exit','Esc para salir')].join(' · ');
+    }
+
+    function updateTerrainOakBrushPreview() {
+        structureToolPreviewHelper.visible = false;
+        if (Dialog.open || Menu.open || terrainCameraOnlySuppressEditingHover() || optimizedPointerGesture?.moved) {
+            refreshStructureToolStatus(); return;
+        }
+        const target = terrainOakBrushTarget(structureToolHoverHit,Project);
+        if (target) {
+            const low = target.low || target.origin, high = target.high || target.origin.map(n=>n+1);
+            const color = target.error ? STRUCTURE_GIZMO_COLORS.erase : STRUCTURE_GIZMO_COLORS.place;
+            const min = low.map(n=>n*BLOCK_SIZE), max = high.map(n=>n*BLOCK_SIZE);
+            structureToolPreviewHelper.material?.color?.setHex?.(color);
+            setBoundsLineHelper(structureToolPreviewHelper,min,max);
+            structureToolPreviewHelper.visible = true;
+            structureToolPreviewHelper.updateMatrixWorld?.(true);
+        }
+        refreshStructureToolStatus();
+    }
+
+    function terrainFeatureBrushOrigin(hit){
+        if(hit?.record&&dominantGridNormal(hit.normal)?.[1]===1){
+            const [x,y,z]=getStructureGridPosition(hit.record);
+            return [x,y+1,z];
+        }
+        return hit?.groundPosition?.slice()||null;
+    }
+
+    function stampTerrainOak(hit, owner, brush=terrainOakBrush.get(owner)) {
+        const text = structurePackText, origin=terrainFeatureBrushOrigin(hit);
+        if (!brush || !origin || owner!==Project) return;
+        try {
+            ensureTerrainLayerEditIdle();
+            const api=getBedrockFeatureRuntimeModule(), settings=terrainFeatureBrushSettings.get(owner)||{shape:'point'};
+            const raw=String(settings.seed??'0').trim(), seed=settings.seedMode==='random'
+                ? (brush.target?.key===origin.join(',')?brush.target.seed:undefined)??((Math.random()*0x100000000)|0) : Number(raw);
+            if(settings.seedMode!=='random'&&(!/^[+-]?\d+$/.test(raw)||!Number.isInteger(seed)||seed<-0x80000000||seed>0x7fffffff))
+                throw Error(text('Enter a signed 32-bit seed.','Introduce una semilla entera de 32 bits.'));
+            const stack=ensureTerrainLayers(owner,true);
+            const limit=Math.min(settings.shape==='point'?1:Number(settings.count)||1,
+                128-stack.layers.filter(layer=>layer.featureDraft?.kind==='live_feature').length);
+            if(limit<=0)throw Error(text('Bake or remove a feature before adding more.','Hornea o elimina una feature antes de añadir más.'));
+            const offsets=api.terrainFeatureBrushOffsets({...settings,seed}), writes=new Map(), layers=[];
+            const sourceKind=brush.entry?.kind||'feature';
+            const placedOrigins=new Set(stack.layers.filter(layer=>layer.featureDraft?.identifier===brush.identifier
+                && (layer.featureDraft.sourceKind||'feature')===sourceKind).map(layer=>layer.featureDraft.origin.join(',')));
+            const rng=new api.DeterministicFallbackRandom(seed,{zeroIsDefault:false});
+            let reason='';
+            for(const [dx,dz] of offsets){
+                if(layers.length>=limit)break;
+                const x=origin[0]+dx,z=origin[2]+dz;
+                let y=origin[1];
+                if(dx||dz){
+                    let found=false;
+                    for(let level=y+10;level>=y-16;level--){
+                        const record=terrainLayerOwner(stack.layers,x,level,z)?.runtime.byKey.getCoordinates(x,level,z,0);
+                        if(record&&!AIR_BLOCKS.has(record.mcstructure_block)){y=level+1;found=true;break;}
+                    }
+                    if(!found)continue;
+                }
+                const anchor=[x,y,z], sampleSeed=settings.shape==='point'?seed:(rng.nextInt(0x100000000)|0);
+                if(placedOrigins.has(anchor.join(',')))continue;
+                try{
+                    const plan=planTerrainBrushPlacement(owner,{...brush,seed:sampleSeed},anchor,'new',false,writes);
+                    const keys=plan.cells.map(({position:{x,y,z}})=>[x,y,z].join(','));
+                    if(keys.some(key=>writes.has(key)))continue;
+                    plan.cells.forEach(({block},i)=>writes.set(keys[i],block));
+                    const featureDraft={kind:'live_feature',identifier:brush.identifier,origin:anchor,seed:sampleSeed,
+                        featureType:brush.entry?.type,
+                        ...(brush.entry?.kind==='feature_rule'?{sourceKind:'feature_rule'}:{}),
+                        ...(!brush.graph?{config:brush.config}:{})};
+                    layers.push({...createTerrainLayer(owner,brush.title),featureDraft});
+                }catch(error){reason=error.message;}
+            }
+            if(!layers.length)throw Error(reason||text('No valid placement in this area.','No hay colocaciones válidas en esta zona.'));
+            editTerrainLayerStack(text('Place feature','Colocar feature'),{content:layers.map(layer=>layer.id),dirty:[]},state=>{
+                state.layers=[...state.layers,...layers];
+                return state.active;
+            });
+            brush.target=null;
+            Blockbench.showQuickMessage(layers.length===1?text('Feature placed.','Feature colocada.')
+                :text(`${layers.length} features placed.`,`${layers.length} features colocadas.`),1500);
+        } catch (error) { Blockbench.showQuickMessage(error.message,3000); }
+        updateStructureToolPreview();
+    }
+
+    const terrainFeatureLibraryCache = new WeakMap();
+    const terrainFeatureAssets = new WeakMap();
+    const TERRAIN_FEATURE_LIBRARY_LIMIT = 8_000_000;
+    const TERRAIN_FEATURE_FILE_LIMIT = 256_000;
+    const TERRAIN_FEATURE_COUNT_LIMIT = 1600;
+    const TERRAIN_VANILLA_DEFAULTS = [
+        'oak_tree_feature','birch_tree_feature','spruce_tree_feature','savanna_tree_feature',
+        'jungle_tree_with_cocoa_feature','fallen_oak_tree_feature','diamond_ore_feature','fossil_feature',
+    ].map(id=>'minecraft:'+id);
+
+    function readTerrainFeatureLibrary(project) {
+        const raw = project.mcstructure_feature_catalog_json || '';
+        const cached = terrainFeatureLibraryCache.get(project);
+        if (cached?.raw === raw) return cached.entries;
+        const entries = [];
+        if (raw && raw.length <= TERRAIN_FEATURE_LIBRARY_LIMIT * 2) {
+            const stored = JSON.parse(raw);
+            const {readTerrainFeatureSource} = getBedrockFeatureRuntimeModule();
+            if (stored.version !== 1 || !Array.isArray(stored.files) || stored.files.length > TERRAIN_FEATURE_COUNT_LIMIT)
+                throw Error('Invalid Terrain Features library.');
+            for (const file of stored.files) {
+                const entry = readTerrainFeatureSource(file.source,{sourceName:file.name});
+                entries.push({...entry,relative:terrainFeatureArchivePath({...entry,relative:file.relative})});
+            }
+            if (Array.isArray(stored.structures) && stored.structures.length <= 64)
+                terrainFeatureAssets.set(entries,stored.structures.filter(asset=>asset && typeof asset.path==='string'
+                    && typeof asset.source==='string' && Array.isArray(asset.cells) && asset.cells.length<=16_000));
+        }
+        terrainFeatureLibraryCache.set(project,{raw,entries});
+        return entries;
+    }
+
+    function saveTerrainFeatureLibrary(project, files, structures = []) {
+        if (files.length > TERRAIN_FEATURE_COUNT_LIMIT || files.reduce((n,file)=>n+file.source.length,0) > TERRAIN_FEATURE_LIBRARY_LIMIT)
+            throw Error(structurePackText('The feature library is full. Export and remove entries first.','La biblioteca está llena. Exporta y retira entradas primero.'));
+        const raw = JSON.stringify({version:1,files:files.map(({source,filename,relative})=>({source,name:filename,relative})),
+            ...(structures.length?{structures}:{})});
+        if (raw.length > TERRAIN_FEATURE_LIBRARY_LIMIT * 2) throw Error('The encoded feature library is too large.');
+        project.mcstructure_feature_catalog_json = raw;
+        project.saved = false;
+        terrainFeatureAssets.set(files,structures);
+        terrainFeatureLibraryCache.set(project,{raw,entries:files});
+        syncLiveTerrainFeatureMarkers();
+        if(Project===project&&worldBrushPanelContext?.mode==='feature')showTerrainFeatureBrush(false);
+    }
+
+    function commitTerrainFeatureLibrary(project,files,structures){
+        ensureTerrainLayerEditIdle();
+        const aspects={[TERRAIN_FEATURE_LIBRARY_UNDO]:true};
+        Undo.initEdit(aspects);
+        try{
+            saveTerrainFeatureLibrary(project,files,structures);
+            Undo.finishEdit(structurePackText('Edit feature definition','Editar definición de feature'),aspects);
+        }catch(error){
+            Undo.cancelEdit(true);
+            throw error;
+        }
+    }
+
+    function createTerrainProjectFeatureResolver(entries,override=null) {
+        const templates=new Map(), fossils=[];
+        for(const {path,cells} of terrainFeatureAssets.get(entries)||[]){
+            if(/^structures\/fossils\/fossil_(?:skull|spine)_\d+\.nbt$/i.test(path)) fossils.push(cells);
+            else {
+                const name=path.replace(/^structures\//,'').replace(/\.mcstructure$/i,'');
+                const slash=name.indexOf('/');
+                templates.set(slash<0?'mystructure:'+name:name.slice(0,slash)+':'+name.slice(slash+1),cells);
+                templates.set(name,cells);
+            }
+        }
+        const sources=override ? [...entries.filter(entry=>entry.identifier!==override.identifier||entry.kind!==override.kind),override] : entries;
+        return getBedrockFeatureRuntimeModule().createTerrainPreviewResolver(sources,{templates,fossils});
+    }
+
+    function terrainFeatureRequiredStructures(entries) {
+        const paths=new Set();
+        for(const entry of entries){
+            if(entry.structureName && /^[a-z0-9_.-]+(?::[a-z0-9_./-]+)?$/i.test(entry.structureName)){
+                const name=entry.structureName.replace(':','/');
+                if(name.split('/').every(part=>part&&part!=='.'&&part!=='..')){
+                    paths.add('structures/'+name+'.mcstructure');
+                    if(name.startsWith('mystructure/'))paths.add('structures/'+name.slice(12)+'.mcstructure');
+                }
+            }
+            if(entry.type==='minecraft:fossil_feature')
+                for(const kind of ['skull','spine'])for(let i=1;i<=4;i++)paths.add('structures/fossils/fossil_'+kind+'_0'+i+'.nbt');
+        }
+        return paths;
+    }
+
+    async function parseTerrainFeatureAsset(path,content) {
+        const bytes=new Uint8Array(content.buffer||content,content.byteOffset||0,content.byteLength);
+        const options={sourceName:path,maxBlocks:16_000,maxVolume:16_000,maxDecompressedBytes:2_000_000};
+        const structure=/\.nbt$/i.test(path) ? await BedrockStructureParser.importJavaStructure(bytes,options)
+            : parseStructureWithPalette(bytes,options);
+        if(structure.size.x*structure.size.y*structure.size.z>16_000)throw Error('Feature structure exceeds 16,000 cells.');
+        const cells=[];
+        structure.forEachBlock(({position,block})=>{
+            if(block&&!AIR_BLOCKS.has(block.name))cells.push({position,block:{name:block.name,states:block.states}});
+        },{layers:[0]});
+        return {path,source:bytesToBase64(bytes),cells};
+    }
+
+    function terrainFeatureArchivePath(entry) {
+        const root = entry.kind === 'feature_rule' ? 'feature_rules' : 'features';
+        const path = String(entry.relative || '').split('/');
+        if (path[0]===root && path.length>1
+            && path.every(part=>/^[a-z0-9_.-]+$/i.test(part) && part!=='.' && part!=='..')
+            && path.at(-1)===entry.filename) return path.join('/');
+        return root+'/'+entry.filename;
+    }
+
+    function exportTerrainFeatureSource(entry) {
+        return Blockbench.export({
+            type:'Minecraft Bedrock feature JSON', extensions:['json'],
+            name:entry.filename.replace(/\.json$/i,''),
+            content:new TextEncoder().encode(entry.source).buffer, savetype:'binary',
+        });
+    }
+
+    function readTerrainBehaviorPack(directory) {
+        const path = require('node:path'), selected = path.resolve(directory);
+        const leaf=path.basename(selected).toLowerCase();
+        const base = leaf==='features'||leaf==='feature_rules' ? path.dirname(selected) : selected;
+        const fs = require('node:fs',{scope:base,optional:true,show_permission_dialog:true,
+            message:structurePackText('Read feature JSON and its referenced structures inside this pack.','Leer los JSON de features y sus estructuras referenciadas dentro de este pack.')});
+        if (!fs) throw Error(structurePackText('The pack folder was not opened.','No se pudo abrir la carpeta del behavior pack.'));
+        const files = [];
+        let visited = 0, total = 0;
+        const scan = (folder, relative, depth) => {
+            if (depth > 20) throw Error('Feature folder nesting limit exceeded.');
+            for (const item of fs.readdirSync(folder, {withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))) {
+                if (++visited>8000) throw Error('Too many feature folder entries.');
+                if (item.isSymbolicLink?.()) continue;
+                const full = path.join(folder,item.name), next = relative+'/'+item.name;
+                if (item.isDirectory()) scan(full,next,depth+1);
+                else if (item.isFile() && /\.json$/i.test(item.name)) {
+                    const size = fs.statSync(full).size;
+                    if (size > TERRAIN_FEATURE_FILE_LIMIT || (total+=size)>TERRAIN_FEATURE_LIBRARY_LIMIT || files.length>=TERRAIN_FEATURE_COUNT_LIMIT)
+                        throw Error('Feature pack exceeds import limits.');
+                    files.push({name:item.name,relative:next,content:fs.readFileSync(full)});
+                }
+            }
+        };
+        for (const item of fs.readdirSync(base,{withFileTypes:true})) {
+            if (item.isDirectory() && !item.isSymbolicLink?.() && ['features','feature_rules'].includes(item.name))
+                scan(path.join(base,item.name),item.name,0);
+        }
+        return {files,readAssets(paths){
+            const assets=[];
+            for(const relative of paths){
+                if(assets.length===64)break;
+                const parts=relative.split('/'), full=path.join(base,...parts);
+                let parent=base, valid=true;
+                for(const part of parts){
+                    parent=path.join(parent,part);
+                    try{if(fs.lstatSync(parent).isSymbolicLink()){valid=false;break;}}
+                    catch{valid=false;break;}
+                }
+                if(!valid)continue;
+                const stat=fs.statSync(full);
+                if(stat.isFile() && stat.size<=TERRAIN_FEATURE_FILE_LIMIT && (total+=stat.size)<=TERRAIN_FEATURE_LIBRARY_LIMIT)
+                    assets.push({path:relative,content:fs.readFileSync(full)});
+            }
+            return assets;
+        }};
+    }
+
+    async function readTerrainFeatureArchive(input) {
+        if (!input || input.byteLength > 12_000_000) throw Error('Feature archive exceeds the 12 MB limit.');
+        const zip = await JSZip.loadAsync(input);
+        const rows = Object.values(zip.files);
+        if (rows.length > 8000) throw Error('Too many archive entries.');
+        let total=0;
+        const candidates=[];
+        for (const file of rows) {
+            if (file.dir || !/\.json$/i.test(file.name)) continue;
+            const parts=file.name.split('/');
+            const index=parts.findIndex(part=>part==='features'||part==='feature_rules');
+            if (index<0 || index>1 || parts.length<=index+1) continue;
+            if ((file.unsafeOriginalName && file.unsafeOriginalName!==file.name)
+                || parts.some(part=>!part||part==='.'||part==='..'||/[<>:"\\|?*]/.test(part)))
+                throw Error('Unsafe feature path in archive.');
+            const size=file._data?.uncompressedSize;
+            if (!Number.isSafeInteger(size)||size<0||size>TERRAIN_FEATURE_FILE_LIMIT||(total+=size)>TERRAIN_FEATURE_LIBRARY_LIMIT
+                || candidates.length>=TERRAIN_FEATURE_COUNT_LIMIT) throw Error('Feature archive exceeds import limits.');
+            candidates.push({file,name:parts.at(-1),relative:parts.slice(index).join('/'),size});
+        }
+        const decode=(file,size)=>new Promise((resolve,reject)=>{
+                const output=new Uint8Array(size), stream=file.internalStream('uint8array');
+                let offset=0;
+                stream.on('data',chunk=>{
+                    if(offset+chunk.length>size){stream.pause();reject(Error('Feature archive entry exceeds its declared size.'));return;}
+                    output.set(chunk,offset);offset+=chunk.length;
+                }).on('error',reject).on('end',()=>{
+                    if(offset!==size)reject(Error('Feature archive entry size mismatch.'));
+                    else resolve(output);
+                }).resume();
+        });
+        const files=[];
+        for (const {file,name,relative,size} of candidates) files.push({name,relative,content:await decode(file,size)});
+        return {files,async readAssets(paths){
+            const assets=[];
+            for(const path of paths){
+                if(assets.length===64)break;
+                const file=zip.file(path)||rows.find(file=>file.name.split('/').slice(1).join('/')===path);
+                const size=file?._data?.uncompressedSize;
+                if(!file||file.dir||(file.unsafeOriginalName&&file.unsafeOriginalName!==file.name)
+                    || !Number.isSafeInteger(size)||size<=0||size>TERRAIN_FEATURE_FILE_LIMIT
+                    || (total+=size)>TERRAIN_FEATURE_LIBRARY_LIMIT)continue;
+                assets.push({path,content:await decode(file,size)});
+            }
+            return assets;
+        }};
+    }
+
+    const terrainFeatureCatalogAction = () => ({
+        name: structurePackText('Add Features…', 'Añadir features…'),
+        description: structurePackText('Browse or import Bedrock features and place them on the terrain.',
+            'Explora o importa features de Bedrock y colócalas en el terreno.'),
+        icon: 'library_books',
+        click: showTerrainFeatureCatalog,
+    });
+
+    function showTerrainFeatureCatalog(options = {}) {
+        if (!isStructureProject() || !isStructureModeSelected()) return;
+        closeTerrainEditorSession();
+        const project=Project, text=structurePackText, api=getBedrockFeatureRuntimeModule();
+        const forBrush=options?.forBrush===true;
+        let entries, dialog, closed=false, busy=false, view=options?.view==='library'?'library':'defaults', selected=null, rows=[], menu=null;
+        let resolverEntries, resolver;
+        try { entries=readTerrainFeatureLibrary(project); }
+        catch(error){showError('Terrain Features',error);return;}
+        const session={close(){
+            if(closed)return;
+            closed=true;
+            if(terrainEditorSession===session)terrainEditorSession=null;
+            Blockbench.removeListener('select_project',session.close);
+            menu?.hide?.();
+            dialog?.hide();
+        }};
+        const make=(tag,cls,content)=>{
+            const node=document.createElement(tag);
+            if(cls)node.className=cls;
+            if(content!==undefined)node.textContent=content;
+            return node;
+        };
+        const attachIcon=(node,icon)=>{
+            const glyph=Blockbench.getIconNode?.(icon);
+            if(glyph){glyph.setAttribute('aria-hidden','true');node.append(glyph);}
+        };
+        const root=make('div','lf-terrain-feature-catalog');
+        const style=make('style','',`
+.lf-feature-tools{margin-top:8px}
+.lf-feature-tools>.form_bar{min-width:0}
+.lf-feature-tools>.form_bar_import_files{width:max-content!important}.lf-feature-tools>.form_bar_feature_query{min-width:0!important}
+.lf-terrain-feature-catalog{min-width:0;margin-top:12px}
+.lf-feature-body{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,1fr);gap:12px}
+.lf-feature-results,.lf-feature-detail{min-width:0}
+.lf-feature-caption{margin:0 0 4px;color:var(--color-subtle_text);font-size:12px}
+.lf-feature-list{max-height:clamp(152px,38vh,244px);overflow:auto;overscroll-behavior:contain;background:var(--color-back);border-radius:8px;padding:4px}
+.lf-feature-list:focus-visible{outline:2px solid var(--color-accent);outline-offset:-2px}
+.lf-terrain-feature-catalog .lf-feature-row{display:grid;align-items:center;box-sizing:border-box;width:100%;height:auto;min-height:36px;margin:0;padding:8px 12px;text-align:left;border:0;border-radius:4px;background:none;box-shadow:none;color:var(--color-text);line-height:1.3}
+.lf-terrain-feature-catalog .lf-feature-row:hover{background:var(--color-hover)}
+.lf-terrain-feature-catalog .lf-feature-row[aria-selected=true]{background:var(--color-selected)}
+.lf-feature-primary .material-icons{font-size:17px;width:18px;flex:0 0 18px}
+.lf-feature-row>span{min-width:0;display:grid;gap:3px}
+.lf-terrain-feature-catalog .lf-feature-row:has(> i){grid-template-columns:19px minmax(0,1fr);gap:8px}
+.lf-terrain-feature-catalog .lf-feature-row > i{font-size:17px}
+.lf-feature-name,.lf-feature-sub{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lf-feature-sub{font-size:11px;color:var(--color-subtle_text)}
+.lf-feature-detail{border-left:1px solid var(--color-border);padding-left:12px;display:grid;align-content:start;gap:8px}
+.lf-feature-primary[hidden]{display:none}
+.lf-feature-copy{display:grid;gap:4px;line-height:1.35}.lf-feature-heading{margin:0;font-size:14px;font-weight:600;overflow-wrap:anywhere}
+.lf-feature-kicker,.lf-feature-id,.lf-feature-status{font-size:12px;color:var(--color-subtle_text);overflow-wrap:anywhere}
+.lf-feature-id{font-family:var(--font-code)}
+.lf-feature-note,.lf-feature-empty{font-size:12px;margin:4px 0 0;overflow-wrap:anywhere}
+.lf-feature-order{min-width:0;max-height:145px;overflow:auto;overflow-wrap:anywhere;font-size:12px}
+.lf-feature-order summary{cursor:pointer;position:sticky;top:0;background:var(--color-dialog);padding:3px 0}
+.lf-feature-order ol{padding-inline-start:18px;margin:4px 0}
+.lf-feature-order li{margin-block:3px}
+.lf-feature-empty{padding:6px 8px;color:var(--color-subtle_text)}
+.lf-feature-primary{justify-self:start;min-height:28px;display:inline-flex;align-items:center;gap:6px;white-space:normal;text-align:left}
+.lf-feature-status:not(:empty){margin-top:8px}
+@media(max-width:510px){
+ .lf-feature-body{grid-template-columns:minmax(0,1fr);gap:8px}
+ .lf-feature-list{max-height:156px}
+ .lf-feature-detail{border-left:0;border-top:1px solid var(--color-border);padding:8px 0 0}
+
+}
+`);
+        const tabOptions={
+            defaults:{name:text('Vanilla','Vanilla'),icon:'park'},
+            placeable:{name:text('Placeable','Colocables'),icon:'place'},
+            library:{name:text('Library','Biblioteca'),icon:'library_books'},
+            passes:{name:text('Passes','Pasadas'),icon:'format_list_numbered'},
+            types:{name:text('Bedrock types','Tipos Bedrock'),icon:'category'},
+        };
+        let query, tabs;
+        const count=make('p','lf-feature-caption lf-feature-count'), list=make('div','lf-feature-list');
+        list.dataset.lightflowFeatureList='true';list.setAttribute('role','listbox');list.tabIndex=0;
+        list.setAttribute('aria-label',text('Features','Features disponibles'));
+        const results=make('div','lf-feature-results');results.append(count,list);
+        const body=make('div','lf-feature-body'), detail=make('section','lf-feature-detail');
+        detail.setAttribute('aria-label',text('Selected feature','Feature seleccionada'));
+        const kicker=make('div','lf-feature-kicker'), title=make('h3','lf-feature-heading'),
+            identifier=make('div','lf-feature-id'), note=make('p','lf-feature-note');
+        const primary=make('button','lf-feature-primary');primary.type='button';primary.dataset.featureAction='primary';
+        primary.addEventListener('click',()=>perform(selected));
+        const copy=make('div','lf-feature-copy');copy.append(title,identifier,kicker,note);
+        const order=make('details','lf-feature-order');
+        const orderLabel=make('summary','',text('Execution order','Orden de ejecución'));
+        const orderTree=make('div');
+        order.append(orderLabel,orderTree);
+        detail.append(copy,primary,order);
+        body.append(results,detail);
+        const status=make('div','lf-feature-status');status.setAttribute('role','status');
+        const categories={
+            composition:text('Composition','Composición'),terrain:text('Terrain','Terreno'),vegetation:text('Vegetation','Vegetación'),
+            placement:text('Placement','Colocación'),structure:text('Structures','Estructuras'),rules:text('Rules','Reglas'),other:text('Other','Otros'),
+        };
+        const nickname=id=>String(id||'').split(':').at(-1).replace(/_feature$/,'').replace(/[_/.-]+/g,' ').replace(/^\p{L}/u,s=>s.toUpperCase());
+        const canUse=()=>!closed&&Project===project;
+        const message=s=>{if(canUse())status.textContent=s;};
+        const exportOne=entry=>{if(canUse()&&entry)exportTerrainFeatureSource(entry);};
+        const graphFor=entry=>{
+            if (!entry) return null;
+            if (entries!==resolverEntries) {
+                resolverEntries=entries;
+                resolver=createTerrainProjectFeatureResolver(entries);
+            }
+            return resolver.resolve(entry.identifier,entry.kind);
+        };
+        const graphMessage=graph=>({
+            missing:text('Import the missing dependency: ','Importa la dependencia que falta: '),
+            cycle:text('Circular reference: ','Referencia circular: '),
+            duplicate:text('Conflicting files for: ','Hay archivos en conflicto para: '),
+            limit:text('Too large for this brush: ','Excede el límite del pincel: '),
+            unsupported:text('Preview unavailable for type in: ','Vista previa no disponible para el tipo de: '),
+            structure:text('Import the pack with the structures required by: ','Importa el pack con las estructuras que requiere: '),
+            invalid:text('Invalid placement definition: ','Definición de colocación inválida: '),
+        }[graph.reason] || '')+graph.id;
+        function perform(row){
+            if(row?.key==='vanilla-import'){void importSamples();return;}
+            if(busy||!canUse()||!row?.entry)return;
+            const {entry}=row;
+            const graph=graphFor(entry);
+            if(!entry.oak&&!graph?.plan){if(!forBrush)exportOne(entry);return;}
+            session.close();
+            activateTerrainFeatureBrush(entry);
+        }
+        function renderOrder(graph){
+            order.hidden=!graph;
+            orderTree.replaceChildren();
+            if(!graph)return;
+            function render(nodes){
+                const list=make('ol');
+                for(const node of nodes){
+                    const {type,pass,issue,weight,shared,children}=node;
+                    const semantics=type==='minecraft:sequence_feature'?text('ordered sequence','secuencia ordenada')
+                        :type==='minecraft:aggregate_feature'?text('shared origin · Bedrock order unspecified','origen compartido · orden de Bedrock sin garantía')
+                        :type==='minecraft:weighted_random_feature'?text('chooses one','elige una')
+                        :type==='minecraft:scatter_feature'?text('repeats placement','repite colocación'):'';
+                    const item=make('li','', [node.id||'?',pass,semantics,
+                        node.earlyOut&&node.earlyOut!=='none'?node.earlyOut:'',
+                        node.order?text('axes ','ejes ')+node.order:'',
+                        node.iterations!=null&&typeof node.iterations!=='object'?String(node.iterations).slice(0,160)+' ×':'',
+                        weight!=null?text('weight ','peso ')+weight:'',
+                        shared?text('shown above','mostrada arriba'):'',
+                        node.optional?text('optional decoration','decoración opcional'):'',
+                        issue?graphMessage({reason:issue,id:''}).trim():''].filter(Boolean).join(' · '));
+                    if(children?.length)item.append(render(children));
+                    list.append(item);
+                }
+                return list;
+            }
+            orderTree.append(render([graph.tree]));
+            if(graph.tree.biomeFilter){
+                const filter=make('details');
+                filter.append(make('summary','',text('Biome filter','Filtro de bioma')),
+                    make('div','',JSON.stringify(graph.tree.biomeFilter).slice(0,4000)));
+                orderTree.append(filter);
+            }
+        }
+        function updateDetail(){
+            const entry=selected?.entry, type=selected?.type, item=entry||type;
+            const graph=graphFor(entry);
+            renderOrder(graph);
+            const load=selected?.key==='vanilla-import';
+            const category=entry?.oak?categories.vegetation:categories[item?.category]||categories.other;
+            kicker.textContent=item
+                ? category+' · '+(entry?.oak||graph?.plan?text('Placeable','Colocable'):entry?text('Original JSON','JSON original'):text('Reference','Referencia'))
+                : '';
+            title.textContent=selected?.label||text('No matches','Sin resultados');
+            identifier.textContent=entry?.identifier||type?.type||'';
+            note.textContent=load?text('Load the vanilla defaults and rules from a local Bedrock sample pack.','Carga los defaults vanilla y sus reglas desde un pack local de Bedrock.')
+                : forBrush&&(entry?.oak||graph?.plan) ? text('Choose this feature, then click a block face.','Selecciona esta feature y haz clic en la cara superior de un bloque.')
+                : entry?.oak ? text('Adjust the shape or generate it on a terrain layer.','Ajusta la forma o genéralo en una capa de terreno.')
+                : graph?.plan && entry?.kind==='feature_rule' ? text('Manual placement runs distribution without biome filtering.','La colocación manual ejecuta la distribución sin filtrar por bioma.')
+                : graph?.plan && graph.approximate ? text('Deterministic Terrain preview of the Bedrock feature.','Vista previa determinista de la feature en Terrain.')
+                : graph?.plan ? text('Position it on the terrain before placing.','Ajusta su posición en el terreno antes de colocarla.')
+                : graph ? graphMessage(graph)
+                : entry ? entry.placesFeature ? text('Points to ','Apunta a ')+entry.placesFeature : text('Can be exported unchanged. No terrain placement.','Se exporta intacto. No se puede colocar.')
+                : type ? text('Import a JSON to add this type to your library.','Importa un JSON para añadir este tipo a la biblioteca.')
+                : text('Try another name or import a file.','Prueba otro nombre o importa un archivo.');
+            primary.hidden=!load&&(!entry||(forBrush&&!entry.oak&&!graph?.plan));
+            primary.disabled=busy||(!entry&&!load);
+            primary.replaceChildren();
+            if(load){
+                attachIcon(primary,'folder_open');
+                primary.append(make('span','',text('Load vanilla samples','Cargar samples vanilla')));
+            }else if(entry){
+                attachIcon(primary,entry.oak||graph?.plan?'forest':'save_alt');
+                primary.append(make('span','',entry.oak||graph?.plan?text('Place Feature','Colocar feature'):text('Export original','Exportar original')));
+            }
+        }
+        function selectRow(index,scroll=false){
+            selected=rows[index]||null;
+            [...list.children].forEach((node,i)=>{if(node.getAttribute('role')==='option')node.setAttribute('aria-selected',String(i===index));});
+            const row=list.children[index];
+            if(row){list.setAttribute('aria-activedescendant',row.id);if(scroll)row.scrollIntoView({block:'nearest'});}
+            else list.removeAttribute('aria-activedescendant');
+            updateDetail();
+        }
+        const plain=s=>String(s||'').normalize('NFD').replace(/\p{Diacritic}/gu,'').toLowerCase();
+        function refresh(){
+            const words=plain(query.value).trim().split(/\s+/);
+            const matches=fields=>words.every(word=>fields.some(field=>plain(field).includes(word)));
+            const previous=selected?.key;
+            const passRank=entry=>{
+                const i=api.TERRAIN_FEATURE_PASSES.indexOf(entry.placementPass);
+                return i<0?Infinity:i;
+            };
+            const defaults=TERRAIN_VANILLA_DEFAULTS.map(id=>entries.find(entry=>entry.identifier===id&&entry.kind==='feature')).filter(Boolean);
+            const visible=view==='defaults'?defaults:view==='passes'
+                ? entries.filter(entry=>entry.kind==='feature_rule').sort((a,b)=>passRank(a)-passRank(b)
+                    || String(a.placementPass).localeCompare(String(b.placementPass)) || a.identifier.localeCompare(b.identifier))
+                : view==='placeable'?entries.filter(entry=>entry.oak || graphFor(entry)?.plan):entries;
+            rows=view==='types' ? api.terrainFeatureTypeCatalog().filter(type=>matches([type.type,categories[type.category]]))
+                .map(type=>({key:type.type,type,label:nickname(type.type)}))
+                : visible.filter(entry=>matches([entry.title,entry.identifier,entry.filename,entry.type,entry.placementPass,categories[entry.category],entry.kind==='feature_rule'?text('rule','regla'):'']))
+                    .map(entry=>({key:entry,entry,label:entry.title||nickname(entry.identifier)}));
+            if(view==='defaults'&&!defaults.length&&!query.value.trim()&&typeof Blockbench.pickDirectory==='function')
+                rows.push({key:'vanilla-import',label:text('Bedrock samples','Samples de Bedrock')});
+
+            count.textContent=view==='passes'?text('Order within a pass is unspecified.','El orden dentro de una pasada no está garantizado.')
+                :text(`${rows.length} results`,`${rows.length} resultados`);
+            const fragment=document.createDocumentFragment();
+            rows.forEach((row,index)=>{
+                const node=make('button','lf-feature-row');node.type='button';node.tabIndex=-1;node.id='lf-feature-result-'+index;
+                node.dataset.identifier=row.entry?.identifier||row.type?.type||row.key;node.setAttribute('role','option');
+                const names=make('span');names.append(make('span','lf-feature-name',row.label));
+                if(row.entry){
+                    const icon=Blockbench.getIconNode(terrainFeatureAppearance(row.entry).icon);
+                    icon.setAttribute('aria-hidden','true');icon.style.color=terrainFeatureTint(row.entry);node.append(icon);
+                }
+                if(row.entry||row.type){
+                    const id=row.entry?.identifier||row.type.type, sub=make('span','lf-feature-sub',view==='passes'
+                        ? (row.entry.placementPass||text('Pass unspecified','Pasada sin definir'))+' · '+id:id);
+                    sub.title=id;
+                    names.append(sub);
+                }
+                node.append(names);
+                node.addEventListener('click',()=>{selectRow(index);list.focus({preventScroll:true});});
+                node.addEventListener('dblclick',()=>{if(row.entry?.oak||graphFor(row.entry)?.plan)perform(row);});
+                fragment.append(node);
+            });
+            if(!rows.length)fragment.append(make('p','lf-feature-empty',view==='library'&&!entries.length?text('Imported files will appear here.','Los archivos importados aparecen aquí.'):text('No features match that search.','No hay coincidencias con esa búsqueda.')));
+            list.replaceChildren(fragment);
+            const index=rows.findIndex(row=>row.key===previous);
+            selectRow(index<0?(rows.length?0:-1):index,index>=0);
+        }
+        list.addEventListener('keydown',event=>{
+            const i=rows.indexOf(selected);
+            if(event.key==='Enter'&&selected){event.preventDefault();event.stopPropagation();perform(selected);return;}
+            const next={ArrowDown:i+1,ArrowUp:i-1,Home:0,End:rows.length-1}[event.key];
+            if(next===undefined||!rows.length)return;
+            event.preventDefault();event.stopPropagation();
+            selectRow(Math.max(0,Math.min(rows.length-1,next)),true);
+        });
+
+
+        const add=async(files,{readAssets,tab='library'}={})=>{
+            if(!canUse()||!files?.length)return;
+            if(files.length>TERRAIN_FEATURE_COUNT_LIMIT){message(text('Too many feature files.','Demasiados archivos de features.'));return;}
+            const rejected=[], next=entries.slice(), dedup=new Set(entries.map(file=>JSON.stringify([file.filename,file.relative,file.source])));
+            for(const file of files){
+                try{
+                    const source=api.readTerrainFeatureSource(file.content,{sourceName:file.name});
+                    const entry={...source,relative:terrainFeatureArchivePath({...source,relative:file.relative})};
+                    const key=JSON.stringify([entry.filename,entry.relative,entry.source]);
+                    if(!dedup.has(key)){next.push(entry);dedup.add(key);}
+                }catch(error){rejected.push((file.name||'JSON')+': '+error.message);}
+            }
+            try{
+                const added=next.length-entries.length;
+                const previousAssets=terrainFeatureAssets.get(entries)||[], assets=new Map(previousAssets.map(asset=>[asset.path,asset]));
+                if(readAssets){
+                    const planned=await readAssets(terrainFeatureRequiredStructures(next));
+                    for(const {path,content} of planned){
+                        try{
+                            if(assets.size>=64&&!assets.has(path))throw Error('Feature library has 64 structures.');
+                            assets.set(path,await parseTerrainFeatureAsset(path,content));
+                        }catch(error){rejected.push(path+': '+error.message);}
+                    }
+                }
+                if(!canUse())return;
+                if(added||readAssets&&assets.size){saveTerrainFeatureLibrary(project,next,[...assets.values()]);entries=next;}
+                selected=added&&tab==='library'?{key:next.at(-1)}:null;
+                view=tab;tabs.setValue(view);dialog.form.form_data.feature_query.setValue('');refresh();
+                message(rejected.length?text(`${added} imported · ${rejected.length} skipped. `,`${added} importadas · ${rejected.length} omitidas. `)+rejected[0]
+                    : text(`${added} new files · ${entries.length} in library`,`${added} archivos nuevos · ${entries.length} en biblioteca`));
+            }catch(error){message(error.message);}
+        };
+        const importJson=()=>Blockbench.import({type:'Minecraft Bedrock feature JSON',extensions:['json'],multiple:true,readtype:'buffer'},
+            files=>{if(!busy)void add(files);});
+        const importArchive=()=>Blockbench.import({type:'Bedrock behavior pack / features ZIP',extensions:['zip','mcpack'],readtype:'buffer',multiple:false},async files=>{
+            if(!files?.[0]||busy||!canUse())return;
+            busy=true;updateDetail();message(text('Reading archive…','Leyendo archivo…'));
+            try{
+                const decoded=await readTerrainFeatureArchive(files[0].content);
+                if(!decoded.files.length)throw Error(text('No feature JSON found.','No encontré JSON de features.'));
+                await add(decoded.files,decoded);
+            }catch(error){message(error.message);}
+            finally{busy=false;if(canUse())updateDetail();}
+        });
+        const importFolder=async(samples=false)=>{
+            if(busy||!canUse())return;
+            busy=true;updateDetail();
+            try{
+                const home=samples&&(window.SystemInfo?.home_directory
+                    || require('node:os',{optional:true,show_permission_dialog:false})?.homedir?.());
+                const samplePath=home ? require('node:path').join(home,'Minecraft','Samples',
+                    'bedrock-samples-v1.26.50.4-full','behavior_pack') : undefined;
+                const folder=Blockbench.pickDirectory({
+                    title:text('Choose a behavior pack or features folder','Elige un behavior pack o la carpeta features'),
+                    startpath:samplePath,
+                });
+                if(!folder)return;
+                const pack=readTerrainBehaviorPack(folder);
+                if(!pack.files.length)throw Error(text('No features or feature_rules found.','No encontré JSON en features ni feature_rules.'));
+                await add(pack.files,{...pack,tab:samples?'defaults':'library'});
+            }catch(error){message(error.message);}
+            finally{busy=false;if(canUse())updateDetail();}
+        };
+        const importSamples=()=>importFolder(true);
+        const exportAll=async()=>{
+            if(!entries.length||busy||!canUse())return;
+            busy=true;updateDetail();
+            try{
+                const zip=new JSZip(),seen=new Set();
+                for(const entry of entries){
+                    const path=terrainFeatureArchivePath(entry),folded=path.toLowerCase();
+                    if(seen.has(folded))throw Error(text('Two entries share a path. Export them individually: ','Dos entradas comparten ruta. Expórtalas por separado: ')+path);
+                    seen.add(folded);zip.file(path,new TextEncoder().encode(entry.source));
+                }
+                for(const asset of terrainFeatureAssets.get(entries)||[]){
+                    if(/^structures\/[\w./-]+\.(?:nbt|mcstructure)$/i.test(asset.path)
+                        && asset.path.split('/').every(part=>part&&part!=='.'&&part!=='..'))
+                        zip.file(asset.path,new Uint8Array(base64ToArrayBuffer(asset.source)));
+                }
+                const content=await zip.generateAsync({type:'arraybuffer',compression:'DEFLATE'});
+                if(canUse())Blockbench.export({type:'Bedrock feature files',extensions:['zip'],name:'terrain-features',content,savetype:'binary'});
+            }catch(error){message(error.message);}
+            finally{busy=false;if(canUse())updateDetail();}
+        };
+        const remove=entry=>{
+            if(!entry||entry.preset||busy||!canUse())return;
+            try{
+                const next=entries.filter(item=>item!==entry), paths=terrainFeatureRequiredStructures(next);
+                saveTerrainFeatureLibrary(project,next,(terrainFeatureAssets.get(entries)||[]).filter(asset=>paths.has(asset.path)));
+                entries=next;refresh();
+            }
+            catch(error){message(error.message);}
+        };
+        const openMenu=(event,items)=>{
+            if(busy||!canUse())return;
+            menu?.hide?.();
+            menu=new Menu(items);
+            menu.open(event.currentTarget);
+        };
+        const openImport=event=>openMenu(event,[
+            {name:text('JSON files','Archivos JSON'),icon:'description',click:importJson},
+            {name:'ZIP / MCPACK',icon:'folder_zip',click:importArchive},
+            ...(typeof require==='function'&&typeof Blockbench.pickDirectory==='function'
+                ?[{name:text('Behavior pack or features folder','Carpeta de behavior pack o features'),icon:'folder_open',click:()=>importFolder()},
+                    {name:text('Load vanilla samples','Cargar samples vanilla'),icon:'park',click:importSamples}]:[]),
+        ]);
+        const openMore=event=>{
+            const entry=selected?.entry;
+            openMenu(event,[
+                {name:text('Edit definition…','Editar definición…'),icon:'code',condition:()=>!!entry,
+                    click:()=>{session.close();openTerrainFeatureDefinition(entry);}},
+                {name:text('Configure placement…','Configurar colocación…'),icon:'tune',condition:()=>!!entry&&(entry.oak||graphFor(entry)?.plan),
+                    click:()=>{const graph=entry.oak?null:graphFor(entry);session.close();openTerrainFeaturePlacement(entry,graph);}},
+                {name:text('Export original JSON','Exportar JSON original'),icon:'save_alt',condition:()=>!!entry,click:()=>exportOne(entry)},
+                {name:text('Export library ZIP','Exportar biblioteca en ZIP'),icon:'inventory_2',condition:()=>entries.length>0,click:exportAll},
+                {name:text('Remove from library','Retirar de biblioteca'),icon:'remove_circle_outline',condition:()=>!!entry&&!entry.preset,click:()=>remove(entry)},
+            ]);
+        };
+        root.append(style,body,status);
+        const ui=window.LightManagerUI;
+        const action=(options)=>({type:'action_button',semantic_button:true,background:'var(--color-button)',button_size:'32px',...options});
+        dialog=createStructureDialog({
+            id:'bedrock_structure_feature_catalog',title:forBrush?text('Choose brush feature','Elegir feature del pincel'):text('Terrain Features','Features de terreno'),
+            width:Math.min(580,innerWidth-48),buttons:['dialog.close'],
+            form:{
+                feature_view:ui.formDesign.tabs({value:view,options:tabOptions}),
+                feature_query:ui.formDesign.search({value:'',query_only:true,placeholder:text('Search features','Buscar features'),
+                    onSubmit:()=>{if(rows.length)list.focus();}}),
+                import_files:action({text:text('Import','Importar'),icon:'file_download',click:openImport}),
+                library_actions:action({description:text('Library actions','Acciones de biblioteca'),icon:'more_horiz',click:openMore}),
+            },
+            onFormChange(result){
+                if(!query||!canUse())return;
+                if(result.feature_view!==view){view=result.feature_view;selected=null;}
+                refresh();
+            },
+            onCancel(){session.close();return false;},
+            onConfirm(){session.close();return false;},
+        });
+        terrainEditorSession=session;
+        Blockbench.on('select_project',session.close);
+        dialog.show();
+        const fields=dialog.form.form_data;
+        tabs=fields.feature_view;
+        query=fields.feature_query.input;
+        query.dataset.featureSearch='true';
+        for(const [key,node] of Object.entries(tabs.button_nodes)){
+            node.dataset.featureView=key;node.dataset.featureAction='view-'+key;
+        }
+        for(const [key,field] of [['import','import_files'],['more','library_actions']]){
+            fields[field].node.dataset.featureAction=key;
+            fields[field].node.setAttribute('aria-haspopup','menu');
+        }
+        ui.applyFormGroups(dialog.form,[{elements:['feature_query','import_files','library_actions'],gap:'8px',class_name:'lf-feature-tools',
+            flex:{feature_query:'1 1 0',import_files:'0 0 auto',library_actions:'0 0 auto'},
+            aria_label:text('Search and library actions','Búsqueda y acciones de biblioteca')}]);
+        dialog.form.node.append(root);
+        query.addEventListener('keydown',event=>{
+            if(event.key==='ArrowDown'&&rows.length){event.preventDefault();event.stopPropagation();list.focus();}
+        });
+        refresh();query.focus();
+    }
+
+
+
+    const liveTerrainFeatureMarkers=new Map();
+    const liveTerrainFeatureResolvers=new WeakMap();
+
+    function terrainFeatureFromViewport(canvas,x,y,hit){
+        const view=Preview.all.find(item=>item.canvas===canvas);
+        if(!view||!liveTerrainFeatureMarkers.size)return null;
+        const rect=canvas.getBoundingClientRect();
+        if(!rect.width||!rect.height)return null;
+        const ray=new THREE.Raycaster();
+        ray.setFromCamera(new THREE.Vector2((x-rect.left)*2/rect.width-1,1-(y-rect.top)*2/rect.height),view.camera);
+        let nearest=hit?.point?ray.ray.origin.distanceTo(hit.point):Infinity, id=null;
+        const root = optimizedPreview?.root || Canvas.scene;
+        root.updateWorldMatrix(true, false);
+        const bounds = new THREE.Box3(), point = new THREE.Vector3();
+        for (const [layerId, marker] of liveTerrainFeatureMarkers) {
+            if (marker.project !== Project || !marker.shown || !marker.bounds || terrainFeaturePlacement?.layerId === layerId) continue;
+            bounds.copy(marker.bounds).applyMatrix4(root.matrixWorld);
+            if (!ray.ray.intersectBox(bounds, point)) continue;
+            const distance=ray.ray.origin.distanceTo(point);
+            if(distance<nearest){id=layerId;nearest=distance;}
+        }
+        return id?ensureTerrainLayers(Project)?.layers.find(layer=>layer.id===id)||null:null;
+    }
+
+    function resolveLiveTerrainFeature(project,draft){
+        const entries=readTerrainFeatureLibrary(project);
+        if(typeof draft.source==='string'){
+            const entry=getBedrockFeatureRuntimeModule().readTerrainFeatureSource(draft.source);
+            const graph=createTerrainProjectFeatureResolver(entries,entry).resolve(entry.identifier,entry.kind);
+            if(!graph.plan)throw Error(structurePackText('Feature or dependency unavailable: ','Feature o dependencia no disponible: ')+(graph.id||entry.identifier));
+            return {entry,graph};
+        }
+        let cache=liveTerrainFeatureResolvers.get(project);
+        if(cache?.entries!==entries){
+            cache={entries,resolver:createTerrainProjectFeatureResolver(entries)};
+            liveTerrainFeatureResolvers.set(project,cache);
+        }
+        const sourceKind=draft.sourceKind==='feature_rule'?'feature_rule':'feature';
+        const entry=entries.find(item=>item.identifier===draft.identifier&&item.kind===sourceKind);
+        if(draft.config)return {entry,graph:null};
+        const graph=cache.resolver.resolve(draft.identifier,sourceKind);
+        if(!graph.plan)throw Error(structurePackText('Feature or dependency unavailable: ','Feature o dependencia no disponible: ')+(graph.id||draft.identifier));
+        return {entry,graph};
+    }
+
+    function terrainFeatureBounds(cells,anchor){
+        const low=anchor.slice(),high=anchor.map(n=>n+1);
+        for(const {position:p} of cells)for(const [i,n] of [p.x,p.y,p.z].entries()){
+            low[i]=Math.min(low[i],n);high[i]=Math.max(high[i],n+1);
+        }
+        return {low,high};
+    }
+
+    function positionFeatureBox(box,{low,high}){
+        box.position.fromArray(low.map((n,i)=>(n+high[i])*.5*BLOCK_SIZE));
+        box.scale.fromArray(low.map((n,i)=>(high[i]-n)*BLOCK_SIZE));
+        box.updateMatrixWorld(true);
+    }
+
+
+    function disposeLiveFeatureMeshes(meshes){
+        for(const mesh of meshes||[]){
+            unregisterGeometryFlipbookTargets(mesh);
+            restoreLightflowChunkMaterial(mesh);
+            mesh.removeFromParent();
+            mesh.geometry.dispose();
+        }
+    }
+
+    function buildLiveFeatureMeshes(cells,key,root){
+        if(!cells?.length)return [];
+        const records=[],recordMap=new Map(),prototypes=new Map(),connected=[];
+        recordMap.bedrockPackedSpatialKeys=true;
+        for(const {position:{x,y,z},block} of cells){
+            if(AIR_BLOCKS.has(block.name))continue;
+            const element={mcstructure_block:block.name,mcstructure_states_json:JSON.stringify(block.states||{}),mcstructure_grid_position:[x,y,z]};
+            const record={element,block:block.name,layer:0,position:element.mcstructure_grid_position,shapeOverride:'auto'};
+            if(prepareOptimizedRecordPrototype(record,prototypes))connected.push(record);
+            records.push(record);spatialRecordSet(recordMap,record);
+        }
+        // Look up adjacent baked blocks without cloning or mutating the world's index.
+        const physical=optimizedPreview?.recordMap;
+        const neighborhood={bedrockPackedSpatialKeys:true,bedrockPositionData:physical?.bedrockPositionData,
+            getCoordinates:(x,y,z,layer)=>spatialRecordGet(recordMap,x,y,z,layer)||spatialRecordGet(physical,x,y,z,layer)};
+        for(const record of connected)prepareConnectedOptimizedRecord(record,neighborhood);
+        resolveBakedLeafModes(records,neighborhood);
+        const chunkSize=Math.max(4,Math.min(64,Math.round(Number(Project.mcstructure_chunk_size)||16)));
+        const groups=new Map();
+        for(const record of records){
+            if(optimizedRecordIsBuried(record,neighborhood))continue;
+            record.renderLayer=classifyBakedRenderLayer(record);
+            const kind=chunkKey(record.position,0,chunkSize,terrainRecordChunkLayer(record));
+            if(!groups.has(kind))groups.set(kind,[]);
+            groups.get(kind).push(record);
+        }
+        const meshes=[];
+        for(const [kind,group] of groups){
+            const mesh=buildOptimizedChunk(group,neighborhood,`live-feature:${key}:${kind}`,
+                getBlockFallbackMaterial(),blockRenderStats(),{surfaceOnly:true,origin:terrainChunkOrigin(kind,chunkSize)});
+            if(!mesh)continue;
+            mesh.name='Terrain Feature Blocks';
+            mesh.userData.bedrockRenderLayer=group[0].renderLayer;
+            mesh.userData.bedrockLiveFeature=true;
+            mesh.raycast=()=>{}; // the feature outline is the only selectable object
+            root.add(mesh);meshes.push(mesh);
+            applyTerrainNativePreviewMode(mesh,terrainNativePreviewMaterial(Project.view_mode));
+            try{
+                const engine=getShaderArchitectEngine();
+                if(engine&&isShaderArchitectRenderMode(engine))applyLightflowChunkMaterial(mesh,engine);
+            }catch(error){warnOnce('live feature material',error);}
+        }
+        return meshes;
+    }
+
+    function collectSavedLiveFeatureMeshes(){
+        const result=[];
+        for(const marker of liveTerrainFeatureMarkers.values())if(marker.project===Project)result.push(...(marker.meshes||[]));
+        return result;
+    }
+
+    function collectLiveFeatureBridgeMeshes(){
+        const result=collectSavedLiveFeatureMeshes();
+        if(terrainFeaturePlacement?.project===Project)result.push(...terrainFeaturePlacement.meshes);
+        return result;
+    }
+
+
+    function disposeTerrainFeatureMarker(id){
+        const marker=liveTerrainFeatureMarkers.get(id);
+        if(!marker)return;
+        disposeLiveFeatureMeshes(marker.meshes);
+        liveTerrainFeatureMarkers.delete(id);
+    }
+
+    function syncLiveTerrainFeatureMarkers(){
+        const project=isStructureModeSelected()&&isStructureProject()?Project:null;
+        const layers=project?ensureTerrainLayers(project)?.layers||[]:[];
+        const live=new Set(), root=optimizedPreview?.root||Canvas.scene;
+        for(const layer of layers){
+            const draft=layer.featureDraft;
+            if(draft?.kind!=='live_feature'||!Array.isArray(draft.origin)||draft.origin.length!==3||!draft.origin.every(Number.isSafeInteger))continue;
+            live.add(layer.id);
+            let marker=liveTerrainFeatureMarkers.get(layer.id);
+            if(marker?.project!==project){
+                disposeTerrainFeatureMarker(layer.id);
+                liveTerrainFeatureMarkers.set(layer.id, marker = {project, bounds: new THREE.Box3()});
+            }
+            const selected=terrainFeaturePlacement?.layerId===layer.id;
+            marker.shown = layer.visible;
+            const signature=JSON.stringify([draft,layer.visible,project.view_mode]),
+                library=project.mcstructure_feature_catalog_json,resolver=resourcePackResolvers.get(project),
+                stackRevision=ensureTerrainLayers(project)?.editRevision||0,
+                baseRevision=ensureLogicalRuntime(project)?.revision||0;
+            if(signature!==marker.signature||library!==marker.library||resolver!==marker.resolver
+                ||stackRevision!==marker.stackRevision||baseRevision!==marker.baseRevision){
+                Object.assign(marker,{signature,library,resolver,stackRevision,baseRevision});
+                disposeLiveFeatureMeshes(marker.meshes);marker.meshes=[];
+                let cells=[];
+                if(layer.visible)try {
+                    const {graph}=resolveLiveTerrainFeature(project,draft);
+                    cells=graph
+                        ? planTerrainBrushPlacement(project,{graph,seed:draft.seed,biomeTags:draft.biomeTags,library},draft.origin,'new').cells
+                        : planTerrainOakPlacement(project,draft.config,draft.origin,'new').cells;
+                } catch {}
+                // Keep picking independent of the selected-only visual helper.
+                const {low, high} = terrainFeatureBounds(cells, draft.origin);
+                marker.bounds.min.fromArray(low).multiplyScalar(BLOCK_SIZE);
+                marker.bounds.max.fromArray(high).multiplyScalar(BLOCK_SIZE);
+                marker.meshes=buildLiveFeatureMeshes(cells,layer.id,root);
+            }
+            for(const mesh of marker.meshes||[]){
+                if(mesh.parent!==root)root.add(mesh);
+                mesh.userData.bedrockFeatureShown=layer.visible;
+                mesh.userData.bedrockManualVisible=layer.visible&&!selected;
+                applyOptimizedChunkVisibilityState(mesh);
+            }
+        }
+        for(const id of liveTerrainFeatureMarkers.keys())if(!live.has(id))disposeTerrainFeatureMarker(id);
+    }
+
+    function saveLiveTerrainFeature(project,draft,layerId=null,name=draft.identifier.split(':').at(-1)){
+        if(Project!==project)throw Error('Terrain project changed.');
+        const existing=layerId&&ensureTerrainLayers(project)?.layers.find(layer=>layer.id===layerId);
+        if(layerId&&existing?.featureDraft?.kind!=='live_feature')throw Error(structurePackText('The selected feature was changed or removed.','La feature seleccionada cambió o fue eliminada.'));
+        if(existing&&JSON.stringify(existing.featureDraft)===JSON.stringify(draft))return layerId;
+        if(!existing&&(ensureTerrainLayers(project)?.layers.filter(item=>item.featureDraft?.kind==='live_feature').length||0)>=128)
+            throw Error(structurePackText('Bake or remove a feature before adding more.','Hornea o elimina una feature antes de añadir más.'));
+        const layer={...(existing||createTerrainLayer(project,name)),featureDraft:draft};
+        const label=structurePackText(existing?'Edit live feature':'Add live feature',existing?'Editar feature viva':'Añadir feature viva');
+        editTerrainLayerStack(label,{content:existing?[]:[layer.id],dirty:[]},stack=>{
+            stack.layers=existing?stack.layers.map(item=>item.id===layer.id?layer:item):[...stack.layers,layer];
+            return stack.active; // the placeholder is not a block-editing layer
+        });
+        return layer.id;
+    }
+
+    function bakeLiveTerrainFeature(layerId, override=null){
+        const project=Project, text=structurePackText;
+        ensureTerrainLayerEditIdle();
+        const layer=ensureTerrainLayers(project)?.layers.find(item=>item.id===layerId);
+        if(layer?.featureDraft?.kind!=='live_feature')throw Error(text('The feature is no longer editable.','La feature ya no está disponible.'));
+        if(!layer.visible)throw Error(text('Show the feature before baking.','Muestra la feature antes de hornearla.'));
+        const draft=override||layer.featureDraft, {graph}=resolveLiveTerrainFeature(project,draft);
+        const plan=graph
+            ? planTerrainBrushPlacement(project,{graph,seed:draft.seed,biomeTags:draft.biomeTags,
+                library:project.mcstructure_feature_catalog_json},draft.origin,'new')
+            : planTerrainOakPlacement(project,draft.config,draft.origin,'new');
+        const {featureDraft,...baked}=layer;
+        const version=Number(project.mcstructure_default_version)||18168865;
+        baked.runtime=newTerrainLayerRuntime(project,plan.cells.map(({position:{x,y,z},block})=>makeLogicalBlockRecord({
+            mcstructure_grid_position:[x,y,z],mcstructure_block:block.name,mcstructure_states_json:JSON.stringify(block.states),mcstructure_version:version,
+            visibility:!AIR_BLOCKS.has(block.name),
+        })));
+        if(terrainFeaturePlacement?.layerId===layer.id)terrainFeaturePlacement.close();
+        editTerrainLayerStack(text('Bake feature','Hornear feature'),{content:[layer.id],dirty:[layer.id]},stack=>{
+            stack.layers=stack.layers.map(item=>item.id===layer.id?baked:item);
+            return layer.id;
+        });
+        Blockbench.showQuickMessage(text('Feature baked to terrain.','Feature horneada al terreno.'),2200);
+        return plan;
+    }
+
+    function openLiveTerrainFeature(layer){
+        if(terrainFeaturePlacement?.layerId===layer.id){
+            structureFeaturePanel?.getContainerPanel?.().selectTab?.(structureFeaturePanel);
+            return terrainFeaturePlacement;
+        }
+        try {
+            const {entry,graph}=resolveLiveTerrainFeature(Project,layer.featureDraft);
+            return openTerrainFeaturePlacement(entry,graph,layer);
+        } catch(error){Blockbench.showQuickMessage(error.message,3500);}
+    }
+
+
+    let terrainFeaturePlacement = null;
+    let terrainFeatureDefinition = null;
+
+    function getTerrainFeatureSchema() {
+        if(typeof BedrockFeatureSchemaEmbedded!=='undefined')return BedrockFeatureSchemaEmbedded;
+        if(typeof require==='function')try{return require('./bedrock_feature_schema.js');}catch{}
+        return null;
+    }
+
+    function openTerrainFeatureDefinition(entry,layerId=null) {
+        if(!structureFeaturePanel||!entry||!isStructureProject())return;
+        closeTerrainEditorSession();
+        const project=Project, text=structurePackText, api=getBedrockFeatureRuntimeModule(), schemas=getTerrainFeatureSchema();
+        const ui=window.LightManagerUI, form=structureFeaturePanel.form;
+        const parse=raw=>JSON.parse(api.terrainFeatureJsonWithoutTrivia(raw));
+        const currentLayer=()=>ensureTerrainLayers(project)?.layers.find(layer=>layer.id===layerId);
+        let reference=entry, timer=0, closed=false;
+        const read=(document,path)=>path.reduce((value,key)=>value!=null&&Object.hasOwn(value,key)?value[key]:undefined,document);
+        const examples=readTerrainFeatureLibrary(project).filter(file=>file.type===entry.type).slice(0,64).map(file=>parse(file.source));
+        function parameters(path,value,document){
+            const supported=schemas?.terrainFeatureSchemaChildren(path,value,document)||[];
+            if(!path.length)return supported.filter(choice=>choice.key==='format_version');
+            if(Array.isArray(value))return supported;
+            const observed=new Map();
+            for(const example of examples){
+                const other=read(example,path);
+                if(!other||typeof other!=='object'||Array.isArray(other))continue;
+                for(const [key,child] of Object.entries(other)){
+                    if(!Object.hasOwn(value,key)&&!supported.some(choice=>choice.key===key)&&!observed.has(key))
+                        observed.set(key,{key,name:key,value:child});
+                }
+            }
+            return [...supported,...observed.values()];
+        }
+        const issueKey=(issue,document)=>JSON.stringify([issue.path,issue.reason,read(document,issue.path)]);
+        function inheritedIssues(){
+            const original=parse(reference.source);
+            return new Set((schemas?.featureSchemaIssues(original)||[]).map(issue=>issueKey(issue,original)));
+        }
+        let inherited=inheritedIssues();
+        const decode=raw=>{
+            const source=api.readTerrainFeatureSource(raw,{sourceName:reference.filename});
+            const document=parse(raw);
+            if(source.kind==='feature_rule')api.parseFeatureRuleDocument(document);
+            if(document.format_version!=null&&!/^\d+\.\d+(?:\.\d+)?$/.test(String(document.format_version)))
+                throw Error(text('Expected a Bedrock format version, such as 1.26.60.','Introduce una versión de formato Bedrock, como 1.26.60.'));
+            const issues=schemas?.featureSchemaIssues(document)||[];
+            const errors=issues.filter(issue=>!inherited.has(issueKey(issue,document)));
+            if(errors.length)throw Error(errors.slice(0,3).map(issue=>issue.path.join('.')+' · '+issue.message).join('\n'));
+            return source;
+        };
+        const setStatus=(message,error=false)=>{
+            const field=form.form_data.editor_status;
+            field?.setValue?.(message);
+            if(field?.node)field.node.style.color=error?'var(--color-error)':'var(--color-subtle_text)';
+        };
+        function commit(){
+            clearTimeout(timer);timer=0;
+            if(closed||Project!==project)return;
+            try{
+                const raw=form.getResult().feature_json;
+                if(raw===reference.source)return;
+                const source=decode(raw);
+                const files=readTerrainFeatureLibrary(project);
+                if(layerId){
+                    const layer=currentLayer(), draft=layer?.featureDraft;
+                    if(!draft)throw Error(text('This feature was removed.','Esta feature se eliminó.'));
+                    const graph=createTerrainProjectFeatureResolver(files,source).resolve(source.identifier,source.kind);
+                    if(!graph.plan)throw Error(text('Unavailable dependency or preview: ','Dependencia o vista previa no disponible: ')+graph.id);
+                    const {config,...previous}=draft;
+                    const next={...previous,source:raw,identifier:source.identifier,sourceKind:source.kind,featureType:source.type};
+                    saveLiveTerrainFeature(project,next,layerId);
+                    syncLiveTerrainFeatureMarkers();syncTerrainLayerOutliner();
+                } else {
+                    if(!files.includes(reference))throw Error(text('The library entry changed. Reopen it to edit.','La entrada cambió. Vuelve a abrirla para editar.'));
+                    if(files.some(file=>file!==reference&&file.identifier===source.identifier&&file.kind===source.kind))
+                        throw Error(text('A different file already uses that identifier.','Otro archivo ya usa ese identificador.'));
+                    const path=source.kind===reference.kind?reference.relative:null;
+                    const next={...source,relative:terrainFeatureArchivePath({...source,relative:path})};
+                    commitTerrainFeatureLibrary(project,files.map(file=>file===reference?next:file),terrainFeatureAssets.get(files)||[]);
+                    reference=next;
+                }
+                if(layerId)reference=source;
+                inherited=inheritedIssues();
+                setStatus(text('Definition applied.','Definición aplicada.'));
+            }catch(error){setStatus(error.message,true);}
+        }
+        const close=()=>{
+            if(closed)return;
+            if(timer&&layerId&&Project===project)commit();
+            clearTimeout(timer);
+            closed=true;
+            Blockbench.removeListener('select_project',close);
+            Blockbench.removeListener('unselect_project',close);
+            if(terrainFeatureDefinition===owner)terrainFeatureDefinition=null;
+            if(terrainEditorSession===owner)terrainEditorSession=null;
+            setTerrainFeaturePanelForm(terrainFeatureIdleFields());
+        };
+        const owner={project,close,layerId,flush(){if(timer)commit();},change(){
+            if(!layerId||closed)return;
+            clearTimeout(timer);timer=setTimeout(commit,380);
+        },restore(){
+            clearTimeout(timer);
+            const draft=currentLayer()?.featureDraft;
+            if(layerId&&!draft){close();return;}
+            const restored=layerId ? draft.source&&api.readTerrainFeatureSource(draft.source)||entry
+                : readTerrainFeatureLibrary(project).find(item=>item.identifier===reference.identifier&&item.kind===reference.kind);
+            if(!restored){close();return;}
+            reference=restored;inherited=inheritedIssues();
+            form.form_data.feature_json?.setValue(restored.source);
+        }};
+        terrainEditorSession=terrainFeatureDefinition=owner;
+        Blockbench.on('select_project',close);
+        Blockbench.on('unselect_project',close);
+        const action=(label,icon,click,title=label)=>({type:'action_button',semantic_button:true,text:label,title,icon,click,expand:false});
+        setTerrainFeaturePanelForm({
+            editor_back:action(text('Back','Volver'),'arrow_back',()=>{
+                if(layerId){commit();const layer=currentLayer();close();if(layer)openLiveTerrainFeature(layer);}
+                else{close();showTerrainFeatureCatalog({view:'library'});}
+            },layerId?text('Back to placement','Volver a colocación'):text('Back to library','Volver a la biblioteca')),
+            editor_close:action(text('Close','Cerrar'),'close',()=>{if(layerId)commit();close();}),
+            feature_json:ui.formDesign.code({
+                label:terrainFeatureLabel(entry),value:reference.source,height:230,mode:'visual',parse,
+                valid_status:schemas?text('Bedrock schema '+schemas.version,'Esquema Bedrock '+schemas.version):text('JSON structure checked','Estructura JSON comprobada'),
+                validate:raw=>{decode(raw);return '';},
+                add_property_label:text('Add parameter','Añadir parámetro'),remove_property_label:text('Remove parameter','Retirar parámetro'),
+                custom_property_label:text('Custom…','Otro…'),
+                propertiesForPath:parameters,
+                schemaForPath:(path,value,document)=>{
+                    const specs=schemas?.terrainFeatureSchemaAt(path,document)||[];
+                    const shape=specs.find(spec=>spec.enum?.every(item=>typeof item===typeof value))
+                        ||specs.find(spec=>['integer','number'].includes(spec.type))||specs[0]||{};
+                    if(shape.enum)return {options:Object.fromEntries(shape.enum.map(item=>[String(item),String(item)]))};
+                    if(typeof value==='number'){
+                        const integer=shape.type==='integer'||Number.isInteger(value);
+                        return {min:shape.minimum??Math.min(0,value),max:shape.maximum??Math.max(integer?32:1,value*2),
+                            step:integer?1:.01};
+                    }
+                    return {};
+                },
+            }),
+            ...(!layerId?{editor_apply:action(text('Apply definition','Aplicar definición'),'check',commit)}:{}),
+            editor_status:{type:'bar_display',expand:true,paragraph:true,value:inherited.size
+                ? text('The source contains legacy values. Existing values are preserved.','Se conservan los valores heredados de la definición.') : ''},
+        });
+        ui.applyFormGroups(form,[{elements:['editor_back','editor_close'],gap:'6px',class_name:'lf-feature-definition-actions',
+            flex:{editor_back:'0 0 auto',editor_close:'0 0 auto'},aria_label:text('Feature definition','Definición de feature')}]);
+        structureFeaturePanel.fold(false);
+        structureFeaturePanel.getContainerPanel?.().selectTab?.(structureFeaturePanel);
+    }
+
+    function setTerrainFeaturePanelForm(fields) {
+        const form=structureFeaturePanel?.form;
+        if(!form)return;
+        form.form_config=(window.LightManagerUI?.prepareForm||(data=>data))(structureSharedFormControls(fields));
+        form.buildForm();
+        form.updateValues?.({cause:'setup'});
+        form.form_data?.status?.node?.setAttribute('role','status');
+    }
+
+    function terrainQuickFeatureParameters(entry, api) {
+        if(!entry)return [];
+        const document=JSON.parse(api.terrainFeatureJsonWithoutTrivia(entry.source)), body=document[entry.type], fields=[];
+        const add=(path,en,es,min,max,step=1)=>{
+            const value=path.reduce((parent,key)=>parent?.[key],document);
+            if(Number.isFinite(value))fields.push({path,label:structurePackText(en,es),value,
+                min:Math.min(min,value),max:Math.max(max,value),step});
+        };
+        const property=(key,...args)=>add([entry.type,key],...args);
+        if(entry.type==='minecraft:weighted_random_feature'){
+            const choices=body.features||body.feature_choices||body.choices;
+            const key=Object.hasOwn(body,'features')?'features':Object.hasOwn(body,'feature_choices')?'feature_choices':'choices';
+            if(Array.isArray(choices))choices.slice(0,6).forEach((choice,index)=>{
+                const reference=Array.isArray(choice)?choice[0]:choice?.feature||choice?.places_feature;
+                const label=typeof reference==='string'?terrainFeatureLabel({identifier:reference}):String(index+1);
+                add([entry.type,key,index,Array.isArray(choice)?1:'weight'],'Weight · '+label,'Peso · '+label,0,32,.1);
+            });
+        }else if(entry.type==='minecraft:tree_feature'){
+            const trunk=Object.keys(body).find(key=>key==='trunk'||key.endsWith('_trunk'));
+            if(trunk){
+                const key=trunk==='fallen_trunk'?'log_length':'trunk_height', path=[entry.type,trunk,key];
+                add(path,'Trunk height','Altura del tronco',1,48);
+                add([...path,'range_min'],'Min. height','Altura mín.',1,48);
+                add([...path,'range_max'],'Max. height','Altura máx.',1,48);
+                add([...path,'base'],'Base height','Altura base',1,48);
+            }
+            const canopy=Object.keys(body).find(key=>key==='canopy'||key.endsWith('_canopy'));
+            if(canopy)for(const key of ['min_width','max_radius','canopy_radius'])
+                add([entry.type,canopy,key],'Canopy radius','Radio de copa',0,16);
+        }else if(entry.type==='minecraft:scatter_feature'||entry.kind==='feature_rule'){
+            const base=body.distribution?[entry.type,'distribution']:[entry.type];
+            add([...base,'iterations'],'Attempts','Intentos',1,64);
+            const chance=body.distribution?.scatter_chance??body.scatter_chance;
+            if(Number.isFinite(chance))add([...base,'scatter_chance'],'Chance','Probabilidad',0,chance>1?100:1,chance>1?1:.01);
+        }else if(entry.type==='minecraft:ore_feature'){
+            property('count','Vein size','Tamaño de veta',1,64);
+            property('discard_chance_on_air_exposure','Chance to discard','Probabilidad de descarte',0,1,.01);
+        }else if(/carver_feature$/.test(entry.type)){
+            property('width_modifier','Width modifier','Modificador de ancho',-6,6,.1);
+            property('height_limit','Height limit','Límite de altura',-64,320);
+        }
+        return fields.map((field,index)=>({...field,key:'feature_quick_'+index}));
+    }
+
+    function openTerrainFeaturePlacement(sourceEntry = null, graph = null, liveLayer = null) {
+        if (!isStructureProject() || !isStructureModeSelected() || !structureFeaturePanel || structureBuildJob?.mutating) return;
+        stopTerrainCreative(); closeTerrainFill(); closeTerrainEditorSession();
+        const project=Project, text=structurePackText, previousTool=activeStructureToolId();
+        const getActive=()=>{
+            const stack=ensureTerrainLayers(project);
+            return stack?.layers.find(layer=>layer.id===stack.active);
+        };
+        const active=getActive(), saved=!sourceEntry&&active?.featureDraft?.kind==='classic_oak'?active.featureDraft:null;
+        const liveDraft=liveLayer?.featureDraft;
+        const identifier=liveDraft?.identifier||sourceEntry?.identifier||saved?.identifier||'lightflow:classic_oak';
+        const sourceKind=sourceEntry?.kind||liveDraft?.sourceKind;
+        const bounds=currentStructureSelectionBounds(), hit=structureToolHoverHit?.record;
+        const origin=liveDraft?.origin?.slice()||saved?.origin?.slice()||(bounds
+            ? [Math.floor((bounds.minimum[0]+bounds.maximum[0])/2),bounds.maximum[1]+1,Math.floor((bounds.minimum[2]+bounds.maximum[2])/2)]
+            : hit?getStructureGridPosition(hit).map((n,i)=>n+(i===1?1:0)):[0,1,0]);
+        const config=liveDraft?.config||sourceEntry?.oak?.config||saved?.config
+            ||{trunkHeight:6,canopyOffset:{min:-3,max:0},slope:{rise:2,run:1},minWidth:1};
+        let layerId=liveLayer?.id||null;
+        const shapeFrom=form=>({trunkHeight:form.height,canopyOffset:{min:form.lower,max:form.upper},
+            minWidth:form.radius,slope:{rise:form.rise,run:form.run}});
+        const form=structureFeaturePanel.form;
+        const visual = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1),
+            makeStructurePixelFrameMaterial(STRUCTURE_GIZMO_COLORS.place, 0, 0.9));
+        visual.name = 'Terrain Feature Placement Bounds';
+        visual.renderOrder = 1195;
+        visual.visible = false;
+        visual.raycast = () => {};
+        const originMarker = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1),
+            makeStructurePixelFrameMaterial(0xffcb79, 0.14, 0.98));
+        originMarker.name = 'Terrain Feature Origin';
+        originMarker.renderOrder = visual.renderOrder + 1;
+        originMarker.visible = false;
+        originMarker.raycast = () => {};
+        let editMeshes=[],editMeshKey=null,editResolver=null;
+        const attachPreview=()=>{
+            const root=optimizedPreview?.root||Canvas.scene;
+            if(visual.parent!==root)root.add(visual);
+            if(originMarker.parent!==root)root.add(originMarker);
+            for(const mesh of editMeshes)if(mesh.parent!==root)root.add(mesh);
+            return root;
+        };
+        let closed=false, building=false, previewFrame=0, autoTimer=0, currentBounds=null;
+        const job=graph?{graph,identifier,library:project.mcstructure_feature_catalog_json}:null;
+        const api=getBedrockFeatureRuntimeModule();
+        const quick=graph?terrainQuickFeatureParameters(sourceEntry,api):[];
+        let quickCache=null;
+        function quickVariant(values){
+            const changed=quick.filter(field=>Number.isFinite(values[field.key])&&values[field.key]!==field.value);
+            if(!changed.length)return null;
+            const library=project.mcstructure_feature_catalog_json;
+            const signature=JSON.stringify(changed.map(field=>[field.key,values[field.key]]));
+            if(quickCache?.signature===signature&&quickCache.library===library)return quickCache;
+            const document=JSON.parse(api.terrainFeatureJsonWithoutTrivia(sourceEntry.source));
+            for(const {key,path} of changed){
+                const parent=path.slice(0,-1).reduce((value,part)=>value[part],document);
+                parent[path.at(-1)]=values[key];
+            }
+            const source=JSON.stringify(document,null,2)+'\n';
+            const entry=api.readTerrainFeatureSource(source);
+            const variant=createTerrainProjectFeatureResolver(readTerrainFeatureLibrary(project),entry).resolve(entry.identifier,entry.kind);
+            if(!variant.plan)throw Error(text('These parameters do not produce a valid feature.','Estos parámetros no producen una feature válida.'));
+            return quickCache={signature,source,graph:variant,library};
+        }
+        const readSeed=value=>{
+            if(!graph?.usesSeed)return 0;
+            const raw=String(value.seed??'').trim(), seed=Number(raw);
+            if(!/^[+-]?\d+$/.test(raw)||!Number.isInteger(seed)||seed<-2147483648||seed>2147483647)
+                throw Error(text('Enter an integer seed from −2147483648 to 2147483647.',
+                    'Escribe una semilla entera entre −2147483648 y 2147483647.'));
+            return seed;
+        };
+        const setStatus=(message,error=true)=>{
+            const field=form.form_data?.status;
+            field?.setValue?.(message);
+            if(field?.node)field.node.style.color=error?'var(--color-error)':'var(--color-subtle_text)';
+        };
+        const readBiomeTags=value=>[...new Set(String(value.biome_tags||'').toLowerCase().split(/[\s,]+/)
+            .filter(tag=>/^[a-z0-9_.:-]{1,64}$/.test(tag)))].slice(0,32);
+        const plan=(value,trace=false)=>{
+            if(Project!==project)throw Error(text('Terrain project changed.','Cambió el proyecto de terreno.'));
+            if(layerId&&!ensureTerrainLayers(project)?.layers.some(item=>item.id===layerId&&item.featureDraft?.kind==='live_feature'))
+                throw Error(text('The live feature was removed.','Se eliminó la feature viva.'));
+            return graph ? planTerrainBrushPlacement(project,{...job,...quickVariant(value),seed:readSeed(value),biomeTags:readBiomeTags(value)},value.origin,'new',trace)
+                : planTerrainOakPlacement(project,shapeFrom(value),value.origin,'new');
+        };
+        const refresh=()=>{
+            if(closed||building||Project!==project)return;
+            const value=form.getResult();
+            const live=layerId&&ensureTerrainLayers(project)?.layers.find(item=>item.id===layerId&&item.featureDraft?.kind==='live_feature');
+            if(layerId&&!live){session.close();return;}
+            if(live&&!live.visible){
+                visual.visible=originMarker.visible=false;for(const mesh of editMeshes)mesh.visible=false;currentBounds=null;
+                updateStructureSelectionGizmo();
+                setStatus(text('Show this feature to preview it.','Muestra esta feature para previsualizarla.'));
+                return;
+            }
+            let cells=[],valid=false, message;
+            try {
+                cells=plan(value).cells;valid=true;
+                const removed=cells.filter(({block})=>AIR_BLOCKS.has(block.name)).length;
+                message=removed?text(`${removed} blocks removed on bake`,`${removed} bloques se quitarán al hornear`)
+                    :text(`${cells.length} blocks`,`${cells.length} bloques`);
+            } catch (error) {
+                message=error.message;
+                if(!graph)try{cells=getBedrockFeatureRuntimeModule().planTerrainOak(shapeFrom(value),value.origin).cells;}catch{}
+            }
+            setStatus(message,!valid);
+            const anchor=value.origin;
+            if(!Array.isArray(anchor)||anchor.length!==3||!anchor.every(Number.isFinite)){
+                visual.visible=originMarker.visible=false;for(const mesh of editMeshes)mesh.visible=false;currentBounds=null;
+                updateStructureSelectionGizmo();return;
+            }
+            const root=attachPreview();
+            currentBounds=terrainFeatureBounds(cells,anchor);
+            positionFeatureBox(visual,currentBounds);
+            positionFeatureBox(originMarker,{low:anchor,high:anchor.map(value=>value+1)});
+            originMarker.visible = true;
+            visual.material.color.setHex(valid?STRUCTURE_GIZMO_COLORS.place:STRUCTURE_GIZMO_COLORS.erase);
+            visual.visible=true;
+            const resolver=resourcePackResolvers.get(project), key=JSON.stringify([valid,cells,project.view_mode]);
+            if(key!==editMeshKey||resolver!==editResolver){
+                editMeshKey=key;editResolver=resolver;
+                disposeLiveFeatureMeshes(editMeshes);
+                editMeshes=valid?buildLiveFeatureMeshes(cells,'edit-preview',root):[];
+            }
+            for(const mesh of editMeshes)mesh.visible=valid;
+            updateStructureSelectionGizmo();
+        };
+        const requestPreview=()=>{
+            if(!closed&&!previewFrame)previewFrame=requestAnimationFrame(()=>{previewFrame=0;refresh();});
+        };
+        function applyCurrentEdit() {
+            clearTimeout(autoTimer);autoTimer=0;
+            if(closed||!layerId||Project!==project)return;
+            try{
+                const value=form.getResult();
+                plan(value);
+                saveLiveTerrainFeature(project,draftFrom(value),layerId);
+                syncLiveTerrainFeatureMarkers();syncTerrainLayerOutliner();
+            }catch(error){setStatus(error.message,true);}
+        }
+        const fieldsFromDraft=draft=>{
+            const shape=draft?.config||config;
+            return {origin:draft?.origin||origin,seed:draft?.seed??0,biome_tags:draft?.biomeTags?.join(', '),
+                height:shape.trunkHeight,lower:shape.canopyOffset.min,upper:shape.canopyOffset.max,radius:shape.minWidth,
+                rise:shape.slope.rise,run:shape.slope.run};
+        };
+        const session={
+            project,identifier,requestPreview,get layerId(){return layerId;},get meshes(){return editMeshes;},
+            flush(){if(autoTimer)applyCurrentEdit();},
+            change(event){
+                requestPreview();
+                if(!layerId||building||event?.cause==='setup'||event?.cause==='feature_move'
+                    || !event?.changed_keys?.some(key=>key!=='canopy_group'))return;
+                clearTimeout(autoTimer);
+                autoTimer=setTimeout(applyCurrentEdit,220);
+            },
+            get moveAnchor(){return originMarker.visible ? originMarker : null;},
+            readOrigin(){return form.getResult().origin.slice();},
+            syncRestoredOrigin(){
+                const restored = layerId && ensureTerrainLayers(project)?.layers.find(item=>item.id===layerId)?.featureDraft;
+                clearTimeout(autoTimer);autoTimer=0;
+                if(restored?.kind==='live_feature'){
+                    const canopy_group=form.getResult().canopy_group;
+                    if(restored.source!==liveDraft?.source){
+                        const layer=ensureTerrainLayers(project)?.layers.find(item=>item.id===layerId);
+                        session.close({restoreTool:false,flush:false});
+                        if(layer)openLiveTerrainFeature(layer);
+                    }else renderFields({...fieldsFromDraft(restored),canopy_group});
+                }
+            },
+            setOrigin(origin){
+                form.setValues({origin});
+                form.updateValues?.({cause:'feature_move'});
+                refresh();
+            },
+            commitOrigin(previous){
+                const value = form.getResult();
+                try {
+                    plan(value);
+                    if (!layerId) return;
+                    const savedDraft = ensureTerrainLayers(project)?.layers.find(item=>item.id===layerId)?.featureDraft;
+                    if (!savedDraft) throw Error(text('The live feature was removed.','Se eliminó la feature viva.'));
+                    saveLiveTerrainFeature(project,draftFrom(value),layerId);
+                } catch (error) {
+                    session.setOrigin(previous);
+                    Blockbench.showQuickMessage(error.message,2800);
+                }
+            },
+            pick(hit){
+                if(closed||!hit?.record||dominantGridNormal(hit.normal)?.[1]!==1)return;
+                const next=getStructureGridPosition(hit.record).map((n,i)=>n+(i===1?1:0));
+                const previous=session.readOrigin();
+                session.setOrigin(next);
+                if(layerId)session.commitOrigin(previous);
+            },
+            close(options){
+                if(closed)return;
+                if(autoTimer&&options?.flush!==false)applyCurrentEdit();
+                clearTimeout(autoTimer);autoTimer=0;
+                closed=true;cancelAnimationFrame(previewFrame);
+                if(terrainEditorSession===session)terrainEditorSession=null;
+                if(terrainFeaturePlacement===session)terrainFeaturePlacement=null;
+                if(structureSelectionGizmoDrag?.feature===session)finishStructureSelectionGizmoDrag(null,{cancel:true});
+                Blockbench.removeListener('select_project',session.close);
+                visual.removeFromParent();disposeLiveFeatureMeshes(editMeshes);editMeshes=[];
+                visual.geometry.dispose();visual.material.dispose();
+                originMarker.removeFromParent();originMarker.geometry.dispose();originMarker.material.dispose();
+                setTerrainFeaturePanelForm(terrainFeatureIdleFields());
+                syncLiveTerrainFeatureMarkers();syncTerrainLayerOutliner();
+                if(options?.restoreTool!==false&&isStructureModeSelected()&&structureToolKind()==='feature_brush'&&Project===project)
+                    selectStructureTool(previousTool&&previousTool!==STRUCTURE_TOOL_IDS.feature_brush?previousTool:STRUCTURE_TOOL_IDS.select);
+                updateStructureSelectionGizmo();
+            },
+        };
+        const draftFrom=value=>{
+            const source=quickVariant(value)?.source||liveDraft?.source;
+            return {kind:'live_feature',identifier,origin:value.origin.slice(),
+                seed:readSeed(value),...(graph?.usesBiome?{biomeTags:readBiomeTags(value)}:{}),
+                ...(sourceKind==='feature_rule'?{sourceKind}:{}),...(!graph?{config:shapeFrom(value)}:{}),
+                ...(source?{source}:{}),
+                ...(sourceEntry?.type||liveDraft?.featureType?{featureType:sourceEntry?.type||liveDraft.featureType}:{})};
+        };
+        const showTrace=()=>{
+            try{
+                const result=plan(form.getResult(),true);
+                const root=document.createElement('div'), rows=document.createElement('ol'), active=[];
+                Object.assign(root.style,{maxHeight:'45vh',overflow:'auto',overflowWrap:'anywhere',paddingInline:'8px'});
+                for(const event of result.trace||[]){
+                    if(event.type==='feature_begin'){
+                        const line=document.createElement('li'), {x,y,z}=event.position;
+                        line.textContent=event.featureId+' · '+[x,y,z].join(', ');
+                        const parent=active.at(-1);
+                        if(parent){
+                            if(!parent.lastElementChild)parent.append(document.createElement('ol'));
+                            parent.lastElementChild.append(line);
+                        }else rows.append(line);
+                        active.push(line);
+                    }else {
+                        const line=active.pop();
+                        if(line)line.prepend(event.success?'✓ ':'× ');
+                    }
+                }
+                if(!rows.children.length)root.textContent=text('No placement attempt for this seed and position.','Sin intentos de colocación para esta semilla y posición.');
+                else root.append(rows);
+                if((result.trace||[]).length===160)root.append(text('Trace limited to 160 events.','Traza limitada a 160 eventos.'));
+                const dialog=createStructureDialog({id:'bedrock_terrain_feature_trace',title:text('Placement trace','Traza de colocación'),
+                    width:Math.min(600,innerWidth-40),buttons:['dialog.close']});
+                dialog.show();
+                dialog.object.querySelector('.dialog_content')?.append(root);
+            }catch(error){setStatus(error.message,true);}
+        };
+        const renderFields=values=>{
+            building=true;
+            const ui=window.LightManagerUI;
+            const number=(en,es,value,min,max,condition)=>({
+                label:text(en,es),type:'number',value,min,max,step:1,condition,
+            });
+            const action=(label,icon,click,options={})=>({
+                type:'action_button',semantic_button:true,title:label,text:label,icon,click,...options,
+            });
+            const primary={background:'var(--color-accent)',color:'var(--color-accent_text)'};
+            const canopy=result=>result.canopy_group===true;
+            const label=liveLayer?.name||sourceEntry?.title
+                ||(identifier==='lightflow:classic_oak'?text('Classic oak','Roble clásico'):identifier.split(':').at(-1));
+            const frame=()=>{
+                if(currentBounds)frameStructureView(false,{minimum:currentBounds.low,maximum:currentBounds.high.map(n=>n-1)});
+            };
+            const exportVariant=()=>{
+                try {
+                    const next=shapeFrom(form.getResult()),variant=identifier.slice(0,82)+'_variant',api=getBedrockFeatureRuntimeModule();
+                    exportTerrainFeatureSource(sourceEntry ? api.createTerrainOakVariantSource(sourceEntry,next,variant):api.createTerrainOakFeatureSource(next,variant));
+                }catch(error){setStatus(error.message);}
+            };
+            const fields={
+                source:{type:'bar_display',expand:true,value:label,font_weight:600,description:identifier},
+                options:action(text('Feature options','Opciones de feature'),'more_horiz',event=>{
+                    new Menu([
+                        {name:text('Frame feature','Encuadrar feature'),icon:'center_focus_strong',click:frame},
+                        ...(graph?[{name:text('Placement trace','Traza de colocación'),icon:'format_list_numbered',click:showTrace}]:[]),
+                        ...(!graph?[{name:text('Export variant JSON','Exportar variante JSON'),icon:'save_alt',click:exportVariant}]:[]),
+                    ]).open(event.currentTarget);
+                },{text:'',background:'transparent'}),
+                close:action(text('Close preview','Cerrar vista previa'),'close',session.close,{text:'',background:'transparent'}),
+                origin:{type:FormElement.types?.custom_vector?'custom_vector':'vector',axis_labels:true,integer:true,dimensions:3,step:1,
+                    label:text('Position','Posición'),description:text('Click the terrain to change position.','Haz clic en el terreno para cambiar la posición.'),value:values.origin},
+                ...(graph?.usesSeed?{seed:{type:'compact_text',label:text('Seed','Semilla'),value:String(values.seed??0)}}:{}),
+                ...(graph?.usesBiome?{biome_tags:{type:'compact_text',label:text('Biome tags','Tags de bioma'),
+                    description:text('Comma-separated tags for MoLang biome queries.','Tags separados por coma para las consultas de bioma de MoLang.'),
+                    value:values.biome_tags||''}}:{}),
+                ...Object.fromEntries(quick.map(({key,label,min,max,step,value})=>[key,
+                    {type:'number',label,min,max,step,value:values[key]??value}])),
+                ...(!graph?{
+                    height:number('Trunk','Tronco',values.height,1,64),
+                    canopy_group:ui?.formDesign?.group({label:text('Canopy','Copa'),value:values.canopy_group===true})
+                        ||{type:'checkbox',label:text('Canopy','Copa'),value:values.canopy_group===true},
+                    radius:number('Min. radius','Radio mín.',values.radius,0,16,canopy),
+                    lower:number('Lower offset','Desfase inf.',values.lower,-63,12,canopy),
+                    upper:number('Upper offset','Desfase sup.',values.upper,-63,12,canopy),
+                    rise:number('Slope rise','Paso vertical',values.rise,1,16,canopy),
+                    run:number('Slope run','Paso horiz.',values.run,1,16,canopy),
+                }:{}),
+                status:{type:'bar_display',paragraph:true,expand:true,color:'var(--color-subtle_text)',value:''},
+                ...(!layerId?{apply:action(text('Place','Colocar'),'forest',()=>{
+                    try {
+                        const value=form.getResult(),draft=draftFrom(value);
+                        plan(value);
+                        layerId=saveLiveTerrainFeature(project,draft,layerId,label);
+                        renderFields(value);
+                        syncLiveTerrainFeatureMarkers();syncTerrainLayerOutliner();
+                        form.form_data.feature_parameters?.node.focus({preventScroll:true});
+                    } catch(error){setStatus(error.message);}
+                },{...primary,title:text('Place feature on terrain','Colocar feature en el terreno')})}:{}),
+                ...(layerId?{feature_parameters:action(text('Parameters','Parámetros'),'code',()=>{
+                    try{
+                        applyCurrentEdit();
+                        const saved=ensureTerrainLayers(project)?.layers.find(item=>item.id===layerId)?.featureDraft;
+                        const entry=saved?.source?api.readTerrainFeatureSource(saved.source)
+                            : saved?.config?api.createTerrainOakFeatureSource(saved.config,saved.identifier):sourceEntry;
+                        if(entry)openTerrainFeatureDefinition(entry,layerId);
+                    }catch(error){setStatus(error.message,true);}
+                },{title:text('Edit parameters and JSON','Editar parámetros y JSON')})}:{}),
+                ...(layerId?{bake:action(text('Bake','Hornear'),'layers',()=>{
+                    try{bakeLiveTerrainFeature(layerId,draftFrom(form.getResult()));}catch(error){setStatus(error.message);}
+                },{...primary,title:text('Bake to terrain','Hornear en el terreno')})}:{}),
+            };
+            setTerrainFeaturePanelForm(fields);
+            ui?.applyFormGroups?.(form,[
+                {elements:['source','options','close'],gap:'4px',flex:{source:'1 1 0',options:'0 0 auto',close:'0 0 auto'},
+                    aria_label:text('Feature','Feature')},
+                {elements:layerId?['feature_parameters','bake']:['apply'],gap:'6px',class_name:'lf-feature-editor-actions',aria_label:text('Terrain actions','Acciones de terreno')},
+            ]);
+            form.form_data.options.node.setAttribute('aria-haspopup','menu');
+            building=false;
+            refresh();
+        };
+        terrainEditorSession=terrainFeaturePlacement=session;
+        Blockbench.on('select_project',session.close);
+        renderFields(fieldsFromDraft(liveDraft));
+        syncLiveTerrainFeatureMarkers();syncTerrainLayerOutliner();
+        structureFeaturePanel.fold(false);
+        structureFeaturePanel.getContainerPanel?.().selectTab?.(structureFeaturePanel);
+        selectStructureTool(STRUCTURE_TOOL_IDS.feature_brush);
+        return session;
+    }
+
+    function terrainFeatureIdleFields(){
+        const text=structurePackText;
+        return {
+            place_feature:{type:'action_button',semantic_button:true,icon:'forest',text:text('Place Feature','Colocar feature'),click:()=>activateTerrainFeatureBrush()},
+            catalog:{type:'action_button',semantic_button:true,icon:'library_books',text:text('Features…','Features…'),click:()=>showTerrainFeatureCatalog()},
+            hint:{type:'bar_display',paragraph:true,expand:true,color:'var(--color-subtle_text)',
+                value:text('Select a feature in the scene to edit it.','Selecciona una feature de la escena para editarla.')},
+        };
+    }
+
+    // Keep the existing action and public API entry point; the editor is now docked.
+    function showTerrainOakDialog(sourceEntry = null) {
+        return openTerrainFeaturePlacement(sourceEntry);
+    }
+
 
     function createBedrockFeatureRegistry(documents = [], ruleDocuments = []) {
         const FeatureEngine = getBedrockFeatureRuntimeModule();
@@ -31516,11 +34068,6 @@ const BedrockStructureStudioPlugin = (() => {
         return parseTypedNBT(raw, `Position data (${normalized.join(', ')})`);
     }
 
-    function getTypedPositionData(cube) {
-        if (!cube) return null;
-        return getTypedPositionDataAt(getStructureGridPosition(cube));
-    }
-
     function getPlainScheduledTicksAt(position) {
         const positionData = getTypedPositionDataAt(position);
         const ticks = getCompoundChild(positionData, 'tick_queue_data');
@@ -31530,10 +34077,6 @@ const BedrockStructureStudioPlugin = (() => {
             null,
             2
         );
-    }
-
-    function getPlainScheduledTicks(cube) {
-        return cube ? getPlainScheduledTicksAt(getStructureGridPosition(cube)) : '[]';
     }
 
     function showPositionDataCoordinateDialog() {
@@ -32671,6 +35214,22 @@ const BedrockStructureStudioPlugin = (() => {
         };
     }
 
+    function terrainFlipbookTime(project, now) {
+        const time = globalThis.window?.StudioRender?.textureAnimationTime?.(now) ?? now;
+        if (!project) return time;
+        let clock = terrainFlipbookClocks.get(project);
+        if (!clock) {
+            clock = {pausedAt: null, pausedDuration: 0};
+            terrainFlipbookClocks.set(project, clock);
+        }
+        if (project.mcstructure_animate_flipbooks === false) clock.pausedAt ??= time;
+        else if (clock.pausedAt !== null) {
+            clock.pausedDuration += time - clock.pausedAt;
+            clock.pausedAt = null;
+        }
+        return (clock.pausedAt ?? time) - clock.pausedDuration;
+    }
+
     function ensureFlipbookAnimationTimer() {
         if (flipbookAnimationTimer || !activeFlipbookAnimations.size) return;
         flipbookAnimationTimer = setInterval(() => {
@@ -32679,6 +35238,7 @@ const BedrockStructureStudioPlugin = (() => {
                 flipbookAnimationTimer = null;
                 return;
             }
+            if (window.StudioRender?.textureAnimationsPaused) return;
             const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
             let frameChanged = false;
             for (const animation of Array.from(activeFlipbookAnimations)) {
@@ -32697,7 +35257,66 @@ const BedrockStructureStudioPlugin = (() => {
         }, 50);
     }
 
+    function decodeBedrockMerTga(bytes) {
+        const width = bytes[12] | bytes[13] << 8, height = bytes[14] | bytes[15] << 8;
+        const stride = bytes[16] / 8, type = bytes[2], flags = bytes[17];
+        if (bytes.length < 18 || bytes[1] || (type !== 2 && type !== 10)
+            || (stride !== 3 && stride !== 4) || !width || !height || width * height > 16777216) {
+            throw new Error('Unsupported Bedrock MER TGA format.');
+        }
+        const data = new Uint8Array(width * height * 4);
+        let cursor = 18 + bytes[0], pixel = 0;
+        while (pixel < width * height) {
+            const packet = type === 10 ? bytes[cursor++] : 0;
+            const count = (packet & 127) + 1, repeated = (packet & 128) !== 0;
+            if (pixel + count > width * height || cursor + stride * (repeated ? 1 : count) > bytes.length) {
+                throw new Error('Truncated Bedrock MER TGA image.');
+            }
+            for (let index = 0; index < count; index++, pixel++) {
+                const x = pixel % width, y = Math.floor(pixel / width);
+                const dest = ((flags & 32 ? y : height - 1 - y) * width + (flags & 16 ? width - 1 - x : x)) * 4;
+                data[dest] = bytes[cursor + 2];
+                data[dest + 1] = bytes[cursor + 1];
+                data[dest + 2] = bytes[cursor];
+                data[dest + 3] = stride === 4 ? bytes[cursor + 3] : 0;
+                if (!repeated) cursor += stride;
+            }
+            if (repeated) cursor += stride;
+        }
+        return {data, width, height};
+    }
+
+    function copyBedrockMerPixels(source, target, region, subsurface, animated) {
+        const {x, y, width, height, padding = 0} = region;
+        const layout = (w, h) => w >= h ? [Math.round(w / h), 1] : [1, Math.round(h / w)];
+        const [columns, rows] = animated ? layout(width, height) : [1, 1];
+        const [sourceColumns, sourceRows] = animated ? layout(source.width, source.height) : [1, 1];
+        if ((sourceColumns > 1 && sourceColumns !== columns) || (sourceRows > 1 && sourceRows !== rows)
+            || width % columns || height % rows || source.width % sourceColumns || source.height % sourceRows) return false;
+        const frameWidth = width / columns, frameHeight = height / rows;
+        const srcWidth = source.width / sourceColumns, srcHeight = source.height / sourceRows;
+        for (let dy = -padding; dy < height + padding; dy++) {
+            const localY = Math.max(0, Math.min(height - 1, dy));
+            const sy = (sourceRows > 1 ? Math.floor(localY / frameHeight) * srcHeight : 0)
+                + Math.floor((localY % frameHeight + 0.5) * srcHeight / frameHeight);
+            for (let dx = -padding; dx < width + padding; dx++) {
+                const localX = Math.max(0, Math.min(width - 1, dx));
+                const sx = (sourceColumns > 1 ? Math.floor(localX / frameWidth) * srcWidth : 0)
+                    + Math.floor((localX % frameWidth + 0.5) * srcWidth / frameWidth);
+                const from = (sy * source.width + sx) * 4;
+                const to = ((y + dy) * target.width + x + dx) * 4;
+                const metal = source.data[from], scatter = subsurface ? source.data[from + 3] : 0;
+                target.data[to] = scatter >= metal ? 0 : metal;
+                target.data[to + 1] = source.data[from + 1];
+                target.data[to + 2] = source.data[from + 2];
+                target.data[to + 3] = scatter >= metal ? scatter : 0;
+            }
+        }
+        return true;
+    }
+
     function createResourcePackResolver(selectedPath, options = {}) {
+        const ownerProject = typeof Project === 'undefined' ? null : Project;
         if (typeof require !== 'function') {
             throw new Error(tr(
                 'bedrock_structure.message.pack_desktop',
@@ -32748,8 +35367,9 @@ const BedrockStructureStudioPlugin = (() => {
             faceCacheHits: 0, faceCacheMisses: 0, atlasUploads: 0,
         };
         const textureSetCache = new Map();
+        const merPixelsCache = new Map();
+        let merDecodeContext = null;
         const materialCache = new Map();
-        const layeredTextureCache = new Map();
         const decodedImageCanvasCache = new WeakMap();
         const textureReadyQueues = new WeakMap();
         // V2.0.4: block faces no longer depend on a material color multiplier for
@@ -32908,12 +35528,13 @@ const BedrockStructureStudioPlugin = (() => {
             };
         }
 
-        function resolveFile(reference) {
+        function resolveFile(reference, allowTextureSet = false) {
             if (!reference) return null;
             const normalized = String(reference).replace(/\\/g, '/').replace(/\.(png|tga)$/i, '').replace(/^\.\//, '');
-            if (resolvedFileCache.has(normalized)) {
+            const cacheKey = allowTextureSet ? `texture-set:${normalized}` : normalized;
+            if (resolvedFileCache.has(cacheKey)) {
                 resolverDiagnostics.fileCacheHits++;
-                return resolvedFileCache.get(normalized);
+                return resolvedFileCache.get(cacheKey);
             }
             resolverDiagnostics.fileCacheMisses++;
             const relatives = normalized.startsWith('textures/')
@@ -32924,16 +35545,16 @@ const BedrockStructureStudioPlugin = (() => {
                     `textures/block/${normalized}`,
                 ];
             for (const relative of relatives) {
-                for (const extension of ['.png', '.tga']) {
+                for (const extension of allowTextureSet ? ['.png', '.tga', '.texture_set.json'] : ['.png', '.tga']) {
                     const candidate = pathModule.join(rootPath, ...relative.split('/')) + extension;
                     resolverDiagnostics.fileChecks++;
                     if (fileSystem.existsSync(candidate)) {
-                        resolvedFileCache.set(normalized, candidate);
+                        resolvedFileCache.set(cacheKey, candidate);
                         return candidate;
                     }
                 }
             }
-            resolvedFileCache.set(normalized, null);
+            resolvedFileCache.set(cacheKey, null);
             return null;
         }
 
@@ -32995,15 +35616,180 @@ const BedrockStructureStudioPlugin = (() => {
         }
 
         function resolveTextureSetFile(baseFilePath, reference) {
-            if (typeof reference !== 'string' || !reference) return null;
+            if (typeof reference !== 'string' || !reference || reference.startsWith('#')) return null;
             const normalized = reference.replace(/\\/g, '/').replace(/\.(png|tga)$/i, '');
-            if (normalized.startsWith('textures/')) return resolveFile(normalized);
-            const baseDirectory = pathModule.dirname(baseFilePath);
-            for (const extension of ['.png', '.tga']) {
+            const baseDirectory = normalized.startsWith('textures/') ? rootPath : pathModule.dirname(baseFilePath);
+            for (const extension of ['.tga', '.png']) {
                 const sameDirectory = pathModule.join(baseDirectory, normalized) + extension;
+                const relative = pathModule.relative(rootPath, sameDirectory);
+                if (relative.startsWith(`..${pathModule.sep}`) || pathModule.isAbsolute(relative)) return null;
                 if (fileSystem.existsSync(sameDirectory)) return sameDirectory;
             }
             return resolveFile(normalized);
+        }
+
+        function textureSetUniform(value, components) {
+            if (Array.isArray(value) && value.length === components && value.every(Number.isFinite)) {
+                return Uint8ClampedArray.from(value);
+            }
+            if (typeof value !== 'string' || !/^#[\da-f]+$/i.test(value) || value.length !== 1 + components * 2) return null;
+            const bytes = value.slice(1).match(/../g).map(channel => parseInt(channel, 16));
+            // Bedrock stores the alpha first in four-channel hex literals.
+            if (components === 4) bytes.push(bytes.shift());
+            return Uint8ClampedArray.from(bytes);
+        }
+
+        function resolvePackPbr(filePath) {
+            if (typeof Project === 'undefined' || Project?.mcstructure_pack_pbr !== true || !filePath) return null;
+            const key = `pbr:${filePath.toLowerCase()}`;
+            if (textureSetCache.has(key)) return textureSetCache.get(key);
+            const textureSet = readTextureSetForFile(filePath);
+            const mers = textureSet?.metalness_emissive_roughness_subsurface;
+            const reference = mers ?? textureSet?.metalness_emissive_roughness;
+            const components = mers != null ? 4 : 3;
+            const uniform = textureSetUniform(reference, components);
+            const merPath = uniform ? null : resolveTextureSetFile(filePath, reference);
+            const normal = resolveTextureSetFile(filePath, textureSet?.normal);
+            const height = resolveTextureSetFile(filePath, textureSet?.heightmap);
+            const colorPath = resolveTextureSetFile(filePath, textureSet?.color);
+            const color = textureSetUniform(textureSet?.color, 4) || textureSetUniform(textureSet?.color, 3);
+            const result = (merPath || uniform || normal || height || colorPath || color) ? {
+                merPath,
+                subsurface: components === 4,
+                uniform: uniform && Uint8ClampedArray.from([...uniform.slice(0, 3), uniform[3] ?? 0]),
+                colorPath,
+                color,
+                normal,
+                height,
+            } : null;
+            textureSetCache.set(key, result);
+            return result;
+        }
+
+        function resolvePackFaceTexture(reference, alias) {
+            const pbrEnabled = typeof Project !== 'undefined' && Project?.mcstructure_pack_pbr === true;
+            const flipbook = flipbookDefinitionFor(alias, reference);
+            const basePath = resolveFile(reference, pbrEnabled);
+            const stripPath = flipbook?.flipbook_texture ? resolveFile(flipbook.flipbook_texture, pbrEnabled) : null;
+            const stripPbr = resolvePackPbr(stripPath);
+            const pbr = stripPbr || resolvePackPbr(basePath);
+            const color = (stripPath ? stripPbr : pbr)?.color;
+            const filePath = color ? stripPath || basePath : (stripPath && (stripPbr?.colorPath || stripPath))
+                || pbr?.colorPath || basePath;
+            return {filePath: !color && /\.texture_set\.json$/i.test(filePath || '') ? null : filePath, color, pbr, flipbook};
+        }
+
+        function getPackFaceTexture(filePath, color) {
+            if (!color || typeof document === 'undefined') return getTexture(filePath);
+            const key = `pack-color:${color.join(',')}`;
+            if (!textureCache.has(key)) {
+                const canvas = document.createElement('canvas');
+                canvas.width = canvas.height = 1;
+                const ctx = canvas.getContext('2d');
+                const image = ctx.createImageData(1, 1);
+                image.data.set([color[0], color[1], color[2], color[3] ?? 255]);
+                ctx.putImageData(image, 0, 0);
+                const map = ownedCanvasTexture(canvas);
+                map.encoding = THREE.sRGBEncoding;
+                const material = {map};
+                textureCache.set(key, {uuid: key, canvas, material, getMaterial: () => material});
+            }
+            return textureCache.get(key);
+        }
+
+        function createMerImage(width, height) {
+            const data = new Uint8Array(width * height * 4);
+            for (let index = 2; index < data.length; index += 4) data[index] = 255;
+            return {data, width, height};
+        }
+
+        function createPackedMer(width, height) {
+            const map = new THREE.DataTexture(createMerImage(width, height).data, width, height, THREE.RGBAFormat);
+            map.name = 'Bedrock MER';
+            map.flipY = true;
+            map.magFilter = map.minFilter = THREE.NearestFilter;
+            map.needsUpdate = true;
+            ownedDerivedTextures.add(map);
+            return map;
+        }
+
+        async function decodePackMer(merPath) {
+            const bytes = fileSystem.readFileSync(merPath);
+            if (/\.tga$/i.test(merPath)) return decodeBedrockMerTga(bytes);
+            const bitmap = await createImageBitmap(new Blob([bytes], {type: 'image/png'}), {
+                premultiplyAlpha: 'none', colorSpaceConversion: 'none',
+            });
+            try {
+                if (disposed) return null;
+                // Canvas 2D premultiplies alpha and loses MER data where S is 0.
+                const gl = merDecodeContext ||= document.createElement('canvas').getContext('webgl2');
+                if (!gl) throw new Error('Reading packed MER channels requires WebGL 2.');
+                const texture = gl.createTexture();
+                const framebuffer = gl.createFramebuffer();
+                try {
+                    gl.bindTexture(gl.TEXTURE_2D, texture);
+                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+                    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+                    gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+                    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+                    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+                        throw new Error('Could not decode packed MER image.');
+                    }
+                    const {width, height} = bitmap;
+                    const data = new Uint8Array(width * height * 4);
+                    gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, data);
+                    return {data, width, height};
+                } finally {
+                    gl.deleteFramebuffer(framebuffer);
+                    gl.deleteTexture(texture);
+                }
+            } finally {
+                bitmap.close();
+            }
+        }
+
+        function readPackDataPixels(path) {
+            if (!merPixelsCache.has(path)) {
+                merPixelsCache.set(path, decodePackMer(path).catch(error => {
+                    warnOnce(`resource-pack-pbr:${path}`, error);
+                    return null;
+                }));
+            }
+            return merPixelsCache.get(path);
+        }
+
+        function paintPackMer(map, pbr, region, animated) {
+            const paint = pixels => {
+                if (!pixels || disposed) return false;
+                if (copyBedrockMerPixels(pixels, map.image, region, pbr.subsurface, animated)) {
+                    terrainMerSnapshotSources.delete(map);
+                    scheduleAtlasPageUpload(map);
+                    return true;
+                }
+                return false;
+            };
+            if (pbr.uniform) {
+                return paint({data: pbr.uniform, width: 1, height: 1});
+            }
+            return readPackDataPixels(pbr.merPath).then(paint);
+        }
+
+        function waitForBakeAlbedo(ready, subscribe) {
+            if (ready()) return;
+            return new Promise((resolve, reject) => {
+                const cancel = () => finish(false);
+                const finish = ok => {
+                    clearTimeout(timer);
+                    inventoryWaitCancels.delete(cancel);
+                    unsubscribe?.();
+                    if (ok) resolve();
+                    else reject(new Error('A terrain texture did not finish loading.'));
+                };
+                let unsubscribe;
+                const timer = setTimeout(cancel, 6000);
+                inventoryWaitCancels.add(cancel);
+                unsubscribe = subscribe(finish);
+            });
         }
 
         function ownedCanvasTexture(canvas) {
@@ -33118,76 +35904,6 @@ const BedrockStructureStudioPlugin = (() => {
             }
         }
 
-        function makeLayeredTintTexture(baseTexture, overlayTexture, tint, cacheKey) {
-            if (!baseTexture || !overlayTexture || typeof document === 'undefined') return null;
-            const normalizedTint = normalizeTintHex(tint);
-            const key = `${cacheKey}|${normalizedTint.css}`;
-            if (layeredTextureCache.has(key)) return layeredTextureCache.get(key);
-
-            const canvas = document.createElement('canvas');
-            canvas.width = canvas.height = 16;
-            const map = ownedCanvasTexture(canvas);
-            map.name = `Bedrock layered ${cacheKey}`;
-            const textureLike = {
-                uuid: `bedrock-layered:${hashString(key).toString(16)}`,
-                name: `layered:${cacheKey}`,
-                canvas,
-                getOwnMaterial() { return {map}; },
-                getMaterial() { return {map}; },
-            };
-            layeredTextureCache.set(key, textureLike);
-
-            const render = () => {
-                const baseCanvas = textureCanvas(baseTexture);
-                const overlayCanvas = textureCanvas(overlayTexture);
-                if (!baseCanvas || !overlayCanvas) return false;
-                const width = overlayCanvas.width || baseCanvas.width || 16;
-                const height = overlayCanvas.height || baseCanvas.height || 16;
-                canvas.width = width;
-                canvas.height = height;
-                const ctx = canvas.getContext('2d', {willReadFrequently: true});
-                if (!ctx) return false;
-                ctx.imageSmoothingEnabled = false;
-                ctx.clearRect(0, 0, width, height);
-                // Layer 0: grass_side_carried. This is the complete carried side
-                // (dirt/body) and is intentionally *not* tinted.
-                ctx.globalCompositeOperation = 'source-over';
-                ctx.globalAlpha = 1;
-                ctx.drawImage(baseCanvas, 0, 0, width, height);
-
-                const overlayWork = document.createElement('canvas');
-                overlayWork.width = width;
-                overlayWork.height = height;
-                const overlayCtx = overlayWork.getContext('2d', {willReadFrequently: true});
-                if (!overlayCtx) return false;
-                overlayCtx.imageSmoothingEnabled = false;
-                overlayCtx.drawImage(overlayCanvas, 0, 0, width, height);
-                overlayCtx.globalCompositeOperation = 'multiply';
-                overlayCtx.fillStyle = normalizedTint.css;
-                overlayCtx.fillRect(0, 0, width, height);
-                overlayCtx.globalCompositeOperation = 'destination-in';
-                overlayCtx.drawImage(overlayCanvas, 0, 0, width, height);
-                overlayCtx.globalCompositeOperation = 'source-over';
-
-                // Layer 1: grass_side itself. Preserve its source alpha, tint
-                // only its visible pixels, and composite over the carried base.
-                // The final alpha therefore comes from the underlay wherever the
-                // overlay is transparent; transparent grass pixels are never a
-                // hole through the block face.
-                ctx.globalCompositeOperation = 'source-over';
-                ctx.globalAlpha = 1;
-                ctx.drawImage(overlayWork, 0, 0);
-                map.needsUpdate = true;
-                return true;
-            };
-
-            if (!render()) {
-                scheduleTextureReady(baseTexture, render);
-                scheduleTextureReady(overlayTexture, render);
-            }
-            return textureLike;
-        }
-
         function grassSideBaseTexture() {
             // Vanilla Bedrock keeps this file as a physical texture even though
             // it is not exposed as a terrain_texture alias. It is the *underlay*
@@ -33210,101 +35926,6 @@ const BedrockStructureStudioPlugin = (() => {
                 if (texture) return {texture, filePath, reference, exact: false};
             }
             return null;
-        }
-
-        function extractChannelTexture(sourceCanvas, channel, colorCanvas = null, emissive = false) {
-            if (!sourceCanvas || typeof document === 'undefined') return null;
-            const width = sourceCanvas.width;
-            const height = sourceCanvas.height;
-            if (!width || !height) return null;
-            const source = sourceCanvas.getContext('2d', {willReadFrequently: true})?.getImageData(0, 0, width, height);
-            if (!source) return null;
-            let color = null;
-            if (emissive && colorCanvas) {
-                const colorContext = colorCanvas.getContext('2d', {willReadFrequently: true});
-                if (colorCanvas.width === width && colorCanvas.height === height) color = colorContext?.getImageData(0, 0, width, height) || null;
-            }
-            const output = new Uint8ClampedArray(source.data.length);
-            for (let index = 0; index < source.data.length; index += 4) {
-                const value = source.data[index + channel];
-                if (emissive && color) {
-                    output[index] = Math.round(color.data[index] * value / 255);
-                    output[index + 1] = Math.round(color.data[index + 1] * value / 255);
-                    output[index + 2] = Math.round(color.data[index + 2] * value / 255);
-                } else {
-                    output[index] = output[index + 1] = output[index + 2] = value;
-                }
-                output[index + 3] = 255;
-            }
-            const canvas = document.createElement('canvas');
-            canvas.width = width;
-            canvas.height = height;
-            canvas.getContext('2d').putImageData(new ImageData(output, width, height), 0, 0);
-            return ownedCanvasTexture(canvas);
-        }
-
-        function applyTextureSet(material, baseTexture, baseFilePath, textureSet) {
-            if (!material || !textureSet || !baseFilePath) return;
-            material.userData ||= {};
-            material.userData.bedrockTextureSet = textureSet;
-
-            const normalReference = textureSet.normal;
-            const heightReference = textureSet.heightmap;
-            const merReference = textureSet.metalness_emissive_roughness_subsurface
-                ?? textureSet.metalness_emissive_roughness;
-
-            if (typeof normalReference === 'string') {
-                const filePath = resolveTextureSetFile(baseFilePath, normalReference);
-                const texture = getTexture(filePath);
-                const map = texture?.getOwnMaterial?.()?.map || texture?.getMaterial?.()?.map || texture?.material?.map;
-                if (map) {
-                    material.normalMap = map;
-                    material.normalScale = new THREE.Vector2(1, -1);
-                    material.userData.bedrockNormalMap = map;
-                }
-            } else if (typeof heightReference === 'string') {
-                const filePath = resolveTextureSetFile(baseFilePath, heightReference);
-                const texture = getTexture(filePath);
-                const map = texture?.getOwnMaterial?.()?.map || texture?.getMaterial?.()?.map || texture?.material?.map;
-                if (map) {
-                    material.bumpMap = map;
-                    material.bumpScale = 0.4;
-                    material.userData.bedrockHeightMap = map;
-                }
-            }
-
-            if (Array.isArray(merReference)) {
-                const values = merReference.map(value => Math.max(0, Math.min(255, Number(value) || 0)) / 255);
-                material.metalness = values[0] ?? 0;
-                material.emissiveIntensity = values[1] ?? 0;
-                material.roughness = values[2] ?? 1;
-                material.emissive?.set?.(0xffffff);
-                if (values.length > 3) material.userData.bedrockSubsurface = values[3];
-                return;
-            }
-            if (typeof merReference !== 'string') return;
-            const merFilePath = resolveTextureSetFile(baseFilePath, merReference);
-            const merTexture = getTexture(merFilePath);
-            if (!merTexture) return;
-            scheduleTextureReady(merTexture, merCanvas => {
-                const baseCanvas = textureCanvas(baseTexture);
-                const metalness = extractChannelTexture(merCanvas, 0);
-                const emissive = extractChannelTexture(merCanvas, 1, baseCanvas, true);
-                const roughness = extractChannelTexture(merCanvas, 2);
-                const subsurface = /subsurface/.test(Object.keys(textureSet).find(key => textureSet[key] === merReference) || '')
-                    ? extractChannelTexture(merCanvas, 3)
-                    : null;
-                if (metalness) material.metalnessMap = metalness;
-                if (emissive) material.emissiveMap = emissive;
-                if (roughness) material.roughnessMap = roughness;
-                material.metalness = 1;
-                material.roughness = 1;
-                material.emissive?.set?.(0xffffff);
-                material.emissiveIntensity = 1;
-                if (subsurface) material.userData.bedrockSubsurfaceMap = subsurface;
-                material.userData.bedrockMERSMap = merTexture.getOwnMaterial?.()?.map || merTexture.getMaterial?.()?.map || merTexture.material?.map || null;
-                material.needsUpdate = true;
-            });
         }
 
         function getBlockDefinition(blockName) {
@@ -33432,10 +36053,6 @@ const BedrockStructureStudioPlugin = (() => {
                 if (typeof color.color_map === 'string') return {color: null, colorMap: color.color_map};
             }
             return {color: null, colorMap: null};
-        }
-
-        function explicitBiomeColor(componentName) {
-            return biomeAppearanceColorSpec(componentName).color;
         }
 
         let cachedBiomeClimateKey = null;
@@ -33648,18 +36265,25 @@ const BedrockStructureStudioPlugin = (() => {
 
         const dirtyAtlasPages = new Set();
         let atlasUploadScheduled = false;
-        function scheduleAtlasPageUpload(page) {
-            if (!page?.map) return;
-            dirtyAtlasPages.add(page);
+        function scheduleAtlasPageUpload(map) {
+            if (!map) return;
+            dirtyAtlasPages.add(map);
             if (atlasUploadScheduled) return;
             atlasUploadScheduled = true;
             const flush = () => {
                 atlasUploadScheduled = false;
-                for (const dirtyPage of dirtyAtlasPages) {
-                    dirtyPage.map.needsUpdate = true;
+                if (disposed) {
+                    dirtyAtlasPages.clear();
+                    return;
+                }
+                let packedMerChanged = false;
+                for (const dirtyMap of dirtyAtlasPages) {
+                    dirtyMap.needsUpdate = true;
+                    packedMerChanged ||= dirtyMap.isDataTexture === true;
                     resolverDiagnostics.atlasUploads++;
                 }
                 dirtyAtlasPages.clear();
+                if (packedMerChanged) getShaderArchitectEngine()?.requestPreviewRender?.({cause: 'terrain_pack_pbr'});
             };
             if (typeof requestAnimationFrame === 'function') requestAnimationFrame(flush);
             else setTimeout(flush, 0);
@@ -33702,7 +36326,7 @@ const BedrockStructureStudioPlugin = (() => {
             return 'opaque';
         }
 
-        function createAtlasPage(mode) {
+        function createAtlasPage(mode, pool, pbr) {
             if (typeof document === 'undefined') return null;
             const canvas = document.createElement('canvas');
             canvas.width = canvas.height = ATLAS_SIZE;
@@ -33750,6 +36374,12 @@ const BedrockStructureStudioPlugin = (() => {
             material.userData ||= {};
             material.userData.bedrockAtlas = true;
             material.userData.bedrockAtlasMode = mode;
+            if (pbr?.merPath || pbr?.uniform) {
+                material.bedrockPackedMer = {
+                    map: createPackedMer(ATLAS_SIZE, ATLAS_SIZE),
+                    subsurface: pbr.subsurface,
+                };
+            }
             installGreedyAtlasMaterialSupport(material);
 
             const page = {
@@ -33765,20 +36395,23 @@ const BedrockStructureStudioPlugin = (() => {
                 rowHeight: 0,
                 entries: 0,
             };
+            terrainBakeMaterialInputs.set(material, {entries: [], readPixels: readPackDataPixels});
             material.userData.bedrockAtlasPage = page.id;
             atlasPages.add(page);
-            if (!atlasPagesByMode.has(mode)) atlasPagesByMode.set(mode, []);
-            atlasPagesByMode.get(mode).push(page);
+            if (!atlasPagesByMode.has(pool)) atlasPagesByMode.set(pool, []);
+            atlasPagesByMode.get(pool).push(page);
             return page;
         }
 
-        function allocateAtlasTile(mode, width, height) {
+        function allocateAtlasTile(mode, width, height, pbr) {
             mode = atlasModeKey(mode);
+            const pool = pbr?.merPath || pbr?.uniform
+                ? `${mode}:${pbr.subsurface ? 'mers' : 'mer'}` : mode;
             width = Math.max(1, Math.ceil(Number(width) || 16));
             height = Math.max(1, Math.ceil(Number(height) || 16));
             if (width + ATLAS_PADDING * 2 > ATLAS_SIZE || height + ATLAS_PADDING * 2 > ATLAS_SIZE) return null;
-            const pages = atlasPagesByMode.get(mode) || [];
-            let page = pages[pages.length - 1] || createAtlasPage(mode);
+            const pages = atlasPagesByMode.get(pool) || [];
+            let page = pages[pages.length - 1] || createAtlasPage(mode, pool, pbr);
             if (!page) return null;
 
             const reservedWidth = width + ATLAS_PADDING * 2;
@@ -33789,7 +36422,7 @@ const BedrockStructureStudioPlugin = (() => {
                 page.rowHeight = 0;
             }
             if (page.cursorY + reservedHeight > ATLAS_SIZE) {
-                page = createAtlasPage(mode);
+                page = createAtlasPage(mode, pool, pbr);
                 if (!page) return null;
             }
 
@@ -33868,7 +36501,7 @@ const BedrockStructureStudioPlugin = (() => {
                 x - ATLAS_PADDING, y + height, ATLAS_PADDING, ATLAS_PADDING);
             ctx.drawImage(tileCanvas, tileCanvas.width - 1, tileCanvas.height - 1, 1, 1,
                 x + width, y + height, ATLAS_PADDING, ATLAS_PADDING);
-            scheduleAtlasPageUpload(page);
+            scheduleAtlasPageUpload(page.map);
         }
 
         function paintAtlasAppearance(entry, options) {
@@ -33919,13 +36552,17 @@ const BedrockStructureStudioPlugin = (() => {
                 pathModule.normalize(options.filePath || options.path || '').toLowerCase(),
                 options.baseFilePath ? pathModule.normalize(options.baseFilePath).toLowerCase() : '',
                 options.layeredGrassSide ? 'grass-layered' : 'single',
+                options.pbr?.merPath || options.pbr?.uniform?.join(',') || '',
+                options.pbr?.subsurface === true,
+                options.pbr?.normal || '',
+                options.pbr?.height || '',
                 tint,
                 opacity.toFixed(4),
             ].join('|');
             if (atlasEntryCache.has(key)) return atlasEntryCache.get(key);
 
             const dimensions = imageDimensionsFromFile(options.filePath);
-            const allocation = allocateAtlasTile(mode, dimensions.width, dimensions.height);
+            const allocation = allocateAtlasTile(mode, dimensions.width, dimensions.height, options.pbr);
             if (!allocation) return null;
             const entry = {
                 ...allocation,
@@ -33937,6 +36574,16 @@ const BedrockStructureStudioPlugin = (() => {
                 sourceTexture: options.texture,
             };
             atlasEntryCache.set(key, entry);
+            const region = {x: entry.x, y: entry.y, width: entry.width, height: entry.height, padding: ATLAS_PADDING};
+            const merReady = options.pbr?.merPath || options.pbr?.uniform
+                ? paintPackMer(entry.page.material.bedrockPackedMer.map, options.pbr, region, false) : undefined;
+            terrainBakeMaterialInputs.get(entry.page.material).entries.push({
+                region, merReady, normal: options.pbr?.normal, height: options.pbr?.height,
+                waitForAlbedo: () => waitForBakeAlbedo(() => entry.ready, finish => {
+                    entry.inventoryWaiters.add(finish);
+                    return () => entry.inventoryWaiters.delete(finish);
+                }),
+            });
 
             // Use a visible non-black placeholder while asynchronous PNG/TGA
             // decoding completes. The tile is replaced in-place; UVs do not move.
@@ -34342,14 +36989,14 @@ const BedrockStructureStudioPlugin = (() => {
             const materialDefinition = selected.definition;
             const alias = typeof materialDefinition.texture === 'string' ? materialDefinition.texture : null;
             if (!alias) return null;
-            const biomeKey = `${Project?.mcstructure_biome || 'minecraft:plains'}:${Number(Project?.mcstructure_biome_tint_index) || 0}:${Project?.mcstructure_grass_color_override || ''}:${Project?.mcstructure_water_color_override || ''}:${Project?.mcstructure_solid_water === true}`;
+            const biomeKey = `${Project?.mcstructure_biome || 'minecraft:plains'}:${Number(Project?.mcstructure_biome_tint_index) || 0}:${Project?.mcstructure_grass_color_override || ''}:${Project?.mcstructure_water_color_override || ''}:${Project?.mcstructure_solid_water === true}:${Project?.mcstructure_pack_pbr === true}`;
             const leafModeKey = renderOptions?.forceOpaqueLeaves === true ? 'opaque-leaves' : 'fancy-leaves';
             const cacheKey = `${context.permutation}|${selected.key}|${materialToken}|${biomeKey}|${leafModeKey}`;
             if (customMaterialDescriptorCache.has(cacheKey)) return customMaterialDescriptorCache.get(cacheKey);
 
             const variant = selectedVariant(alias, terrainVariants(alias), states, renderOptions);
-            const filePath = variant?.path ? resolveFile(variant.path) : null;
-            const texture = getTexture(filePath);
+            const {filePath, color, pbr, flipbook} = resolvePackFaceTexture(variant?.path, alias);
+            const texture = getPackFaceTexture(filePath, color);
             if (!variant || !filePath || !texture) {
                 customMaterialDescriptorCache.set(cacheKey, null);
                 return null;
@@ -34361,11 +37008,10 @@ const BedrockStructureStudioPlugin = (() => {
             if (materialDefinition.isotropic === true) customUnsupportedFeatures.add('material_isotropic');
             const tintMethod = typeof materialDefinition.tint_method === 'string' ? materialDefinition.tint_method : 'none';
             const tint = tintMethod !== 'none' ? tintColorForMethod(tintMethod) : (variant.overlayColor || '#ffffff');
-            const flipbook = flipbookDefinitionFor(alias,variant.path);
             const atlasCompatibleSide = mode === 'alpha_test' ? doubleSided : !doubleSided;
             let descriptor = null;
             if (!flipbook && atlasCompatibleSide) {
-                const atlas = atlasAppearance({texture, filePath, path: variant.path, mode, tint, opacity: 1});
+                const atlas = atlasAppearance({texture, filePath, path: variant.path, mode, tint, opacity: 1, pbr});
                 if (atlas?.page?.material) {
                     descriptor = {
                         key: atlas.page.key,
@@ -34393,9 +37039,11 @@ const BedrockStructureStudioPlugin = (() => {
                     mode,
                     opacity: 1,
                     doubleSided,
+                    pbr,
+                    flipbook,
                 });
                 descriptor = {
-                    key: `pack-custom:${texture.uuid}:${selected.key}:${renderMethod}:${tint}`,
+                    key: `pack-custom:${material.uuid}:${selected.key}:${renderMethod}:${tint}`,
                     material,
                     texture,
                     tint,
@@ -34412,7 +37060,7 @@ const BedrockStructureStudioPlugin = (() => {
         }
 
         function blockRenderMode(blockName, renderOptions = null, states = {}) {
-            if (isRedstoneDust(blockName)) return 'alpha_test';
+            if (isRedstoneDust(blockName) || isSurfaceAttachmentBlock(blockName)) return 'alpha_test';
             const mode = blockDictionary?.resolve(blockName, states)?.appearance?.renderMethod;
             if (['opaque', 'alpha_test', 'alpha_test_single_sided', 'blend'].includes(mode)) return mode;
             const id = String(blockName).replace(/^.*:/, '').toLowerCase();
@@ -34467,14 +37115,19 @@ const BedrockStructureStudioPlugin = (() => {
             const mode = options.mode || 'opaque';
             const tint = options.tint || '#ffffff';
             const opacity = options.opacity == null ? 1 : Number(options.opacity);
-            const textureSet = options.filePath ? readTextureSetForFile(options.filePath) : null;
+            const pbr = options.pbr;
+            const flipbook = options.flipbook || flipbookDefinitionFor(options.alias, options.path);
             const key = [
                 texture?.uuid || options.path || 'missing',
                 tint,
                 mode,
                 opacity,
                 options.doubleSided ? '2' : '1',
-                textureSet ? 'pbr' : 'flat',
+                pbr?.merPath || pbr?.uniform?.join(',') || '',
+                pbr?.subsurface === true,
+                pbr?.normal || '',
+                pbr?.height || '',
+                flipbook ? JSON.stringify(flipbook) : '',
             ].join('|');
             if (materialCache.has(key)) return materialCache.get(key);
 
@@ -34530,9 +37183,23 @@ const BedrockStructureStudioPlugin = (() => {
             material.userData.bedrockRenderMode = mode;
             material.userData.bedrockAmbientOcclusionExponent = options.ambientOcclusionExponent ?? null;
             materialCache.set(key, material);
-            if (textureSet) applyTextureSet(material, texture, options.filePath, textureSet);
-
-            const flipbook = options.flipbook || flipbookDefinitionFor(options.alias, options.path);
+            let merReady;
+            if ((pbr?.merPath || pbr?.uniform) && appearanceMap) {
+                const merMap = createPackedMer(1, 1);
+                material.bedrockPackedMer = {map: merMap, subsurface: pbr.subsurface};
+                scheduleTextureReady(texture, ({width, height}) => {
+                    if (disposed || width * height > 16777216) return;
+                    merMap.image = createMerImage(width, height);
+                    merReady = paintPackMer(merMap, pbr, {x: 0, y: 0, width, height}, !!flipbook);
+                });
+            }
+            if (appearanceMap) {
+                terrainBakeMaterialInputs.set(material, {readPixels: readPackDataPixels, entries: [{
+                    normal: pbr?.normal, height: pbr?.height, getMerReady: () => merReady,
+                    waitForAlbedo: () => waitForBakeAlbedo(() => textureCanvas(texture),
+                        finish => scheduleTextureReady(texture, () => finish(true))),
+                }]});
+            }
             if (flipbook && appearanceMap) {
                 material.userData.bedrockFlipbookAnimation = registerFlipbook(appearanceMap, flipbook);
             }
@@ -34552,7 +37219,7 @@ const BedrockStructureStudioPlugin = (() => {
             const animation = {
                 map,
                 definition,
-                start: typeof performance !== 'undefined' ? performance.now() : Date.now(),
+                start: terrainFlipbookTime(ownerProject, typeof performance !== 'undefined' ? performance.now() : Date.now()),
                 targets: new Set(),
                 frame: -1,
                 compiledKey: '',
@@ -34561,12 +37228,16 @@ const BedrockStructureStudioPlugin = (() => {
                 columns: 1,
                 rows: 1,
                 update(now, force = false) {
+                    if (!force && ownerProject && ownerProject !== Project) return false;
+                    const time = terrainFlipbookTime(ownerProject, now);
+                    const paused = globalThis.window?.StudioRender?.textureAnimationsPaused || ownerProject?.mcstructure_animate_flipbooks === false;
                     const image = map.image;
                     const width = Number(image?.naturalWidth || image?.videoWidth || image?.width || 0);
                     const height = Number(image?.naturalHeight || image?.videoHeight || image?.height || 0);
                     if (!width || !height) return false;
                     const compiledKey = `${width}x${height}`;
                     const layoutChanged = this.compiledKey !== compiledKey;
+                    if (paused && !force && !layoutChanged && this.frame >= 0) return false;
                     if (layoutChanged) {
                         this.columns = 1;
                         this.rows = 1;
@@ -34588,15 +37259,16 @@ const BedrockStructureStudioPlugin = (() => {
                     }
                     const physicalFrames = Math.max(1, this.columns * this.rows);
                     const cinematic = window.LightflowCinematicFrameContext;
-                    const elapsed = cinematic?.deterministic && cinematic.source === 'lightflow_cinematic_render'
-                        ? cinematic.timeSeconds * 1000 : now - this.start;
+                    const elapsed = !paused && cinematic?.deterministic && cinematic.source === 'lightflow_cinematic_render'
+                        ? cinematic.timeSeconds * 1000 : time - this.start;
                     let tick = ((Math.floor(elapsed / 50) % this.totalTicks) + this.totalTicks) % this.totalTicks;
                     let selected = this.compiledFrames[0];
                     for (const entry of this.compiledFrames) {
                         if (tick < entry.ticks) { selected = entry; break; }
                         tick -= entry.ticks;
                     }
-                    const frame = ((selected.index % physicalFrames) + physicalFrames) % physicalFrames;
+                    const frame = paused && !layoutChanged && this.frame >= 0 ? this.frame
+                        : ((selected.index % physicalFrames) + physicalFrames) % physicalFrames;
                     if (!force && !layoutChanged && frame === this.frame) return false;
                     this.frame = frame;
                     const column = frame % this.columns;
@@ -34663,7 +37335,8 @@ const BedrockStructureStudioPlugin = (() => {
                 if (grey.length && resolveFile(grey[0].path)) { alias += '_grey'; variants = grey; }
             }
             let variant = selectedVariant(alias || '', variants, states, renderOptions);
-            if (!variant || !resolveFile(variant.path)) {
+            let appearance = resolvePackFaceTexture(variant?.path, alias);
+            if (!variant || !appearance.filePath) {
                 const identifier = String(blockName).replace(/^.*:/, '');
                 const bases = [];
                 const addBase = value => {
@@ -34690,18 +37363,19 @@ const BedrockStructureStudioPlugin = (() => {
                     }
                 }
                 for (const candidate of candidates) {
-                    const filePath = resolveFile(candidate);
-                    if (!filePath) continue;
+                    const resolved = resolvePackFaceTexture(candidate, candidate);
+                    if (!resolved.filePath) continue;
                     variant = {path: candidate, overlayColor: null};
                     alias = candidate;
+                    appearance = resolved;
                     break;
                 }
             }
             if (!variant) return javaFallback();
 
-            const filePath = resolveFile(variant.path);
+            const {filePath, color, pbr, flipbook} = appearance;
             if (!filePath) return javaFallback();
-            const texture = getTexture(filePath);
+            const texture = getPackFaceTexture(filePath, color);
             if (!texture) return null;
 
             const blockMode = blockRenderMode(appearanceBlockName, renderOptions, states);
@@ -34742,7 +37416,6 @@ const BedrockStructureStudioPlugin = (() => {
                 : isotropicFace
                     ? (hashString(`${position.join(',')}:${face}:${blockName}`) & 3)
                     : 0;
-            const flipbook = flipbookDefinitionFor(alias || '', variant.path);
 
             // Static block faces go through the shared atlas. Tint is baked into
             // pixels, never into material.color. Animated flipbooks retain their
@@ -34764,6 +37437,7 @@ const BedrockStructureStudioPlugin = (() => {
                     baseTexture: base?.texture || null,
                     baseFilePath: base?.filePath || null,
                     layeredGrassSide,
+                    pbr,
                 });
                 if (atlas?.page?.material) {
                     const material = atlas.page.material;
@@ -34802,13 +37476,15 @@ const BedrockStructureStudioPlugin = (() => {
                 opacity,
                 doubleSided: mode === 'alpha_test',
                 ambientOcclusionExponent: definition?.ambient_occlusion_exponent,
+                pbr,
+                flipbook,
             });
             material.userData ||= {};
             material.userData.bedrockTintMethod = tintMethod;
             material.userData.bedrockTintColor = tint;
             material.userData.bedrockAlphaMaskedTint = Boolean(isGrassSide && tintMethod === 'grass');
             return {
-                key: `pack:${texture.uuid}:${tint}:${mode}:${opacity}`,
+                key: `pack:${material.uuid}`,
                 material,
                 texture,
                 tint,
@@ -34833,7 +37509,7 @@ const BedrockStructureStudioPlugin = (() => {
                 name: String(blockName || 'minecraft:stone'),
                 states: states || {},
             });
-            const biomeKey = `${Project?.mcstructure_biome || 'minecraft:plains'}:${Number(Project?.mcstructure_biome_tint_index) || 0}:${Project?.mcstructure_fancy_leaves !== false}:${Project?.mcstructure_grass_color_override || ''}:${Project?.mcstructure_water_color_override || ''}:${Project?.mcstructure_solid_water === true}`;
+            const biomeKey = `${Project?.mcstructure_biome || 'minecraft:plains'}:${Number(Project?.mcstructure_biome_tint_index) || 0}:${Project?.mcstructure_fancy_leaves !== false}:${Project?.mcstructure_grass_color_override || ''}:${Project?.mcstructure_water_color_override || ''}:${Project?.mcstructure_solid_water === true}:${Project?.mcstructure_pack_pbr === true}`;
             const leafModeKey = renderOptions?.forceOpaqueLeaves === true ? 'opaque-leaves' : 'fancy-leaves';
             const cacheKey = `${permutation}|${face}|${biomeKey}|${leafModeKey}${positionSensitive ? `|${position.join(',')}` : ''}`;
             if (faceDescriptorCache.has(cacheKey)) {
@@ -34883,11 +37559,13 @@ const BedrockStructureStudioPlugin = (() => {
             resolvedFileCache.clear();
             blockDefinitionCache.clear();
             clientBiomeComponentsCache.clear();
-            layeredTextureCache.clear();
             for (const texture of ownedDerivedTextures) texture?.dispose?.();
             ownedDerivedTextures.clear();
             textureCache.clear();
             textureSetCache.clear();
+            merPixelsCache.clear();
+            merDecodeContext?.getExtension('WEBGL_lose_context')?.loseContext();
+            merDecodeContext = null;
             for (const texture of heldTextures) {
                 const remaining = Math.max(0, (resourcePackTextureReferences.get(texture) || 1) - 1);
                 if (remaining) resourcePackTextureReferences.set(texture, remaining);
@@ -35066,10 +37744,6 @@ const BedrockStructureStudioPlugin = (() => {
         if (isLegacyStructureCube(element)) applyPreviewTexture(element);
         else element.preview_controller?.updateFaces?.(element);
         return false;
-    }
-
-    function applyTextureForCube(cube) {
-        return applyTextureForBlock(cube);
     }
 
     function loadResourcePack(selectedPath, options = {}) {
@@ -35490,26 +38164,6 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
     }
 
     function chooseResourcePack() { return showStructurePackLibrary(); }
-    function chooseLegacyResourcePackFolder() {
-        if (!isStructureProject()) return;
-        if (typeof Blockbench.pickDirectory !== 'function') {
-            Blockbench.showMessageBox({
-                title: tr('bedrock_structure.action.resource_pack', 'Load Bedrock Resource Pack'),
-                message: tr(
-                    'bedrock_structure.message.pack_desktop',
-                    'Resource-pack folder loading is available in Blockbench Desktop.'
-                ),
-                icon: 'info',
-            });
-            return;
-        }
-        const rootPath = Blockbench.pickDirectory({
-            resource_id: 'bedrock_structure_resource_pack',
-            startpath: Project.mcstructure_resource_pack_path || rememberedResourcePackPath() || undefined,
-        });
-        if (rootPath) loadResourcePack(rootPath,{forceReload:true});
-    }
-
     function showBlockShapeMappings() {
         if (!isStructureProject()) return;
         const parent = Dialog.open; parent?.hide?.();
@@ -36787,6 +39441,7 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
                 };
                 if (getWorldBrushModule()) add('left', STRUCTURE_TOOL_IDS.world_brush, 'brush',
                     structurePackText('World Brush · procedural painting', 'Pincel mundial · pintura procedural'));
+                if (getWorldBrushModule()) add('left', STRUCTURE_TOOL_IDS.feature_brush, 'forest',structureToolLabel('feature_brush'),()=>activateTerrainFeatureBrush());
                 add('right','bedrock_structure_frame','center_focus_weak',tr('bedrock_structure.ui.frame','Frame terrain'));
                 const planeButton=add('right','bedrock_structure_target_plane','layers',
                     structurePackText('Empty-space placement','Colocación en espacio vacío'),event=>{
@@ -36803,7 +39458,11 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
                     },true);
                 rails.planeButton=planeButton;
                 divider('right');
-                add('right','terrain_navigation','explore',tr('bedrock_structure.ui.navigation','Navigation'),showTerrainNavigationSettings);
+                const navigationButton = add('right','terrain_navigation','explore',tr('bedrock_structure.ui.navigation','Navigation'),showTerrainNavigationSettings);
+                const cameraHint = structurePackText('Space: orbit · + Shift: pan', 'Espacio: orbitar · + Mayús: desplazar');
+                navigationButton.title += ' · ' + cameraHint;
+                navigationButton.setAttribute('aria-description', cameraHint);
+                navigationButton.querySelector('.tooltip').textContent = navigationButton.title;
                 structureViewportRails.set(preview,rails);
             }
             if (!rails) continue;
@@ -37396,6 +40055,7 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
                 .bedrock_structure_viewport_tools .lightflow_viewport_tool:disabled {opacity:.4;cursor:default;}
                 .bedrock_structure_viewport_tools .lightflow_viewport_tool:focus-visible {outline:2px solid var(--color-accent);outline-offset:-2px;}
                 .bedrock_structure_viewport_tools .tooltip {top:0;bottom:auto;white-space:nowrap;pointer-events:none;}
+                .bedrock_structure_viewport_tools [data-terrain-action="terrain_navigation"] .tooltip {white-space:normal;min-width:120px;max-width:175px;}
                 .bedrock_structure_viewport_tools.is-right.is-compact {display:grid;grid-template-columns:repeat(2,30px);align-content:start;}
                 .bedrock_structure_viewport_tools.is-right.is-compact > .lightflow_viewport_tools_divider {display:none;}
                 .bedrock_structure_viewport_tools.is-left .tooltip {left:36px;right:auto;}
@@ -37839,7 +40499,13 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
         const panelKind = structureToolKind() === 'select' ? 'selection' : structureToolKind();
         const inSelection = () => ['selection', 'move', 'rotate'].includes(panelKind);
         const inBuild = result => !inSelection(result) && panelKind !== 'extrude' && panelKind !== 'world_brush';
+        const features = terrainFeatureCatalogAction();
         const form = {
+            add_features: {
+                type: 'action_button', semantic_button: true, icon: features.icon, text: features.name,
+                description: features.description, click: features.click,
+                condition: () => isStructureProject() && isStructureModeSelected(),
+            },
             build_tab: {
                 type: 'select', label: structurePackText('Tool', 'Herramienta'), value: panelKind,
                 options: {
@@ -37858,10 +40524,10 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
                 line: structurePackText('Drag between two cells; release to draw. Esc cancels.', 'Arrastra entre dos celdas; soltar dibuja. Esc cancela.'),
                 shape: structurePackText('Drag between corners or Alt-click two points. Choose shape, depth and thickness in the toolbar.', 'Arrastra entre esquinas o usa Alt+clic en dos puntos. Elige forma, profundidad y grosor en la barra.'),
                 brush: structurePackText('Drag to draw a volume. Release applies one stroke. Esc cancels.', 'Arrastra para dibujar un volumen. Soltar aplica un trazo. Esc cancela.'),
-                world_brush: structurePackText('Drag to preview a stroke; release to apply. Right drag orbits. Esc cancels.', 'Arrastra para previsualizar un trazo. Suelta para aplicar. Usa el botón derecho para orbitar. Esc cancela.'),
+                world_brush: structurePackText('Drag to preview a stroke; release to apply. Hold Space and drag to orbit. Esc cancels.', 'Arrastra para previsualizar un trazo. Suelta para aplicar. Mantén Espacio y arrastra para orbitar. Esc cancela.'),
                 connected: structurePackText('Click a seed; release applies to connected blocks within the radius. Esc cancels.', 'Clic en una semilla; soltar aplica a bloques conectados dentro del radio. Esc cancela.'),
                 extrude: structurePackText('Select a region first. Drag a colored face handle outward. Uses the surface material and states. Release applies. Esc cancels.', 'Primero selecciona una región. Arrastra hacia fuera un tirador de cara de color. Usa el material y estados de la superficie. Soltar aplica. Esc cancela.'),
-                selection: structurePackText('Click a cell, drag a region or Alt-click two points. Bounds resize the selection; axis arrows move blocks.', 'Clic en una celda, arrastra una región o usa Alt+clic en dos puntos. Los límites ajustan la selección; las flechas de eje mueven bloques.'),
+                selection: structurePackText('Click a cell, drag a region or Alt-click two points. Hold Space and drag to orbit; axis arrows move blocks.', 'Clic en una celda, arrastra una región o usa Alt+clic en dos puntos. Mantén Espacio y arrastra para orbitar; las flechas de eje mueven bloques.'),
                 move: structurePackText('Drag an axis handle to move blocks. Esc cancels.', 'Arrastra un tirador de eje para mover bloques. Esc cancela.'),
                 rotate: structurePackText('Drag a native ring to rotate in quarter turns. Esc cancels.', 'Arrastra un aro nativo para girar en cuartos de vuelta. Esc cancela.'),
             })[panelKind] || structureToolStatusText()},
@@ -38269,10 +40935,21 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
                 nodes.set(layer.id, node);
             }
             node.name = terrainLayerName(layer);
-            node.active = layer.id === (stack?.active || 'base');
+            const liveFeature = layer.featureDraft?.kind === 'live_feature';
+            node.isLiveTerrainFeature = liveFeature;
+            node.active = liveFeature ? terrainFeaturePlacement?.layerId===layer.id
+                : !terrainFeaturePlacement?.layerId && layer.id === (stack?.active || 'base');
             node.visible = layer.visible;
-            node.icon = layer.mask ? 'filter_alt' : 'layers';
-            node.title = node.visible ? node.name : `${node.name} · ${structurePackText('Hidden', 'Oculta')}`;
+            const draft=layer.featureDraft;
+            const entry=liveFeature ? readTerrainFeatureLibrary(Project).find(item=>item.identifier===draft.identifier&&
+                item.kind===(draft.sourceKind||'feature')) || {type:draft.featureType||(draft.config?'minecraft:tree_feature':''),identifier:draft.identifier} : null;
+            node.icon=liveFeature ? terrainFeatureAppearance(entry).icon : layer.mask?'filter_alt':'layers';
+            node.terrainFeatureColor=liveFeature ? terrainFeatureTint(entry) : '';
+            node.title = [
+                node.name,
+                liveFeature && structurePackText('Live feature', 'Feature editable'),
+                !node.visible && structurePackText('Hidden', 'Oculta'),
+            ].filter(Boolean).join(' · ');
             rows.push(node);
         }
         const live = new Set(rows);
@@ -38301,12 +40978,20 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
 
     function activateTerrainOutlinerLayer(id) {
         const stack = ensureTerrainLayers(Project);
-        if (!stack || stack.active === id) return;
+        const layer = stack?.layers.find(entry => entry.id === id);
+        if (!layer) return;
         try {
             ensureTerrainLayerEditIdle();
-            selectTerrainLayer(stack, id);
-            Project.saved = false;
-            syncStructurePanel();
+            const previewLayer = terrainFeaturePlacement?.layerId;
+            if (previewLayer && previewLayer !== id) terrainFeaturePlacement.close();
+            if (layer.featureDraft?.kind === 'live_feature') {
+                openLiveTerrainFeature(layer);
+                syncTerrainLayerOutliner();
+            } else if (stack.active !== id) {
+                selectTerrainLayer(stack, id);
+                Project.saved = false;
+                syncStructurePanel();
+            } else if (previewLayer) syncTerrainLayerOutliner();
         } catch (error) { Blockbench.showQuickMessage(error.message, 2500); }
     }
 
@@ -38372,6 +41057,10 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
         const style = document.createElement('style');
         style.textContent = `
             #cubes_list .terrain-authoring > :focus-visible { outline: 1px solid var(--color-accent); outline-offset: -1px; }
+            #cubes_list .terrain-authoring[data-terrain-live-feature] > .cube_name:disabled { pointer-events:none; }
+            #cubes_list .terrain-authoring[data-terrain-live-feature] > .cube_name,
+            #cubes_list .terrain-authoring[data-terrain-live-feature] > .cube_name:disabled,
+            #cubes_list .terrain-authoring[data-terrain-live-feature] > .cube_name + i { color:var(--lf-terrain-feature-color) !important; }
             #cubes_list .terrain-authoring[data-terrain-drop="above"] { box-shadow: inset 0 2px var(--color-accent); }
             #cubes_list .terrain-authoring[data-terrain-drop="below"] { box-shadow: inset 0 -2px var(--color-accent); }
         `;
@@ -38394,6 +41083,11 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
                 for (const node of [root, ...nodes.values()]) {
                     const row = document.getElementById(node.uuid)?.firstElementChild;
                     if (!row?.classList.contains('terrain-authoring')) continue;
+                    // Native names are disabled until renamed. Let clicks on
+                    // a live feature name target the owning row, not the input.
+                    row.toggleAttribute('data-terrain-live-feature',Boolean(node.isLiveTerrainFeature));
+                    if(node.isLiveTerrainFeature)row.style.setProperty('--lf-terrain-feature-color',node.terrainFeatureColor);
+                    else row.style.removeProperty('--lf-terrain-feature-color');
                     const primary = row.querySelector('.cube_name')?.previousElementSibling;
                     if (primary) {
                         primary.tabIndex = 0;
@@ -38432,6 +41126,9 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
                 consume(event);
                 if (control.getAttribute('toggle') === 'terrain_layer_visibility') runTerrainLayerCommand(node.terrainLayerId, 'visibility');
                 else openTerrainLayerMenu(control, node.terrainLayerId);
+            } else if (node.isLiveTerrainFeature && event.button === 0) {
+                consume(event);
+                activateTerrainOutlinerLayer(node.terrainLayerId);
             }
         };
         const doubleClick = event => {
@@ -38531,8 +41228,25 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
         }
         const stack = ensureTerrainLayers(Project), layers = stack?.layers || [];
         const index = layers.findIndex(layer => layer.id === id), layer = layers[index], lower = layers[index - 1];
+        if (!layer) return;
         const items = [];
         const add = (command, icon, en, es) => items.push({name: text(en, es), icon, click: () => runTerrainLayerCommand(id, command)});
+        if (layer.featureDraft?.kind === 'live_feature') {
+            items.push(
+                {name: text('Edit feature', 'Editar feature'), icon: 'tune', click: () => activateTerrainOutlinerLayer(id)},
+                {name: text('Bake to blocks…', 'Convertir a bloques…'), icon: 'deployed_code', click: () => {
+                    try { bakeLiveTerrainFeature(id); }
+                    catch(error) { Blockbench.showQuickMessage(error.message, 3000); }
+                }},
+                '_',
+            );
+            if (layer.visible) add('visibility', 'visibility_off', 'Hide layer', 'Ocultar capa');
+            else add('visibility', 'visibility', 'Show layer', 'Mostrar capa');
+            add('rename', 'edit', 'Rename…', 'Renombrar…');
+            if (layers.length > 1) add('remove', 'delete', 'Delete layer…', 'Eliminar capa…');
+            new Menu(items).open(event);
+            return;
+        }
         items.push({name: text('Select entire layer', 'Seleccionar toda la capa'), icon: 'select_all', click: () => selectWholeTerrainLayer(id)});
         items.push('_');
         add('rename', 'edit', 'Rename…', 'Renombrar…');
@@ -38752,7 +41466,8 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
             load_resource_pack: {
                 type: 'action_button', icon: 'folder_open', text: packPath ? 'bedrock_structure.ui.change_pack' : 'bedrock_structure.ui.choose_pack', semantic_button: true, condition: onTab('resource'), click: chooseResourcePack
             },
-            import_texture_palette: {type:'action_button',icon:'texture',text:'bedrock_structure.ui.texture_palette',semantic_button:true,condition:onTab('resource'),click:chooseTerrainTexturePalette},
+            import_texture_palette: {type:'action_button',icon:'texture',text:structurePackText('Import palette…','Importar paleta…'),
+                title:'bedrock_structure.ui.texture_palette',semantic_button:true,condition:onTab('resource'),click:chooseTerrainTexturePalette},
             clear_resource_pack: {
                 type: 'action_button', icon: 'link_off', text: 'bedrock_structure.ui.forget_pack', semantic_button: true, condition: result => onTab('resource')(result) && Boolean(packPath), click: clearRememberedResourcePack
             },
@@ -38799,6 +41514,20 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
                 label: 'bedrock_structure.field.fancy_render',
                 description: 'bedrock_structure.field.fancy_render.desc',
                 value: Project?.mcstructure_fancy_leaves !== false,
+                condition: onTab('renderer')
+            },
+            pack_pbr: {
+                type: 'custom_checkbox', layout: 'space_between', animate: false,
+                label: 'bedrock_structure.field.pack_pbr',
+                description: 'bedrock_structure.field.pack_pbr.desc',
+                value: Project?.mcstructure_pack_pbr === true,
+                condition: onTab('renderer')
+            },
+            animate_flipbooks: {
+                type: 'custom_checkbox', layout: 'space_between', animate: false,
+                label: 'bedrock_structure.field.animate_flipbooks',
+                description: 'bedrock_structure.field.animate_flipbooks.desc',
+                value: Project?.mcstructure_animate_flipbooks !== false,
                 condition: onTab('renderer')
             },
             chunk_size: {
@@ -38853,8 +41582,8 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
                 flex: Object.fromEntries(elements.map(key => [key, '1 1 84px']))
             });
             applyGroups(worldBrushPanel.form, [
-                {elements: ['draft', 'presets'], gap: '2px', class_name: 'bedrock_world_brush_identity',
-                    flex: {draft: '1 1 auto', presets: '0 0 auto'}, aria_label: text('Brush preset', 'Preajuste del pincel')},
+                {elements: ['draft', 'edit_details', 'presets'], gap: '2px', class_name: 'bedrock_world_brush_identity',
+                    flex: {draft: '1 1 auto', edit_details: '0 0 auto', presets: '0 0 auto'}, aria_label: text('Brush preset', 'Preajuste del pincel')},
                 actionGroup(text('Brush actions', 'Acciones del pincel'), 'use_brush', 'apply_region', 'save_project_brush'),
                 actionGroup(text('Recipe mask', 'Máscara de receta'), 'mask', 'clear_mask'),
                 actionGroup(text('Manage passes', 'Gestionar pasadas'), 'add_pass', 'remove_pass'),
@@ -38957,6 +41686,8 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
 
     function syncStructurePanel() {
         if (structurePanelSyncing || !isStructureProject()) return;
+        terrainFeaturePlacement?.requestPreview();
+        syncLiveTerrainFeatureMarkers();
         syncTerrainLayerOutliner();
         const focused = document.activeElement;
         const focusPanel = [structureSelectionPanel, structureInspectorPanel, structureWorkspacePanel].find(panel => panel?.node?.contains(focused));
@@ -39231,6 +41962,33 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
             );
         }
 
+        if (typeof result.pack_pbr === 'boolean' && result.pack_pbr !== (Project.mcstructure_pack_pbr === true)) {
+            runLogicalUndo(
+                tr('bedrock_structure.undo.pack_pbr', 'Toggle resource pack PBR'),
+                () => {
+                    Project.mcstructure_pack_pbr = result.pack_pbr;
+                    Project.saved = false;
+                    refreshTerrainPackMaterials();
+                    return true;
+                },
+                {targets: {ids: [], keys: [], positionData: false, selection: false}}
+            );
+        }
+
+        if (typeof result.animate_flipbooks === 'boolean'
+            && result.animate_flipbooks !== (Project.mcstructure_animate_flipbooks !== false)) {
+            runLogicalUndo(
+                tr('bedrock_structure.undo.animate_flipbooks', 'Toggle Terrain texture animation'),
+                () => {
+                    Project.mcstructure_animate_flipbooks = result.animate_flipbooks;
+                    terrainFlipbookTime(Project, performance.now());
+                    Project.saved = false;
+                    return true;
+                },
+                {targets: {ids: [], keys: [], positionData: false, selection: false}}
+            );
+        }
+
         const nextChunkSize = Math.max(4, Math.min(64, Math.round(Number(result.chunk_size) || Number(Project.mcstructure_chunk_size || 16))));
         if (nextChunkSize !== Number(Project.mcstructure_chunk_size || 16)) {
             runLogicalUndo(
@@ -39315,6 +42073,40 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
         });
 
         if (getWorldBrushModule()) {
+            addStructurePanelStyle(Blockbench.addCSS(`
+                #panel_bedrock_structure_world_brush_studio .lf-terrain-feature-palette {
+                    flex:1 1 0;min-height:0;overflow:auto;overscroll-behavior:contain;
+                    padding:2px 0;border-top:1px solid var(--color-border);border-bottom:1px solid var(--color-border);
+                }
+                #panel_bedrock_structure_world_brush_studio .lf-terrain-feature-filters {flex-shrink:0;}
+                #panel_bedrock_structure_world_brush_studio .lf-terrain-feature-filters .form_bar {min-width:0!important;}
+                #panel_bedrock_structure_world_brush_studio .lf-terrain-feature-toolbar > .form_bar {min-width:0!important;}
+                #panel_bedrock_structure_world_brush_studio .lf-terrain-feature-toolbar button {width:100%;min-width:0;white-space:nowrap;}
+                #panel_bedrock_structure_world_brush_studio .lf-terrain-feature-toolbar button > span {
+                    min-width:0;white-space:nowrap!important;overflow:hidden;text-overflow:ellipsis;
+                }
+                #panel_bedrock_structure_world_brush_studio .lf-terrain-feature-tile {
+                    display:grid;grid-template-columns:24px minmax(0,1fr);align-items:center;gap:8px;width:100%;
+                    min-width:0;min-height:29px;height:auto;padding:4px 8px;margin:0;text-align:left;
+                    border:0;border-radius:4px;background:transparent;line-height:1.3;font-size:12px;
+                    color:var(--color-text);box-shadow:none;
+                }
+                #panel_bedrock_structure_world_brush_studio .lf-terrain-feature-label {
+                    min-width:0;display:grid;gap:2px;white-space:normal;overflow-wrap:anywhere;
+                }
+                #panel_bedrock_structure_world_brush_studio .lf-terrain-feature-icon {
+                    display:grid;place-items:center;width:24px;height:24px;overflow:visible;
+                }
+                #panel_bedrock_structure_world_brush_studio .lf-terrain-feature-icon > .icon {
+                    display:grid;place-items:center;width:24px!important;height:24px!important;
+                    margin:0!important;font-size:20px!important;line-height:1!important;overflow:visible!important;
+                }
+                #panel_bedrock_structure_world_brush_studio .lf-terrain-feature-tile small {font-size:10px;color:var(--color-subtle_text);}
+                #panel_bedrock_structure_world_brush_studio .lf-terrain-feature-tile:hover {background:var(--color-hover);}
+                #panel_bedrock_structure_world_brush_studio .lf-terrain-feature-tile[aria-selected=true] {background:var(--color-selected);}
+                #panel_bedrock_structure_world_brush_studio .lf-terrain-feature-tile:focus-visible {outline:2px solid var(--color-accent);outline-offset:-2px;}
+                #panel_bedrock_structure_world_brush_studio .lf-terrain-feature-palette-status {font-size:11px;color:var(--color-subtle_text);margin:6px 4px;}
+            `));
             worldBrushPanel = new Panel('bedrock_structure_world_brush_studio', {
                 name: structurePackText('Brushes', 'Pinceles'),
                 icon: 'brush', growable: true, resizable: true, min_height: 150, condition,
@@ -39325,6 +42117,17 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
             structurePanelListeners.push(worldBrushPanel.form.on('change', ({result}) => worldBrushPanelContext?.onChange?.(result)));
             migrateWorldBrushDock(worldBrushPanel);
         }
+        structureFeaturePanel = new Panel('bedrock_structure_feature_placement', {
+            name:structurePackText('Feature','Feature'),
+            icon:'select_all',growable:true,resizable:true,min_height:150,condition,
+            default_position:{slot:'left_bar',float_position:[20,130],float_size:[400,550],
+                height:460,fixed_height:false,folded:false,attached_to:'bedrock_structure_selection'},
+            form:(window.LightManagerUI?.prepareForm||(data=>data))(structureSharedFormControls(terrainFeatureIdleFields())),
+        });
+        structurePanelListeners.push(structureFeaturePanel.form.on('change',event=>{
+            if(terrainFeatureDefinition)terrainFeatureDefinition.change(event);
+            else terrainFeaturePlacement?.change(event);
+        }));
         structurePanelListeners.push(
             structureSelectionPanel.form.on('change', ({result, changed_keys}) => applyStructureSelectionPanelChange(result, changed_keys)),
             structureInspectorPanel.form.on('change', ({result, changed_keys}) => applyStructureInspectorChange(result, changed_keys)),
@@ -39346,10 +42149,73 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
         const ui = window.LightManagerUI;
         addStructurePanelStyle(ui?.addDesignedPanelStyles?.('bedrock_structure_selection', {row_padding: '3px 4px', scrollbar_width: 4}));
         addStructurePanelStyle(ui?.addDesignedPanelStyles?.('bedrock_structure_inspector', {row_padding: '3px 4px', scrollbar_width: 4}));
+        addStructurePanelStyle(ui?.addDesignedPanelStyles?.('bedrock_structure_feature_placement', {row_padding: '3px 4px', scrollbar_width: 4}));
         if (worldBrushPanel) addStructurePanelStyle(ui?.addDesignedPanelStyles?.('bedrock_structure_world_brush_studio',
             {row_padding: '3px 4px', scrollbar_width: 4}));
         addStructurePanelStyle(ui?.addCompactPanelStyles?.('bedrock_structure_workspace'));
         addStructurePanelStyle(Blockbench.addCSS(`
+            #panel_bedrock_structure_feature_placement .lf-feature-editor-actions .light_manager_action_button {
+                width:100% !important; min-height:28px !important;
+            }
+            #panel_bedrock_structure_feature_placement .lf-feature-editor-actions .light_manager_action_button > i {
+                display:none !important;
+            }
+            #panel_bedrock_structure_feature_placement .lf-feature-editor-actions .light_manager_action_button > span {
+                white-space:nowrap !important;
+            }
+            #panel_bedrock_structure_feature_placement .form:has(.form_bar_feature_json) {
+                display:flex;flex-direction:column;flex:1 1 0;height:100%;min-height:0;box-sizing:border-box;
+                overflow:hidden!important;
+            }
+            #panel_bedrock_structure_feature_placement .form_bar_feature_json {
+                display:flex;flex-direction:column;flex:1 1 0;min-height:0;min-width:0;
+            }
+            #panel_bedrock_structure_feature_placement .form_bar_feature_json .lf-code-editor {
+                display:flex;flex-direction:column;flex:1 1 0;min-height:0;min-width:0;
+            }
+            #panel_bedrock_structure_feature_placement :is(.lf-code-source,.lf-code-properties) {
+                flex:1 1 0;min-height:0;max-height:none;min-width:0;
+            }
+            #panel_bedrock_structure_feature_placement .lf-code-properties {overflow-x:hidden;}
+            #panel_bedrock_structure_feature_placement .lf-code-properties details > div {padding-left:4px;}
+            #panel_bedrock_structure_feature_placement .lf-code-properties :is(.form,.form_bar,.dialog_bar,label,input,button,textarea,select,.light_manager_enum_select) {
+                box-sizing:border-box;min-width:0;max-width:100%;
+            }
+            #panel_bedrock_structure_feature_placement .lf-code-properties .dialog_bar {flex-wrap:wrap;}
+            #panel_bedrock_structure_feature_placement .lf-code-source textarea.lf-code-input {
+                height:100%!important;min-height:0;max-height:none;resize:none;
+            }
+            #panel_bedrock_structure_feature_placement .lf-code-structure-row > div {min-width:0;}
+            #panel_bedrock_structure_feature_placement :is(.lf-code-toolbar,.lf-code-status,.form_bar_editor_status) {flex-shrink:0;}
+            #panel_bedrock_structure_feature_placement .lf-code-toolbar {flex-wrap:nowrap;}
+            #panel_bedrock_structure_feature_placement .lf-code-toolbar > .form {flex:1 1 0;height:auto;}
+            #panel_bedrock_structure_feature_placement .lf-code-toolbar > span {display:none;}
+            #panel_bedrock_structure_feature_placement .lf-code-toolbar .lf-tabs > button {
+                padding-inline:4px;gap:4px;white-space:nowrap;
+            }
+            #panel_bedrock_structure_feature_placement .lf-code-toolbar .horizontal_select_icon {display:none!important;}
+            #panel_bedrock_structure_feature_placement :is(.lf-code-toolbar .horizontal_select_label,.lf-feature-definition-actions button > span) {
+                white-space:nowrap!important;overflow-wrap:normal!important;
+            }
+            #panel_bedrock_structure_feature_placement .lf-feature-definition-actions > .form_bar {
+                flex:0 0 auto!important;width:auto!important;min-width:0!important;
+            }
+            #panel_bedrock_structure_feature_placement .lf-feature-definition-actions .light_manager_action_button {width:auto!important;}
+            #panel_bedrock_structure_feature_placement .combo_slider_label {
+                justify-content:flex-start !important; text-align:left;
+            }
+            #left_bar .panel_tab_list:has(>[panel_id="bedrock_structure_feature_placement"])
+                > .panel_handle:is([panel_id="bedrock_structure_selection"],[panel_id="bedrock_structure_world_brush_studio"],[panel_id="bedrock_structure_feature_placement"]) {
+                flex:1 1 auto; min-width:0; padding-inline:5px; gap:2px;
+            }
+            #left_bar .panel_tab_list:has(>[panel_id="bedrock_structure_feature_placement"])
+                > .panel_handle:is([panel_id="bedrock_structure_selection"],[panel_id="bedrock_structure_world_brush_studio"],[panel_id="bedrock_structure_feature_placement"]) > span {
+                font-size:12px;
+            }
+            #left_bar .panel_tab_list:has(>[panel_id="bedrock_structure_feature_placement"])
+                > .panel_handle:is([panel_id="bedrock_structure_selection"],[panel_id="bedrock_structure_world_brush_studio"],[panel_id="bedrock_structure_feature_placement"]):not(.selected) > .panel_menu_button {
+                display:none;
+            }
             #panel_bedrock_structure_world_brush_studio {min-height:0; min-width:0; overflow:hidden;}
             #panel_bedrock_structure_world_brush_studio .form {
                 display:flex; flex:1 1 0; height:100%; box-sizing:border-box;
@@ -39508,6 +42374,43 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
                 text-align:right; min-width:32px; font-size:11px;
                 color:var(--color-subtle_text); font-variant-numeric:tabular-nums;
             }
+            #panel_bedrock_structure_world_brush_studio .bedrock_world_brush_rule_editor {
+                box-sizing:border-box; display:flex; flex-direction:column; gap:3px; min-width:0;
+                padding:7px; background:var(--color-back); border:1px solid var(--color-border); border-radius:8px;
+            }
+            #panel_bedrock_structure_world_brush_studio .bedrock_world_brush_rule_editor_title {
+                color:var(--color-text); font-size:12px; font-weight:600; margin:1px 3px 3px;
+            }
+            #panel_bedrock_structure_world_brush_studio :is(.bedrock_world_brush_condition_tree,.bedrock_world_brush_condition_node,.bedrock_world_brush_condition_body) {
+                display:flex; flex-direction:column; min-width:0; gap:3px;
+            }
+            #panel_bedrock_structure_world_brush_studio .bedrock_world_brush_condition_node {
+                border-left:1px solid var(--color-border); padding-left:4px;
+            }
+            #panel_bedrock_structure_world_brush_studio .bedrock_world_brush_condition_header {
+                display:flex; align-items:center; min-width:0; gap:2px;
+            }
+            #panel_bedrock_structure_world_brush_studio .bedrock_world_brush_condition_header .bedrock_world_brush_condition_remove {
+                flex:0 0 27px; padding:0 !important; min-height:27px;
+            }
+            #panel_bedrock_structure_world_brush_studio .bedrock_world_brush_condition_fold {
+                display:flex; align-items:center; gap:4px; flex:1 1 0; min-width:0; min-height:27px;
+                border:0; border-radius:7px; padding:2px 4px;
+                background:transparent; color:var(--color-text); text-align:left; text-decoration:none; font:inherit; font-size:12px; cursor:pointer;
+            }
+            #panel_bedrock_structure_world_brush_studio .bedrock_world_brush_condition_fold:hover {background:var(--color-selected);}
+            #panel_bedrock_structure_world_brush_studio .bedrock_world_brush_condition_fold:focus-visible {outline:1px solid var(--color-accent); outline-offset:-1px;}
+            #panel_bedrock_structure_world_brush_studio .bedrock_world_brush_condition_fold .material-icons {font-size:17px;flex:none;}
+            #panel_bedrock_structure_world_brush_studio .bedrock_world_brush_condition_fold > span {
+                min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis;
+            }
+            #panel_bedrock_structure_world_brush_studio .bedrock_world_brush_page .dialog_bar.bedrock_world_brush_condition_count .slider_input_combo {
+                min-width:72px !important;
+            }
+            #panel_bedrock_structure_world_brush_studio .bedrock_world_brush_page .dialog_bar.bedrock_world_brush_condition_count > .tool.widget > span.combo_slider_label:first-child {
+                font-variant-numeric:tabular-nums; flex:0 0 auto; min-width:4.5em !important; max-width:none !important;
+                overflow:visible !important; text-overflow:clip !important;
+            }
             #panel_bedrock_structure_world_brush_studio .bedrock_world_brush_logic_switch {
                 display:flex; align-items:center; gap:3px; min-height:29px;
                 padding:2px; border-radius:7px; background:var(--color-back);
@@ -39603,7 +42506,7 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
                 max-height:none !important;
             }
             #panel_bedrock_structure_world_brush_studio .form_bar_draft {min-width:0;}
-            #panel_bedrock_structure_world_brush_studio .form_bar_presets .light_manager_action_button {
+            #panel_bedrock_structure_world_brush_studio :is(.form_bar_edit_details,.form_bar_presets) .light_manager_action_button {
                 width:30px !important;
             }
             #panel_bedrock_structure_world_brush_studio .bedrock_world_brush_page .light_manager_action_button {
@@ -39619,7 +42522,15 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
                 width:100% !important; min-width:0; white-space:normal; height:auto; min-height:28px;
             }
             #panel_bedrock_structure_world_brush_studio .light_manager_action_button span {overflow-wrap:anywhere; min-width:0;}
-            /* World Brush uses native selection/borders rather than raised cards. */
+            #panel_bedrock_structure_world_brush_studio .bedrock_world_brush_footer > .form_bar {
+                flex-basis:max-content !important; flex-shrink:0 !important;
+            }
+            #panel_bedrock_structure_world_brush_studio .bedrock_world_brush_footer .light_manager_action_button,
+            #panel_bedrock_structure_world_brush_studio .bedrock_world_brush_footer .light_manager_action_button > span,
+            #panel_bedrock_structure_workspace .form_bar_import_texture_palette .light_manager_action_button > span {
+                white-space:nowrap !important; overflow-wrap:normal !important;
+            }
+            /* World Brush uses flat, theme-aware surfaces without raised shadows. */
             #panel_bedrock_structure_world_brush_studio :is(button, .dialog_bar, .tool,
                 .bb-select, input, .light_manager_action_button, .form_row_group,
                 .bedrock_world_brush_field_preview) {box-shadow:none !important;}
@@ -39820,6 +42731,8 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
                 }
             }
 
+            body[mode="${STRUCTURE_MODE_ID}"].lf-terrain-camera-ready .preview canvas { cursor: grab !important; }
+            body[mode="${STRUCTURE_MODE_ID}"] .preview canvas.lf-terrain-camera-dragging { cursor: grabbing !important; }
             body[mode="${STRUCTURE_MODE_ID}"] #status_name {flex:1 1 0; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;}
             body[mode="${STRUCTURE_MODE_ID}"] #status_bar .status_bar_modifier_key {flex:0 0 auto; white-space:nowrap;}
             body[mode="${STRUCTURE_MODE_ID}"] .preview canvas {touch-action:none;}
@@ -39854,6 +42767,10 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
         worldBrushPanel?.delete?.();
         worldBrushPanel = null;
         worldBrushPanelContext = null;
+        terrainFeaturePlacement?.close();
+        for(const id of liveTerrainFeatureMarkers.keys())disposeTerrainFeatureMarker(id);
+        structureFeaturePanel?.delete?.();
+        structureFeaturePanel=null;
         structureSelectionPanel?.delete?.();
         structureWorkspacePanel?.delete?.();
         structureInspectorPanel?.delete?.();
@@ -39994,12 +42911,7 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
                 name:'bedrock_structure.ui.build_tool',description:'bedrock_structure.ui.build_tool.desc',
                 icon:'edit',cursor:'crosshair',category:'tools',modes:[STRUCTURE_MODE_ID],selectElements:false,toolbar:'main_tools',
                 keybind:typeof Keybind!=='undefined'?new Keybind({key:'b'}):undefined,onSelect:toolSelected,
-                side_menu: new Menu([
-                    {name: tr('bedrock_structure.ui.build_tool', 'Pencil'), icon: 'edit',
-                        click: () => selectStructureTool(STRUCTURE_TOOL_IDS.build)},
-                    'bedrock_structure_editor_brush', STRUCTURE_TOOL_IDS.world_brush,
-                    'bedrock_structure_editor_connected',
-                ]),
+                side_menu: terrainToolGroupMenu(terrainToolGroups[0]),
             });
             structureSelectTool = new Tool(STRUCTURE_TOOL_IDS.select, {
                 name: 'bedrock_structure.ui.select_tool',
@@ -40091,7 +43003,8 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
                 cancelTerrainDirectGesture(); clearTerrainExtrudeAnchor();
                 cancelStructureBuildGesture();if(structureBuildJob)structureBuildJob.cancelled=true;
                 if(structureBuildVolume)structureBuildVolume.visible=false;
-                stopTerrainCreative(); closeTerrainFill();
+                stopTerrainCreative(); closeTerrainFill(); closeTerrainEditorSession();
+                for(const id of liveTerrainFeatureMarkers.keys())disposeTerrainFeatureMarker(id);
                 syncTerrainNativeCamera(false);
                 if (structureSelectedCellsHelper) structureSelectedCellsHelper.visible = false;
                 if (selectionHelper) selectionHelper.visible = false;
@@ -40167,6 +43080,9 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
             exposed: false,
             condition: structureCondition,
         });
+        registerProperty(projectClass, 'string', 'mcstructure_feature_catalog_json', {
+            default:'', exposed:false, condition:structureCondition,
+        });
         registerProperty(projectClass, 'string', 'mcstructure_world_brush_json', {
             default: '', exposed: false, condition: structureCondition,
         });
@@ -40241,6 +43157,8 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
             registerProperty(projectClass, 'string', key, {default:'',exposed:false,condition:structureCondition});
         }
         registerProperty(projectClass, 'boolean', 'mcstructure_solid_water', {default:false,exposed:false,condition:structureCondition});
+        registerProperty(projectClass, 'boolean', 'mcstructure_pack_pbr', {default:false,exposed:false,condition:structureCondition});
+        registerProperty(projectClass, 'boolean', 'mcstructure_animate_flipbooks', {default:true,exposed:false,condition:structureCondition});
         registerProperty(projectClass, 'boolean', 'mcstructure_fancy_leaves', {
             default: true,
             exposed: false,
@@ -40445,6 +43363,25 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
     }
 
     function registerActions() {
+        addAction(new Tool(STRUCTURE_TOOL_IDS.feature_brush, {
+            name:structureToolLabel('feature_brush'),icon:'forest',cursor:'crosshair',category:'tools',
+            condition:()=>isStructureProject()&&isStructureModeSelected(),
+            modes:[STRUCTURE_MODE_ID],selectElements:false,
+            description:structurePackText('Click a top face to stamp. Drag to orbit; Esc exits.','Clic en una cara superior para colocar. Arrastra para orbitar; Esc para salir.'),
+            onSelect(){
+                if(!terrainFeaturePlacement){
+                    cancelStructureBuildGesture();cancelTerrainDirectGesture();closeTerrainFill();
+                    if(worldBrushPanelContext?.project!==Project||worldBrushPanelContext?.mode!=='feature')showTerrainFeatureBrush(true);
+                }
+                refreshStructureToolStatus();updateStructureToolPreview();
+            },
+            onUnselect(){
+                clearTerrainFeatureDrag();
+                if (optimizedPointerGesture?.toolKind === 'feature_brush') optimizedPointerGesture = null;
+                if (terrainFeaturePlacement?.project === Project) terrainFeaturePlacement.close({restoreTool:false});
+                if (structureToolPreviewHelper) structureToolPreviewHelper.visible = false;
+            },
+        }), 'tools');
         addAction(new Tool(STRUCTURE_TOOL_IDS.world_brush, {
             name: structureToolLabel('world_brush'), icon: 'scatter_plot', cursor: 'crosshair', category: 'tools',
             condition: () => isStructureProject() && isStructureModeSelected() && !!getWorldBrushModule(),
@@ -40465,10 +43402,7 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
             condition:()=>isStructureProject()&&isStructureModeSelected(),
             modes:[STRUCTURE_MODE_ID],selectElements:false,toolbar:'main_tools',
             keybind: kind === 'shape' && typeof Keybind !== 'undefined' ? new Keybind({key:'u'}) : undefined,
-            side_menu: kind === 'shape' ? new Menu([
-                {name: structurePackText('Draw shape', 'Dibujar forma'), icon: 'category', click: () => selectStructureTool(STRUCTURE_TOOL_IDS.shape)},
-                'bedrock_structure_editor_line',
-            ]) : undefined,
+            side_menu: kind === 'shape' ? terrainToolGroupMenu(terrainToolGroups[1]) : undefined,
             onSelect(){clearTerrainPointAnchor();closeTerrainEditorSession();cancelStructureBuildGesture();cancelTerrainDirectGesture();Object.assign(terrainDirectSettings,terrainToolSettings.get(kind)||{radius:2,depth:1,thickness:1,drawStyle:'box_filled',shape:'sphere',mode:kind==='connected'?'replace':'place'});for(const key of ['mode','shape'])BarItems['bedrock_structure_editor_'+key]?.set?.(terrainDirectSettings[key]);BarItems.bedrock_structure_editor_draw_style?.set?.(terrainDirectSettings.drawStyle);for(const key of ['radius','depth','thickness'])BarItems['bedrock_structure_editor_'+key]?.update?.();updateStructureToolPreview();},
             onUnselect(){terrainToolSettings.set(kind,{...terrainDirectSettings});cancelTerrainDirectGesture();clearTerrainExtrudeAnchor();},
         }), 'tools');
@@ -40515,7 +43449,7 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
                 round_hollow: {name: structurePackText('Hollow circle / ellipsoid', 'Círculo / elipsoide hueco'), icon: 'radio_button_unchecked'},
             },
             condition: () => structureToolKind() === 'shape' && directCondition(),
-            onChange(select) { cancelTerrainDirectGesture(); terrainDirectSettings.drawStyle = select.get(); updateStructureToolPreview(); refreshStructureToolStatus(); },
+            onChange(select) { cancelTerrainDirectGesture(); terrainDirectSettings.drawStyle = select.get(); syncTerrainToolGroups(); updateStructureToolPreview(); refreshStructureToolStatus(); },
         }), 'tools');
         addAction(new Action('bedrock_structure_editor_precision',{
             name:structurePackText('Precise coordinates…','Coordenadas precisas…'),icon:'tune',category:'tools',condition:()=>directCondition()&&structureToolKind()!=='shape',
@@ -40529,7 +43463,7 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
         addAction(new Action('bedrock_structure_project_menu', {
             name:structurePackText('Terrain project','Proyecto de terreno'),icon:'more_horiz',category:'tools',
             condition:()=>isStructureProject()&&isStructureModeSelected(),
-            click:event=>new Menu(['bedrock_structure_import_terrain','bedrock_structure_jigsaw','bedrock_structure_settings']).open(event),
+            click:event=>new Menu(['bedrock_structure_import_terrain','bedrock_structure_feature_catalog','bedrock_structure_classic_oak','bedrock_structure_jigsaw','bedrock_structure_settings']).open(event),
         }), 'tools');
         addAction(new Toggle('bedrock_structure_paint_drag', {
             name:'bedrock_structure.build.paint_toggle', description:'bedrock_structure.build.paint_toggle.desc',
@@ -40560,6 +43494,14 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
             name: 'bedrock_structure.action.import_terrain', icon: 'add_to_photos', category: 'file',
             condition: structureCondition, click: importTerrainDialog,
         }), 'file.import');
+        addAction(new Action('bedrock_structure_feature_catalog', {
+            ...terrainFeatureCatalogAction(), category:'edit',
+            condition:()=>isStructureProject()&&isStructureModeSelected(),
+        }), 'edit');
+        addAction(new Action('bedrock_structure_classic_oak', {
+            name:structurePackText('Edit classic oak…','Editar roble clásico…'),icon:'park',category:'edit',
+            condition:()=>isStructureProject()&&isStructureModeSelected(),click:()=>showTerrainOakDialog(),
+        }), 'edit');
         addAction(new Action('bedrock_structure_jigsaw', {
             name:'Jigsaw',icon:'extension',category:'edit',condition:structureCondition,click:showTerrainJigsawDialog,
         }), 'edit');
@@ -40849,7 +43791,7 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
         addAction(new Action('bedrock_structure_outliner_add', {
             name: structurePackText('Add to terrain', 'Añadir al terreno'), icon: 'add', category: 'edit',
             condition: () => isStructureProject() && isStructureModeSelected(),
-            side_menu: new Menu(['bedrock_structure_import_terrain', 'bedrock_structure_jigsaw', 'bedrock_structure_add_terrain_layer']),
+            side_menu: new Menu(['bedrock_structure_import_terrain', 'bedrock_structure_feature_catalog', 'bedrock_structure_jigsaw', 'bedrock_structure_add_terrain_layer']),
             click() { importTerrainDialog(); },
         }), 'edit');
         addAction(new Action('bedrock_structure_outliner_settings', {
@@ -41048,11 +43990,14 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
         if (typeof Codecs !== 'undefined' && Codecs.project?.on) {
             listeners.push(Codecs.project.on('compile', event => {
                 if (!isStructureProject() || !event?.model) return;
+                if(terrainFeaturePlacement?.project===Project)terrainFeaturePlacement.flush();
+                if(terrainFeatureDefinition?.project===Project)terrainFeatureDefinition.flush();
                 if (Project.mcstructure_world_brush_json) event.model.mcstructure_world_brush_json = Project.mcstructure_world_brush_json;
-                // Older failed imports may already have left an empty native
-                // project open. Preserve its ordinary backup without attempting
-                // to compile a binary source that was never initialized.
-                if (!Project.mcstructure_source_base64) return;
+                // A newly authored terrain can have live layers before a binary
+                // source exists. Empty projects from failed imports have neither.
+                const authoredLayers = terrainLayerStacks.get(Project)?.layers;
+                if (!Project.mcstructure_source_base64 && !authoredLayers?.some(layer=>
+                    layer.featureDraft || logicalRuntimeRecordCount(layer.runtime) || layer.runtime.positionData?.size)) return;
                 try {
                     // Logical cells intentionally do not exist as thousands of
                     // Outliner elements. Refresh the compact binary source just
@@ -41092,7 +44037,7 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
             }));
         }
         listeners.push(Blockbench.on('lightflow_cinematic_frame_evaluated', context => {
-            if (context?.source !== 'lightflow_cinematic_render') return;
+            if (context?.source !== 'lightflow_cinematic_render' || window.StudioRender?.textureAnimationsPaused) return;
             let changed = false;
             const now = performance.now();
             activeFlipbookAnimations.forEach(animation => { changed = animation.update(now) || changed; });
@@ -41152,6 +44097,7 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
             }, 0);
         }));
         listeners.push(Blockbench.on('select_project', () => {
+            resetTerrainCameraOnly();
             if (terrainWorldPreview && terrainWorldPreview.project !== Project) disposeTerrainWorldPreview();
             cancelStructureBuildGesture();if(structureBuildJob)structureBuildJob.cancelled=true;
             structureToolHoverHit=null;structureBuildPointer=null;
@@ -41206,6 +44152,7 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
         }));
         const syncTool = () => {
             if (!isStructureProject() || !isStructureModeSelected()) return;
+            syncTerrainToolGroups();
             structureToolHoverHit = null;
             const runtime = ensureLogicalRuntime();
             if (runtime) runtime.hovered = null;
@@ -41228,6 +44175,7 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
                 listeners.push({delete(){if(Object.getOwnPropertyDescriptor(tool,'selectElements')?.get===get){if(descriptor)Object.defineProperty(tool,'selectElements','value' in descriptor?{...descriptor,value}:descriptor);else delete tool.selectElements;}}});
             }
         }
+        bindTerrainToolGroups();
         listeners.push(Blockbench.on('close_project', ({project} = {}) => {
             if (terrainOutlinerState?.project === project) disposeTerrainLayerOutliner();
             if (terrainWorldPreview?.project === project) disposeTerrainWorldPreview();
@@ -41324,7 +44272,7 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
         }
         for(const event of ['select_tool','unselect_project','open_dialog']){
             listeners.push(Blockbench.on(event,()=>{
-                if (event !== 'select_tool') stopTerrainCreative();
+                if (event !== 'select_tool') { resetTerrainCameraOnly(); stopTerrainCreative(); }
                 cancelStructureBuildGesture();
                 if(structureBuildJob)structureBuildJob.cancelled=true;
                 updateStructureToolPreview();
@@ -41594,6 +44542,8 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
             createWorldSceneLinkModel,
             importIntoTerrain,
             openJigsaw:showTerrainJigsawDialog,
+            openClassicOak:showTerrainOakDialog,
+            openFeatureCatalog:showTerrainFeatureCatalog,
             createJigsawLibrary:() => new (getJigsawModule().Library)(),
             createJigsawSession:(library,options) => new (getJigsawModule().Session)(library,options),
             copySelection: copyLogicalSelection,

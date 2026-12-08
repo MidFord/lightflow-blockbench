@@ -1080,6 +1080,20 @@
     function readBoundedLocalFile(fs, path, limit, encoding) {
         const stat = fs.statSync(path);
         if (!stat.isFile() || stat.size > limit) throw new Error('Lightflow file exceeds the allowed size or is not a regular file');
+        // Blockbench Desktop 5.2 exposes a scoped filesystem without the Node
+        // file-descriptor APIs. Keep reads inside the same granted scope.
+        if (!['openSync', 'fstatSync', 'readSync', 'closeSync'].every(name => typeof fs[name] === 'function')) {
+            if (typeof fs.readFileSync !== 'function') throw new Error('Lightflow could not read the local file');
+            const bytes = fs.readFileSync(path);
+            const after = fs.statSync(path);
+            // The shim only supports whole-file reads. Check size before and
+            // after, and discard data if the inspected file changed during I/O.
+            if (!after.isFile() || after.size > limit || bytes.length > limit
+                || bytes.length !== stat.size || ['size', 'mtimeMs', 'ctimeMs', 'dev', 'ino'].some(key => stat[key] !== after[key])) {
+                throw new Error('Lightflow file changed while being read');
+            }
+            return encoding ? bytes.toString(encoding) : bytes;
+        }
         const fd = fs.openSync(path, 'r');
         try {
             const opened = fs.fstatSync(fd);

@@ -261,6 +261,8 @@
     let currentSettings = Object.assign({}, DEFAULT_SETTINGS);
     let gpuGuidanceShown = false;
     let activeRenderSession = null;
+    let studioTexturePauseTime = null;
+    let studioTexturePausedDuration = 0;
     let studioRecoveryPreflight = null;
     const studioRecoveryCheckpointClips = new WeakMap();
     let studioRenderAttemptJournal = null;
@@ -952,7 +954,85 @@
             'studio_render.option.rotation.target': 'Focal Point',
             'studio_render.option.rotation.euler': 'Rotation',
             'studio_render.frame.resize_hint': 'Resize Frame - Alt: Resize from Center, Ctrl: Square, Shift: Lock Aspect Ratio',
-            'studio_render.frame.label': 'Studio Render Frame'
+            'studio_render.frame.label': 'Studio Render Frame',
+
+            // Scene text and font library
+            'studio_render.text.add': 'Add text',
+            'studio_render.text.align': 'Alignment',
+            'studio_render.text.antialias': 'Antialiasing',
+            'studio_render.text.apply': 'Apply',
+            'studio_render.text.auto_filter': 'Auto (by font)',
+            'studio_render.text.billboard': 'Billboard',
+            'studio_render.text.center': 'Center',
+            'studio_render.text.color': 'Color',
+            'studio_render.text.content': 'Text',
+            'studio_render.text.darklight': 'Bottom shade',
+            'studio_render.text.description': 'Add text to the 3D scene or over the finished render.',
+            'studio_render.text.edit': 'Edit text',
+            'studio_render.text.effect_preview': 'Text effects preview',
+            'studio_render.text.effects': 'Effects',
+            'studio_render.text.style_tab': 'Style',
+            'studio_render.text.typography': 'Typography',
+            'studio_render.text.finish_placing': 'Done placing',
+            'studio_render.text.place_idle_hint': 'Drag on the frame or use the arrow keys.',
+            'studio_render.text.empty': 'Enter some text first.',
+            'studio_render.text.filter': 'Texture filtering',
+            'studio_render.text.font': 'Font',
+            'studio_render.text.font_import_failed': 'Could not import the font. Use a valid TTF, OTF or WOFF file up to 4 MB.',
+            'studio_render.text.font_library': 'Font Library',
+            'studio_render.text.font_library_desc': 'Import fonts available to all Lightflow projects on this device.',
+            'studio_render.text.font_library_empty': 'No custom fonts imported yet.',
+            'studio_render.text.font_library_hint': 'Import fonts licensed for your intended use. The library is shared across projects in this Blockbench profile.',
+            'studio_render.text.font_library_local': 'Imported fonts',
+            'studio_render.text.font_storage_failed': 'Could not access the local font library. Check that Blockbench can store local data.',
+            'studio_render.text.glow': 'Glow',
+            'studio_render.text.glow_radius': 'Radius (% of font size)',
+            'studio_render.text.highlight': 'Top highlight',
+            'studio_render.text.import_font': 'Import font…',
+            'studio_render.text.left': 'Left',
+            'studio_render.text.local_font': 'Local font',
+            'studio_render.text.local_hint': 'Local fonts come from this Blockbench profile’s library. Import the same file on another device to restore it there.',
+            'studio_render.text.missing_font': 'Unavailable',
+            'studio_render.text.nearest': 'Nearest (pixelated)',
+            'studio_render.text.outline': 'Outline',
+            'studio_render.text.overlay': '2D Overlay',
+            'studio_render.text.overlay_hint': 'Position is measured from the top left of the render. Size is relative to the shorter side.',
+            'studio_render.text.placement': 'Placement',
+            'studio_render.text.plane': 'Plane',
+            'studio_render.text.right': 'Right',
+            'studio_render.text.rotation': 'Rotation (XYZ°)',
+            'studio_render.text.screen_position': 'Position (X/Y %)',
+            'studio_render.text.screen_size': 'Size (%)',
+            'studio_render.text.thickness': 'Thickness (% of font size)',
+            'studio_render.text.title': 'Scene Text',
+            'studio_render.text.world_position': 'Position (XYZ)',
+            'studio_render.text.world_size': 'Size (scene units)',
+            'studio_render.text.placeholder': 'Type your text…',
+            'studio_render.text.default_text': 'Your text',
+            'studio_render.text.layout': 'Position',
+            'studio_render.text.advanced_dialog': 'Open dialog',
+            'studio_render.text.edit_target': 'Editing',
+            'studio_render.text.import_short': 'Add font',
+            'studio_render.text.dialog_short': 'Full editor',
+            'studio_render.text.align_anchor_short': 'Align',
+            'studio_render.text.place_short': 'Place',
+            'studio_render.text.letter_spacing': 'Tracking (%)',
+            'studio_render.text.line_spacing': 'Line height (%)',
+            'studio_render.text.anchor': 'Anchor',
+            'studio_render.text.anchor_tl': 'Top left',
+            'studio_render.text.anchor_tc': 'Top center',
+            'studio_render.text.anchor_tr': 'Top right',
+            'studio_render.text.anchor_cl': 'Middle left',
+            'studio_render.text.anchor_cc': 'Center',
+            'studio_render.text.anchor_cr': 'Middle right',
+            'studio_render.text.anchor_bl': 'Bottom left',
+            'studio_render.text.anchor_bc': 'Bottom center',
+            'studio_render.text.anchor_br': 'Bottom right',
+            'studio_render.text.snap': 'Snap to guides',
+            'studio_render.text.margin': 'Margin (%)',
+            'studio_render.text.place_overlay': 'Place on frame',
+            'studio_render.text.move_to_anchor': 'Align to anchor',
+            'studio_render.text.nudge_help': 'Drag to place. Arrows move 1%; Shift 5%, Alt 0.1%. Esc exits.'
         });
 
         Language.addTranslations('es', {
@@ -1230,7 +1310,85 @@
             'studio_render.option.rotation.target': 'Punto Focal',
             'studio_render.option.rotation.euler': 'Rotacion',
             'studio_render.frame.resize_hint': 'Redimensionar Marco - Alt: Desde el Centro, Ctrl: Cuadrado, Shift: Bloquear Proporcion',
-            'studio_render.frame.label': 'Marco de Render'
+            'studio_render.frame.label': 'Marco de Render',
+
+            // Texto de escena y biblioteca de fuentes
+            'studio_render.text.add': 'Añadir texto',
+            'studio_render.text.align': 'Alineación',
+            'studio_render.text.antialias': 'Antialiasing',
+            'studio_render.text.apply': 'Aplicar',
+            'studio_render.text.auto_filter': 'Automático (según la fuente)',
+            'studio_render.text.billboard': 'Billboard',
+            'studio_render.text.center': 'Centro',
+            'studio_render.text.color': 'Color',
+            'studio_render.text.content': 'Texto',
+            'studio_render.text.darklight': 'Sombra inferior',
+            'studio_render.text.description': 'Añade texto a la escena 3D o sobre el render final.',
+            'studio_render.text.edit': 'Editar texto',
+            'studio_render.text.effect_preview': 'Vista previa de efectos de texto',
+            'studio_render.text.effects': 'Efectos',
+            'studio_render.text.style_tab': 'Estilo',
+            'studio_render.text.typography': 'Tipografía',
+            'studio_render.text.finish_placing': 'Terminar colocación',
+            'studio_render.text.place_idle_hint': 'Arrastra en el marco o usa las flechas.',
+            'studio_render.text.empty': 'Escribe un texto primero.',
+            'studio_render.text.filter': 'Filtrado de textura',
+            'studio_render.text.font': 'Fuente',
+            'studio_render.text.font_import_failed': 'No se pudo importar la fuente. Usa un TTF, OTF o WOFF válido de hasta 4 MB.',
+            'studio_render.text.font_library': 'Biblioteca de fuentes',
+            'studio_render.text.font_library_desc': 'Importa fuentes para todos los proyectos de Lightflow en este dispositivo.',
+            'studio_render.text.font_library_empty': 'Aún no hay fuentes personalizadas.',
+            'studio_render.text.font_library_hint': 'Importa fuentes cuya licencia permita el uso que les darás. La biblioteca se comparte entre los proyectos de este perfil de Blockbench.',
+            'studio_render.text.font_library_local': 'Fuentes importadas',
+            'studio_render.text.font_storage_failed': 'No se pudo acceder a la biblioteca de fuentes. Comprueba que Blockbench pueda guardar datos locales.',
+            'studio_render.text.glow': 'Resplandor',
+            'studio_render.text.glow_radius': 'Radio (% del tamaño de fuente)',
+            'studio_render.text.highlight': 'Luz superior',
+            'studio_render.text.import_font': 'Importar fuente…',
+            'studio_render.text.left': 'Izquierda',
+            'studio_render.text.local_font': 'Fuente local',
+            'studio_render.text.local_hint': 'Las fuentes locales vienen de la biblioteca de este perfil de Blockbench. Importa el mismo archivo en otro dispositivo para recuperarlas allí.',
+            'studio_render.text.missing_font': 'No disponible',
+            'studio_render.text.nearest': 'Nearest (pixelado)',
+            'studio_render.text.outline': 'Contorno',
+            'studio_render.text.overlay': 'Superposición 2D',
+            'studio_render.text.overlay_hint': 'La posición se mide desde la esquina superior izquierda del render. El tamaño es relativo al lado más corto.',
+            'studio_render.text.placement': 'Colocación',
+            'studio_render.text.plane': 'Plano',
+            'studio_render.text.right': 'Derecha',
+            'studio_render.text.rotation': 'Rotación (XYZ°)',
+            'studio_render.text.screen_position': 'Posición (X/Y %)',
+            'studio_render.text.screen_size': 'Tamaño (%)',
+            'studio_render.text.thickness': 'Grosor (% del tamaño de fuente)',
+            'studio_render.text.title': 'Texto de escena',
+            'studio_render.text.world_position': 'Posición (XYZ)',
+            'studio_render.text.world_size': 'Tamaño (unidades de escena)',
+            'studio_render.text.placeholder': 'Escribe tu texto…',
+            'studio_render.text.default_text': 'Tu texto',
+            'studio_render.text.layout': 'Posición',
+            'studio_render.text.advanced_dialog': 'Abrir diálogo',
+            'studio_render.text.edit_target': 'Editando',
+            'studio_render.text.import_short': 'Añadir fuente',
+            'studio_render.text.dialog_short': 'Editor completo',
+            'studio_render.text.align_anchor_short': 'Alinear',
+            'studio_render.text.place_short': 'Colocar',
+            'studio_render.text.letter_spacing': 'Letras (%)',
+            'studio_render.text.line_spacing': 'Interlineado (%)',
+            'studio_render.text.anchor': 'Ancla',
+            'studio_render.text.anchor_tl': 'Arriba izquierda',
+            'studio_render.text.anchor_tc': 'Arriba centro',
+            'studio_render.text.anchor_tr': 'Arriba derecha',
+            'studio_render.text.anchor_cl': 'Centro izquierda',
+            'studio_render.text.anchor_cc': 'Centro',
+            'studio_render.text.anchor_cr': 'Centro derecha',
+            'studio_render.text.anchor_bl': 'Abajo izquierda',
+            'studio_render.text.anchor_bc': 'Abajo centro',
+            'studio_render.text.anchor_br': 'Abajo derecha',
+            'studio_render.text.snap': 'Ajustar a guías',
+            'studio_render.text.margin': 'Margen (%)',
+            'studio_render.text.place_overlay': 'Colocar en marco',
+            'studio_render.text.move_to_anchor': 'Alinear al ancla',
+            'studio_render.text.nudge_help': 'Arrastra para colocar. Flechas: 1%; Mayús 5%, Alt 0.1%. Esc para salir.'
         });
     }
 
@@ -1969,6 +2127,1745 @@
         normalized.camera.far = Math.max(normalized.camera.near + 0.001, normalized.camera.far);
         return normalized;
     }
+
+    /*
+ Copyright 2021 The Pixelify Sans Project Authors (https://github.com/eifetx/Pixelify-Sans)
+ Copyright 2012 The Press Start 2P Project Authors (cody@zone38.net), with Reserved Font Name "Press Start 2P".
+
+ This Font Software is licensed under the SIL Open Font License, Version 1.1.
+ This license is copied below, and is also available with a FAQ at:
+ https://scripts.sil.org/OFL
+
+
+ -----------------------------------------------------------
+ SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
+ -----------------------------------------------------------
+
+ PREAMBLE
+ The goals of the Open Font License (OFL) are to stimulate worldwide
+ development of collaborative font projects, to support the font creation
+ efforts of academic and linguistic communities, and to provide a free and
+ open framework in which fonts may be shared and improved in partnership
+ with others.
+
+ The OFL allows the licensed fonts to be used, studied, modified and
+ redistributed freely as long as they are not sold by themselves. The
+ fonts, including any derivative works, can be bundled, embedded,
+ redistributed and/or sold with any software provided that any reserved
+ names are not used by derivative works. The fonts and derivatives,
+ however, cannot be released under any other type of license. The
+ requirement for fonts to remain under this license does not apply
+ to any document created using the fonts or their derivatives.
+
+ DEFINITIONS
+ "Font Software" refers to the set of files released by the Copyright
+ Holder(s) under this license and clearly marked as such. This may
+ include source files, build scripts and documentation.
+
+ "Reserved Font Name" refers to any names specified as such after the
+ copyright statement(s).
+
+ "Original Version" refers to the collection of Font Software components as
+ distributed by the Copyright Holder(s).
+
+ "Modified Version" refers to any derivative made by adding to, deleting,
+ or substituting -- in part or in whole -- any of the components of the
+ Original Version, by changing formats or by porting the Font Software to a
+ new environment.
+
+ "Author" refers to any designer, engineer, programmer, technical
+ writer or other person who contributed to the Font Software.
+
+ PERMISSION & CONDITIONS
+ Permission is hereby granted, free of charge, to any person obtaining
+ a copy of the Font Software, to use, study, copy, merge, embed, modify,
+ redistribute, and sell modified and unmodified copies of the Font
+ Software, subject to the following conditions:
+
+ 1) Neither the Font Software nor any of its individual components,
+ in Original or Modified Versions, may be sold by itself.
+
+ 2) Original or Modified Versions of the Font Software may be bundled,
+ redistributed and/or sold with any software, provided that each copy
+ contains the above copyright notice and this license. These can be
+ included either as stand-alone text files, human-readable headers or
+ in the appropriate machine-readable metadata fields within text or
+ binary files as long as those fields can be easily viewed by the user.
+
+ 3) No Modified Version of the Font Software may use the Reserved Font
+ Name(s) unless explicit written permission is granted by the corresponding
+ Copyright Holder. This restriction only applies to the primary font name as
+ presented to the users.
+
+ 4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
+ Software shall not be used to promote, endorse or advertise any
+ Modified Version, except to acknowledge the contribution(s) of the
+ Copyright Holder(s) and the Author(s) or with their explicit written
+ permission.
+
+ 5) The Font Software, modified or unmodified, in part or in whole,
+ must be distributed entirely under this license, and must not be
+ distributed under any other license. The requirement for fonts to
+ remain under this license does not apply to any document created
+ using the Font Software.
+
+ TERMINATION
+ This license becomes null and void if any of the above conditions are
+ not met.
+
+ DISCLAIMER
+ THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+ EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
+ MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
+ OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
+ COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+ INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
+ DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
+ OTHER DEALINGS IN THE FONT SOFTWARE.
+    */
+    // Gzipped original TTFs from Google Fonts, embedded for standalone offline use.
+    const SCENE_TEXT_FONT_DATA = {
+        pixelify: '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',
+        arcade: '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'
+    };
+
+    function createSceneText() {
+        const elementType = 'lightflow_scene_text';
+        const fonts = new Map();
+        const localFonts = new Map();
+        const loads = new Map();
+        const rasters = new Map();
+        const overlays = new Map();
+        const linkedTexts = new Set();
+        const listeners = [];
+        let ElementType, controller, createAction, editAction, libraryAction, legacyProperty, standaloneEntry;
+        let previewProject, observer, dialog, textPanel, textPanelListener, textPanelOwner;
+        let textPanelRefreshQueued = false, syncingTextPanel = false, textPanelWorkspace = null;
+        let textPanelTab = 'text', textPanelTarget = '', textPanelSelectionKey = '';
+        let textPanelValues = {};
+        let database;
+        let previewFrame = 0;
+        let refreshQueued = false;
+        let generation = 0;
+        let enabled = false;
+
+        const label = name => translate('studio_render.text.' + name);
+        const modeIcons = {plane: 'crop_landscape', billboard: 'flip_to_front', overlay: 'subtitles'};
+        const builtinFonts = {
+            pixelify: {name: 'Pixelify Sans', pixel: true},
+            arcade: {name: 'Press Start 2P', pixel: true},
+            sans: {name: 'Sans Serif', family: 'sans-serif'}
+        };
+        const textAnchorIds = ['tl', 'tc', 'tr', 'cl', 'cc', 'cr', 'bl', 'bc', 'br'];
+        const effectDefaults = {
+            glow: {size: 14, color: '#ffc04a', max: 50},
+            outline: {size: 5, color: '#201818', max: 20},
+            highlight: {size: 7, color: '#fff8cf', max: 25},
+            darklight: {size: 7, color: '#853011', max: 30}
+        };
+
+        function vector(value, defaults, min, max) {
+            return defaults.map((fallback, i) => clamp(toNumber(value?.[i], fallback), min, max));
+        }
+
+        function normalizeColor(value, fallback) {
+            if (typeof value?.toHexString === 'function') value = value.toHexString();
+            return /^#[a-f\d]{6}$/i.test(value) ? value : fallback;
+        }
+
+        function normalize(entry) {
+            if (typeof entry?.id !== 'string' || !/^[a-z0-9_-]{1,80}$/i.test(entry.id)) return null;
+            const effects = Object.fromEntries(Object.entries(effectDefaults).map(([id, defaults]) => {
+                const effect = entry.effects?.[id];
+                return [id, {
+                    enabled: effect?.enabled === true,
+                    size: clamp(toNumber(effect?.size, defaults.size), 1, defaults.max),
+                    color: normalizeColor(effect?.color, defaults.color)
+                }];
+            }));
+            return {
+                id: entry.id,
+                text: Array.from(String(entry.text ?? '').slice(0, 1024).replace(/\r\n?/g, '\n'))
+                    .slice(0, 512).join('').split('\n').slice(0, 12).join('\n'),
+                mode: Object.hasOwn(modeIcons, entry.mode) ? entry.mode : 'plane',
+                font: typeof entry.font === 'string' && /^(?:pixelify|arcade|sans|local-[a-f\d]{40})$/.test(entry.font)
+                    ? entry.font : 'pixelify',
+                fontName: typeof entry.fontName === 'string' ? entry.fontName.slice(0, 100) : '',
+                textureFilter: ['nearest', 'antialias'].includes(entry.textureFilter) ? entry.textureFilter : 'auto',
+                color: normalizeColor(entry.color, '#ffffff'),
+                align: ['left', 'center', 'right'].includes(entry.align) ? entry.align : 'center',
+                effects,
+                worldPosition: vector(entry.worldPosition, [0, 12, 0], -16384, 16384),
+                rotation: vector(entry.rotation, [0, 0, 0], -360, 360),
+                worldSize: clamp(toNumber(entry.worldSize, 4), .05, 256),
+                screenPosition: vector(entry.screenPosition, [50, 85], 0, 100),
+                screenSize: clamp(toNumber(entry.screenSize, 8), .5, 60),
+                screenAnchor: textAnchorIds.includes(entry.screenAnchor) ? entry.screenAnchor : 'cc',
+                screenSnap: entry.screenSnap !== false,
+                screenMargin: clamp(toNumber(entry.screenMargin, 5), 0, 20),
+                letterSpacing: clamp(toNumber(entry.letterSpacing, 0), -15, 50),
+                lineSpacing: clamp(toNumber(entry.lineSpacing, 100), 50, 240)
+            };
+        }
+
+        function readLegacy(project) {
+            try {
+                const data = JSON.parse(project?.[elementType] || 'null');
+                if (data?.version !== 1 || !Array.isArray(data.layers)) return null;
+                const ids = new Set();
+                return data.layers.slice(0, 32).map(normalize).filter(entry => {
+                    if (!entry || ids.has(entry.id)) return false;
+                    ids.add(entry.id);
+                    return true;
+                });
+            } catch {
+                return null;
+            }
+        }
+
+        function textElements(project = getActiveProject()) {
+            return (project?.elements || []).filter(element => element.type === elementType);
+        }
+
+        function canEdit() {
+            return enabled && !!getActiveProject() && !activeRenderSession && !studioRecoveryPreflight;
+        }
+
+        function canCreate() {
+            return canEdit() && (Modes.edit || Modes.render);
+        }
+
+        function addElement(entry, parent = 'root') {
+            const element = new ElementType({}, entry.id);
+            element.applyText(entry);
+            element.name = entry.text.trim().split('\n')[0].slice(0, 64) || label('title');
+            element.sanitizeName();
+            if (!element.name) element.name = label('title');
+            element.addTo(parent).init();
+            element.createUniqueName();
+            return element;
+        }
+
+        function migrateLayers(project) {
+            const legacy = readLegacy(project);
+            if (!legacy) return;
+            const existing = new Set(project.elements.map(element => element.uuid));
+            for (const entry of legacy) {
+                if (existing.has(entry.id)) continue;
+                if (entry.mode === 'plane' && Format.euler_order && Format.euler_order !== 'XYZ') {
+                    const [x, y, z] = entry.rotation.map(angle => angle * Math.PI / 180);
+                    const euler = new THREE.Euler(x, y, z, 'XYZ').reorder(Format.euler_order);
+                    entry.rotation = [euler.x, euler.y, euler.z].map(angle => angle * 180 / Math.PI);
+                }
+                addElement(entry);
+            }
+            project[elementType] = '';
+        }
+
+        function openFontDatabase() {
+            if (database) return database;
+            database = new Promise((resolve, reject) => {
+                const request = indexedDB.open('lightflow_scene_text_fonts', 1);
+                request.onupgradeneeded = () => {
+                    request.result.createObjectStore('fonts', {keyPath: 'id'}).createIndex('name', 'name');
+                };
+                request.onsuccess = () => {
+                    const db = request.result;
+                    db.onversionchange = () => { db.close(); database = null; };
+                    resolve(db);
+                };
+                request.onerror = () => reject(request.error);
+                request.onblocked = () => reject(new Error('Font library is open in another instance'));
+            }).catch(error => { database = null; throw error; });
+            return database;
+        }
+
+        async function indexLocalFonts() {
+            const db = await openFontDatabase();
+            const current = generation;
+            await new Promise((resolve, reject) => {
+                const transaction = db.transaction('fonts');
+                const request = transaction.objectStore('fonts').index('name').openKeyCursor();
+                const entries = new Map();
+                request.onsuccess = () => {
+                    const cursor = request.result;
+                    if (!cursor) return;
+                    entries.set(cursor.primaryKey, cursor.key);
+                    cursor.continue();
+                };
+                transaction.onabort = () => reject(transaction.error);
+                transaction.oncomplete = () => {
+                    if (enabled && generation === current) for (const [id, name] of entries) localFonts.set(id, name);
+                    resolve();
+                };
+            });
+        }
+
+        async function getLocalFont(id) {
+            const db = await openFontDatabase();
+            return new Promise((resolve, reject) => {
+                const request = db.transaction('fonts').objectStore('fonts').get(id);
+                request.onsuccess = () => resolve(request.result);
+                request.onerror = () => reject(request.error);
+            });
+        }
+
+        async function saveLocalFont(font) {
+            const db = await openFontDatabase();
+            await new Promise((resolve, reject) => {
+                const transaction = db.transaction('fonts', 'readwrite');
+                transaction.objectStore('fonts').put(font);
+                transaction.oncomplete = () => resolve();
+                transaction.onabort = () => reject(transaction.error);
+            });
+        }
+
+        function installFont(id, details, bytes, persist = null) {
+            const current = generation;
+            const family = 'LightflowText_' + id.replace(/-/g, '_');
+            return new FontFace(family, bytes).load().then(async face => {
+                if (!enabled || generation !== current) return null;
+                if (persist && await persist() === false) return null;
+                if (!enabled || generation !== current) return null;
+                if (fonts.has(id)) return fonts.get(id);
+                document.fonts.add(face);
+                fonts.set(id, {...details, family, face});
+                for (const element of textElements()) {
+                    if (element.scene_text.font === id) controller.updateGeometry(element);
+                }
+                for (const linked of linkedTexts) {
+                    if (linked.entry.font === id) syncTextNode(linked.node, linked.entry, linked.scale);
+                }
+                refreshText();
+                return fonts.get(id);
+            });
+        }
+
+        function loadFont(id) {
+            if (fonts.has(id) || id === 'sans') return Promise.resolve(true);
+            if (loads.has(id)) return loads.get(id);
+            const current = generation;
+            const promise = Promise.resolve().then(async () => {
+                if (id.startsWith('local-')) {
+                    const stored = await getLocalFont(id);
+                    if (!stored || !enabled || generation !== current) return false;
+                    localFonts.set(id, stored.name);
+                    return !!await installFont(id, {name: stored.name}, stored.bytes);
+                }
+                const bytes = Uint8Array.from(atob(SCENE_TEXT_FONT_DATA[id]), char => char.charCodeAt(0));
+                const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+                const fontBytes = await new Response(stream).arrayBuffer();
+                if (!enabled || generation !== current) return false;
+                return !!await installFont(id, builtinFonts[id], fontBytes);
+            }).catch(error => {
+                console.warn('[Studio Render] Could not load scene text font.', error);
+                return false;
+            });
+            loads.set(id, promise);
+            return promise;
+        }
+
+        function rasterize(entry, cache = true) {
+            const font = fonts.get(entry.font) || builtinFonts.sans;
+            const nearest = entry.textureFilter === 'nearest' || (entry.textureFilter === 'auto' && !!font.pixel);
+            const signature = JSON.stringify([entry.text, font.family, entry.color, entry.align, entry.effects, nearest, entry.letterSpacing, entry.lineSpacing]);
+            const cached = cache ? rasters.get(entry.id) : null;
+            if (cached?.signature === signature) return cached;
+            const canvas = createCanvas(1, 1);
+            const ctx = canvas.getContext('2d');
+            // Measure at a stable em size, then limit extreme line lengths without
+            // changing the size ratios used by the viewport and final output.
+            const em = font.pixel ? 32 : 64;
+            const css = `${em}px ${font.family}`;
+            const tracking = (entry.letterSpacing || 0) * em / 100 + 'px';
+            ctx.font = css;
+            if ('letterSpacing' in ctx) ctx.letterSpacing = tracking;
+            const lines = entry.text.split('\n');
+            const metrics = lines.map(line => ctx.measureText(line));
+            const left = Math.ceil(Math.max(0, ...metrics.map(metric => metric.actualBoundingBoxLeft || 0)));
+            const width = Math.ceil(Math.max(em / 4, ...metrics.map(metric => Math.max(metric.width, metric.actualBoundingBoxRight || 0))));
+            const ascent = Math.ceil(Math.max(em, ...metrics.map(metric => metric.actualBoundingBoxAscent || 0)));
+            const descent = Math.ceil(Math.max(em / 4, ...metrics.map(metric => metric.actualBoundingBoxDescent || 0)));
+            const lineHeight = (ascent + descent) * (entry.lineSpacing || 100) / 100;
+            const {glow, outline, highlight, darklight} = entry.effects;
+            const effectSize = effect => effect.enabled ? Math.max(font.pixel ? 1 : .25, em * effect.size / 100) : 0;
+            const glowRadius = effectSize(glow);
+            const outlineWidth = effectSize(outline);
+            const shadeOffset = effectSize(darklight);
+            const lightOffset = effectSize(highlight);
+            const padding = 2 + Math.ceil(Math.max(glowRadius * 3, outlineWidth) + shadeOffset);
+            const logicalWidth = left + width + padding * 2;
+            const logicalHeight = Math.ceil(ascent + descent + (lines.length - 1) * lineHeight) + padding * 2;
+            const scale = Math.min(1, 2048 / Math.max(logicalWidth, logicalHeight));
+            canvas.width = Math.ceil(logicalWidth * scale);
+            canvas.height = Math.ceil(logicalHeight * scale);
+            const offsets = metrics.map(metric => {
+                const remaining = width - metric.width;
+                return padding + left + (entry.align === 'center' ? remaining / 2 : entry.align === 'right' ? remaining : 0);
+            });
+            const paintGlyphs = (target, color, yOffset = 0, stroke = false) => {
+                target.font = css;
+                if ('letterSpacing' in target) target.letterSpacing = tracking;
+                target.fillStyle = target.strokeStyle = color;
+                lines.forEach((line, index) => {
+                    const y = padding + ascent + index * lineHeight + yOffset;
+                    if (stroke) target.strokeText(line, offsets[index], y);
+                    else target.fillText(line, offsets[index], y);
+                });
+            };
+            if (glowRadius) {
+                const stamp = createCanvas(canvas.width, canvas.height);
+                const ink = stamp.getContext('2d');
+                ink.scale(scale, scale);
+                paintGlyphs(ink, glow.color, shadeOffset);
+                if (shadeOffset) paintGlyphs(ink, glow.color);
+                ctx.filter = `blur(${glowRadius * scale}px)`;
+                ctx.drawImage(stamp, 0, 0);
+                ctx.filter = 'none';
+            }
+            ctx.save();
+            ctx.scale(scale, scale);
+            if (outlineWidth) {
+                ctx.lineWidth = outlineWidth * 2;
+                ctx.lineJoin = font.pixel ? 'miter' : 'round';
+                paintGlyphs(ctx, outline.color, shadeOffset, true);
+                if (shadeOffset) paintGlyphs(ctx, outline.color, 0, true);
+            }
+            if (shadeOffset) paintGlyphs(ctx, darklight.color, shadeOffset);
+            paintGlyphs(ctx, entry.color);
+            ctx.restore();
+            if (lightOffset) {
+                // The portion of the glyph left after subtracting a lowered copy
+                // follows every top edge, including the edges inside counters.
+                const stamp = createCanvas(canvas.width, canvas.height);
+                const ink = stamp.getContext('2d');
+                ink.scale(scale, scale);
+                paintGlyphs(ink, highlight.color);
+                ink.globalCompositeOperation = 'destination-out';
+                paintGlyphs(ink, highlight.color, lightOffset);
+                ctx.drawImage(stamp, 0, 0);
+            }
+            const result = {signature, canvas, nearest, width: logicalWidth / em, height: logicalHeight / em};
+            if (cache) rasters.set(entry.id, result);
+            return result;
+        }
+
+        function releaseRenderable(node) {
+            const object = node?.userData.sceneTextRenderable;
+            if (!object) return;
+            object.removeFromParent();
+            // Sprites use shared Three.js geometry.
+            if (object.isMesh) object.geometry.dispose();
+            object.material.map.dispose();
+            object.material.dispose();
+            delete node.userData.sceneTextRenderable;
+        }
+
+        function releaseProjectText(project) {
+            for (const element of textElements(project)) releaseRenderable(project.nodes_3d[element.uuid]);
+        }
+
+        function sceneTextWorldDimensions(element) {
+            const entry = element.textConfig();
+            const image = rasterize(entry);
+            return [image.width * entry.worldSize, image.height * entry.worldSize];
+        }
+
+        function sceneTextScale(value) {
+            return Number.isFinite(value) ? Math.max(0.001, value) : 1;
+        }
+
+        function syncRenderable(element) {
+            const node = element.mesh;
+            if (!enabled || !node) return;
+            syncTextNode(node, element.textConfig(), element.scale);
+        }
+
+        function syncTextNode(node, entry, scale) {
+            if (entry.mode === 'overlay' || !entry.text.trim()) {
+                releaseRenderable(node);
+                return;
+            }
+            void loadFont(entry.font);
+            const image = rasterize(entry);
+            const current = node.userData.sceneTextRenderable;
+            const billboard = entry.mode === 'billboard';
+            const width = image.width * entry.worldSize * sceneTextScale(scale?.[0]);
+            const height = image.height * entry.worldSize * sceneTextScale(scale?.[1]);
+            if (current?.material.map.image === image.canvas && !!current.isSprite === billboard) {
+                current.scale.set(width, height, 1);
+                return;
+            }
+            releaseRenderable(node);
+            const map = new THREE.CanvasTexture(image.canvas);
+            if (image.nearest) {
+                map.magFilter = THREE.NearestFilter;
+                map.minFilter = THREE.NearestFilter;
+                map.generateMipmaps = false;
+            }
+            const parameters = {map, transparent: true, depthWrite: false, alphaTest: .01, toneMapped: false};
+            const object = billboard
+                ? new THREE.Sprite(new THREE.SpriteMaterial(parameters))
+                : new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({...parameters, side: THREE.DoubleSide}));
+            object.name = node.name;
+            object.isElement = true;
+            object.scale.set(width, height, 1);
+            node.userData.sceneTextRenderable = object;
+            node.add(object);
+        }
+
+        const linkedTextBridge = {
+            normalize,
+            mount(node, entry, scale, project) {
+                const linked = {node, entry, scale, project};
+                linkedTexts.add(linked);
+                const update = value => {
+                    linked.entry = value;
+                    syncTextNode(node, value, scale);
+                    scheduleRefresh();
+                };
+                update(entry);
+                return {update, dispose() {
+                    if (!linkedTexts.delete(linked)) return;
+                    releaseRenderable(node);
+                    rasters.delete(linked.entry.id);
+                    scheduleRefresh();
+                }};
+            },
+            refresh: scheduleRefresh,
+            edit(project, entry, commit) {
+                return edit(project, null, entry, commit);
+            }
+        };
+
+        function refreshText() {
+            refreshOverlay();
+            window.LightflowRequestPreviewRender?.({cause: 'studio_scene_text'});
+        }
+
+        function scheduleRefresh() {
+            if (!enabled || refreshQueued) return;
+            refreshQueued = true;
+            queueMicrotask(() => {
+                refreshQueued = false;
+                if (enabled) refreshText();
+            });
+        }
+
+        function activateProject(project = getActiveProject()) {
+            if (!enabled || !project || project !== getActiveProject()) return;
+            previewProject = project;
+            migrateLayers(project);
+            for (const element of textElements(project)) controller.updateAll(element);
+            refreshText();
+        }
+
+        // Frame-relative title coordinates: the anchor is a point inside the title,
+        // not a text alignment setting. Preview and export share the same layout.
+        function overlayAnchor(entry) {
+            const [vertical, horizontal] = entry.screenAnchor || 'cc';
+            return [horizontal === 'l' ? 0 : horizontal === 'r' ? 1 : 0.5,
+                vertical === 't' ? 0 : vertical === 'b' ? 1 : 0.5];
+        }
+
+        function overlayBounds(entry, image, width, height) {
+            const unit = Math.min(width, height) / 100;
+            const w = image.width * entry.screenSize * unit;
+            const h = image.height * entry.screenSize * unit;
+            const [ax, ay] = overlayAnchor(entry);
+            const px = width * entry.screenPosition[0] / 100;
+            const py = height * entry.screenPosition[1] / 100;
+            return {x: px - w * ax, y: py - h * ay, w, h, px, py};
+        }
+
+        function drawOverlay(ctx, width, height, layers) {
+            ctx.save();
+            for (const {entry, image} of layers) {
+                const {x, y, w, h} = overlayBounds(entry, image, width, height);
+                ctx.imageSmoothingEnabled = !image.nearest;
+                ctx.drawImage(image.canvas, x, y, w, h);
+            }
+            ctx.restore();
+        }
+
+
+        function visibleOverlayEntries(project) {
+            if (!project || project !== getActiveProject()) return [];
+            const hasLinkedOverlay = [...linkedTexts].some(linked => linked.project === project && linked.entry.mode === 'overlay');
+            if (!hasLinkedOverlay && !textElements(project).some(element => element.scene_text.mode === 'overlay')) return [];
+            const entries = [];
+            const append = entry => {
+                if (entry.mode === 'overlay' && entry.text.trim()) entries.push(entry);
+            };
+            function visit(elements) {
+                for (const element of elements) {
+                    if (element.visibility === false) continue;
+                    if (element.type === elementType) append(element.textConfig());
+                    if (hasLinkedOverlay && element.type === 'lightflow_scene_instance') {
+                        for (const entry of window.LightflowSceneLinks?.visibleSceneTextOverlays?.(element) || []) append(entry);
+                    }
+                    if (Array.isArray(element.children)) visit(element.children);
+                }
+            }
+            visit(Outliner.root || []);
+            return entries;
+        }
+
+        function overlayLayers(project) {
+            return visibleOverlayEntries(project).map(entry => {
+                void loadFont(entry.font);
+                return {entry, image: rasterize(entry)};
+            });
+        }
+
+        function refreshOverlay() {
+            if (!enabled) return;
+            const layers = overlayLayers(previewProject);
+            const previews = layers.length ? [...collectStudioRenderPreviews()].filter(preview =>
+                preview.canvas?.parentElement === preview.node && preview.node?.isConnected) : [];
+            for (const [preview, canvas] of overlays) {
+                if (previews.includes(preview)) continue;
+                observer?.unobserve(preview.node);
+                canvas.remove();
+                overlays.delete(preview);
+            }
+            for (const preview of previews) {
+                let canvas = overlays.get(preview);
+                if (!canvas) {
+                    canvas = createCanvas(1, 1);
+                    canvas.className = 'studio_render_scene_text_overlay';
+                    canvas.setAttribute('aria-hidden', 'true');
+                    canvas.style.cssText = 'position:absolute;pointer-events:none;z-index:2;';
+                    preview.node.append(canvas);
+                    overlays.set(preview, canvas);
+                    observer?.observe(preview.node);
+                }
+                const rect = StudioRenderFrame.node && StudioRenderFrame.preview === preview
+                    ? getFrameRectForPreview(preview, currentSettings)
+                    : {x: 0, y: 0, width: preview.node.clientWidth, height: preview.node.clientHeight};
+                const p = preview.canvas;
+                canvas.style.left = `${p.offsetLeft + rect.x}px`;
+                canvas.style.top = `${p.offsetTop + rect.y}px`;
+                canvas.style.width = `${rect.width}px`;
+                canvas.style.height = `${rect.height}px`;
+                const density = Math.min(devicePixelRatio || 1, 2);
+                const width = Math.max(1, Math.round(rect.width * density));
+                const height = Math.max(1, Math.round(rect.height * density));
+                if (canvas.width !== width) canvas.width = width;
+                if (canvas.height !== height) canvas.height = height;
+                const ctx = canvas.getContext('2d');
+                ctx.clearRect(0, 0, width, height);
+                const active = activeOverlayText();
+                const activeLayer = active && layers.find(layer => layer.entry.id === active.uuid);
+                canvas.style.pointerEvents = activeLayer ? 'auto' : 'none';
+                canvas.style.cursor = activeLayer ? 'crosshair' : '';
+                canvas.style.touchAction = activeLayer ? 'none' : '';
+                let placement = overlayGesture || overlayKeyEdit;
+                if (placement?.element !== active) placement = null;
+                const positioned = placement?.position && activeLayer
+                    ? {...activeLayer.entry, screenPosition: placement.position} : activeLayer?.entry;
+                drawOverlay(ctx, width, height, positioned && positioned !== activeLayer?.entry
+                    ? layers.map(layer => layer === activeLayer ? {...layer, entry: positioned} : layer)
+                    : layers);
+                if (activeLayer) drawOverlayGuides(ctx, width, height, positioned, activeLayer.image,
+                    placement?.snapped, density);
+            }
+        }
+
+        let overlayTool, previousOverlayTool, overlayGesture, overlayKeyEdit, overlayToolListeners;
+        const overlayArrowAxes = {
+            ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1]
+        };
+
+        function selectedOverlayText() {
+            if (!canCreate() || Outliner.selected.length !== 1) return null;
+            const element = Outliner.selected[0];
+            if (element.type !== elementType || element.locked || element.scene_text.mode !== 'overlay'
+                || !element.scene_text.text.trim() || !getActiveProject()?.elements?.includes(element)) return null;
+            for (let node = element; node && node !== 'root'; node = node.parent) {
+                if (node.visibility === false) return null;
+            }
+            return element;
+        }
+
+        function activeOverlayText() {
+            return overlayTool && Toolbox.selected === overlayTool && !dialog ? selectedOverlayText() : null;
+        }
+
+        function selectOverlayTool() {
+            if (!overlayTool || !selectedOverlayText()) return false;
+            if (Toolbox.selected !== overlayTool) {
+                previousOverlayTool = Toolbox.selected;
+                overlayTool.select();
+            }
+            return Toolbox.selected === overlayTool;
+        }
+
+        function leaveOverlayTool() {
+            if (!overlayTool || Toolbox.selected !== overlayTool) return;
+            const previous = previousOverlayTool;
+            const fallback = BarItems.move_tool;
+            if (previous !== overlayTool && previous?.select && Condition(previous.condition)) previous.select();
+            else fallback?.select();
+        }
+
+        function drawOverlayGuides(ctx, width, height, entry, image, snapped, density) {
+            const margin = entry.screenMargin / 100;
+            const x = width * margin, y = height * margin;
+            const bounds = overlayBounds(entry, image, width, height);
+            const guideLines = [
+                [width / 2, 0, width / 2, height],
+                [0, height / 2, width, height / 2]
+            ];
+            const activeLines = [];
+            if (snapped?.[0] != null) activeLines.push([snapped[0] * width / 100, 0, snapped[0] * width / 100, height]);
+            if (snapped?.[1] != null) activeLines.push([0, snapped[1] * height / 100, width, snapped[1] * height / 100]);
+            function lines(segments) {
+                ctx.beginPath();
+                for (const line of segments) {
+                    ctx.moveTo(line[0], line[1]);
+                    ctx.lineTo(line[2], line[3]);
+                }
+                ctx.stroke();
+            }
+            ctx.save();
+            ctx.lineWidth = density;
+            ctx.shadowColor = '#141416';
+            ctx.shadowBlur = 2 * density;
+            ctx.strokeStyle = 'rgba(242, 245, 250, .54)';
+            ctx.setLineDash([4 * density, 4 * density]);
+            if (margin) ctx.strokeRect(x, y, width - 2 * x, height - 2 * y);
+            lines(guideLines);
+            ctx.setLineDash([]);
+            const accent = getComputedStyle(document.body).getPropertyValue('--color-accent').trim() || '#58b8fd';
+            ctx.strokeStyle = accent;
+            ctx.fillStyle = accent;
+            lines(activeLines);
+            ctx.strokeRect(bounds.x, bounds.y, bounds.w, bounds.h);
+            ctx.fillRect(bounds.px - 2.5 * density, bounds.py - 2.5 * density, 5 * density, 5 * density);
+            ctx.restore();
+        }
+
+        function overlayPoint(event, rect) {
+            return [(event.clientX - rect.left) * 100 / rect.width,
+                (event.clientY - rect.top) * 100 / rect.height];
+        }
+
+        function roundOverlayPosition(value) {
+            return Math.min(100, Math.max(0, Math.round(value * 100) / 100));
+        }
+
+        function snapOverlayPosition(position, entry, image, layers, rect, free) {
+            const snapped = [null, null];
+            if (!entry.screenSnap || free) return {position: position.map(roundOverlayPosition), snapped};
+            const bounds = overlayBounds(entry, image, rect.width, rect.height);
+            const offsets = [[bounds.x - bounds.px, bounds.x + bounds.w / 2 - bounds.px, bounds.x + bounds.w - bounds.px],
+                [bounds.y - bounds.py, bounds.y + bounds.h / 2 - bounds.py, bounds.y + bounds.h - bounds.py]];
+            return {position: position.map((percent, axis) => {
+                const dimension = axis ? rect.height : rect.width;
+                const raw = percent * dimension / 100;
+                let chosen = raw, best = 7;
+                const consider = (target, offset, guide = target) => {
+                    const value = target - offset;
+                    const distance = Math.abs(value - raw);
+                    if (value < 0 || value > dimension || distance >= best) return;
+                    best = distance;
+                    chosen = value;
+                    snapped[axis] = guide * 100 / dimension;
+                };
+                const margin = entry.screenMargin * dimension / 100;
+                const [start, middle, end] = offsets[axis];
+                // Place the visual box, not just its pivot, on the safe frame.
+                consider(margin, start);
+                consider(dimension / 2, middle);
+                consider(dimension - margin, end);
+                for (const other of layers) {
+                    if (other.entry.id === entry.id) continue;
+                    const box = overlayBounds(other.entry, other.image, rect.width, rect.height);
+                    const a = axis ? box.y : box.x, size = axis ? box.h : box.w;
+                    consider(a + size / 2, middle);
+                    consider(a, start);
+                    consider(a + size, end);
+                    // Consistent gap between adjacent titles, scaled to the frame.
+                    const gap = Math.min(rect.width, rect.height) * 0.02;
+                    consider(a - gap, end, a);
+                    consider(a + size + gap, start, a + size);
+                }
+                return roundOverlayPosition(chosen * 100 / dimension);
+            }), snapped};
+        }
+
+        function overlayMove(event) {
+            const gesture = overlayGesture;
+            if (!gesture || gesture.pointerId !== event.pointerId) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            if (activeOverlayText() !== gesture.element || !gesture.canvas.isConnected) return endOverlayGesture(false);
+            const rect = gesture.canvas.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) return endOverlayGesture(false);
+            const point = overlayPoint(event, rect).map((value, i) => value + gesture.offset[i]);
+            const current = gesture.element.textConfig();
+            const result = snapOverlayPosition(point, current, rasterize(current), gesture.layers, rect, event.altKey);
+            gesture.position = result.position;
+            gesture.snapped = result.snapped;
+            scheduleOverlayToolDraw();
+        }
+
+        let overlayToolFrame = 0;
+        function scheduleOverlayToolDraw() {
+            if (overlayToolFrame) return;
+            overlayToolFrame = requestAnimationFrame(() => {
+                overlayToolFrame = 0;
+                refreshOverlay();
+            });
+        }
+
+        function commitOverlayPosition(edit) {
+            if (!edit || activeOverlayText() !== edit.element || !edit.position) return;
+            const entry = edit.element.textConfig();
+            if (entry.screenPosition.some((value, i) => value !== edit.position[i])) {
+                commitTextEdit(edit.element, {...entry, screenPosition: edit.position});
+            }
+        }
+
+        function endOverlayGesture(commit) {
+            const gesture = overlayGesture;
+            if (!gesture) return;
+            overlayGesture = null;
+            if (gesture.canvas.hasPointerCapture?.(gesture.pointerId)) gesture.canvas.releasePointerCapture(gesture.pointerId);
+            if (commit) commitOverlayPosition(gesture);
+            refreshOverlay();
+        }
+
+        function finishOverlayKeyEdit(commit) {
+            const edit = overlayKeyEdit;
+            overlayKeyEdit = null;
+            if (commit) commitOverlayPosition(edit);
+            if (edit) scheduleOverlayToolDraw();
+        }
+
+        function registerOverlayTools() {
+            overlayTool = new Tool('studio_render_place_scene_text', {
+                name: 'studio_render.text.place_overlay',
+                description: 'studio_render.text.nudge_help',
+                icon: 'open_with', category: 'tools', modes: ['edit', 'render'], selectElements: false,
+                condition: () => !!selectedOverlayText(),
+                onSelect() { refreshOverlay(); queueMicrotask(syncTextPlacementState); },
+                onUnselect() {
+                    endOverlayGesture(false);
+                    finishOverlayKeyEdit(false);
+                    refreshOverlay();
+                    queueMicrotask(syncTextPlacementState);
+                }
+            });
+            const scope = overlayToolListeners = new AbortController();
+            const listen = (target, type, fn) => target.addEventListener(type, fn, {capture: true, signal: scope.signal});
+            listen(window, 'pointerdown', event => {
+                const element = activeOverlayText();
+                const canvas = event.target;
+                if (!element || overlayGesture || Undo.current_save || event.button !== 0 || !event.isPrimary
+                    || !canvas.classList?.contains('studio_render_scene_text_overlay')) return;
+                const rect = canvas.getBoundingClientRect();
+                if (rect.width <= 0 || rect.height <= 0) return;
+                finishOverlayKeyEdit(true);
+                const entry = element.textConfig(), point = overlayPoint(event, rect);
+                const box = overlayBounds(entry, rasterize(entry), rect.width, rect.height);
+                const x = point[0] * rect.width / 100, y = point[1] * rect.height / 100;
+                const inside = x >= box.x && y >= box.y && x <= box.x + box.w && y <= box.y + box.h;
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                overlayGesture = {element, canvas, pointerId: event.pointerId, start: point,
+                    offset: inside ? entry.screenPosition.map((value, i) => value - point[i]) : [0, 0],
+                    layers: overlayLayers(getActiveProject()), waitForDrag: inside};
+                canvas.setPointerCapture?.(event.pointerId);
+                if (!inside) overlayMove(event);
+            });
+            listen(window, 'pointermove', event => {
+                const gesture = overlayGesture;
+                if (gesture?.pointerId !== event.pointerId) return;
+                if (gesture.waitForDrag) {
+                    const rect = gesture.canvas.getBoundingClientRect();
+                    const point = overlayPoint(event, rect);
+                    if (Math.hypot((point[0] - gesture.start[0]) * rect.width, (point[1] - gesture.start[1]) * rect.height) / 100 < 2) return;
+                    gesture.waitForDrag = false;
+                }
+                overlayMove(event);
+            });
+            listen(window, 'pointerup', event => {
+                if (overlayGesture?.pointerId !== event.pointerId) return;
+                if (!overlayGesture.waitForDrag) overlayMove(event);
+                endOverlayGesture(true);
+                event.preventDefault();
+                event.stopImmediatePropagation();
+            });
+            for (const type of ['pointercancel', 'lostpointercapture']) listen(window, type, event => {
+                if (overlayGesture?.pointerId === event.pointerId) endOverlayGesture(false);
+            });
+            listen(window, 'blur', event => {
+                if (event.target !== window) return;
+                endOverlayGesture(false);
+                finishOverlayKeyEdit(false);
+            });
+            listen(window, 'keydown', event => {
+                const element = activeOverlayText();
+                if (!element || event.ctrlKey || event.metaKey || event.isComposing || Dialog.open || Menu.open || document.querySelector('dialog[open]')
+                    || event.target.closest?.('input, textarea, select, [contenteditable], [role="textbox"], [role="spinbutton"]')) return;
+                if (event.key === 'Escape') {
+                    event.preventDefault();
+                    event.stopImmediatePropagation();
+                    endOverlayGesture(false);
+                    finishOverlayKeyEdit(false);
+                    leaveOverlayTool();
+                    return;
+                }
+                const move = overlayArrowAxes[event.key];
+                const widget = event.target.closest?.('button, [role="button"], [role="tab"], [role="menuitem"]');
+                if (!move || overlayGesture || Undo.current_save ||
+                    (widget && widget !== textPanel?.form?.form_data.place?.node)) return;
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                if (overlayKeyEdit?.element !== element) overlayKeyEdit = {
+                    element, position: element.textConfig().screenPosition, held: new Set()
+                };
+                overlayKeyEdit.held.add(event.key);
+                const step = event.altKey ? 0.1 : event.shiftKey ? 5 : 1;
+                overlayKeyEdit.position = overlayKeyEdit.position.map((value, i) => roundOverlayPosition(value + step * move[i]));
+                scheduleOverlayToolDraw();
+            });
+            listen(window, 'keyup', event => {
+                if (!overlayKeyEdit?.held.delete(event.key)) return;
+                event.stopImmediatePropagation();
+                if (!overlayKeyEdit.held.size) finishOverlayKeyEdit(true);
+            });
+            listeners.push(Blockbench.on('update_selection select_project unselect_project close_project select_mode', () => {
+                if (overlayGesture?.element !== activeOverlayText()) endOverlayGesture(false);
+                if (overlayKeyEdit?.element !== activeOverlayText()) finishOverlayKeyEdit(false);
+                if (Toolbox.selected === overlayTool && !selectedOverlayText()) leaveOverlayTool();
+                scheduleOverlayToolDraw();
+            }));
+        }
+
+        function disposeOverlayTools() {
+            endOverlayGesture(false);
+            finishOverlayKeyEdit(false);
+            leaveOverlayTool();
+            overlayToolListeners?.abort();
+            overlayToolListeners = null;
+            if (overlayToolFrame) cancelAnimationFrame(overlayToolFrame);
+            overlayToolFrame = 0;
+            overlayTool?.delete();
+            overlayTool = previousOverlayTool = null;
+        }
+
+
+        function closeDialog() {
+            if (previewFrame) cancelAnimationFrame(previewFrame);
+            previewFrame = 0;
+            dialog?.hide();
+            dialog = null;
+        }
+
+        function selectLocalFont(callback) {
+            const input = document.createElement('input');
+            input.type = 'file';
+            input.accept = '.ttf,.otf,.woff,.woff2';
+            const current = generation;
+            input.addEventListener('change', async () => {
+                const file = input.files?.[0];
+                if (!file || !enabled || generation !== current) return;
+                try {
+                    if (file.size > 4 * 1024 * 1024 || !/\.(ttf|otf|woff2?)$/i.test(file.name)) throw new Error('Unsupported font');
+                    const bytes = await file.arrayBuffer();
+                    const hash = new Uint8Array(await window.crypto.subtle.digest('SHA-256', bytes));
+                    const id = 'local-' + [...hash.slice(0, 20)].map(value => value.toString(16).padStart(2, '0')).join('');
+                    if (!enabled || generation !== current) return;
+                    const name = localFonts.get(id) || file.name.replace(/\.[^.]+$/, '').slice(0, 100);
+                    const font = await installFont(id, {name}, bytes, () => saveLocalFont({id, name, bytes}).catch(error => {
+                        if (enabled && generation === current) Blockbench.showQuickMessage(label('font_storage_failed'), 3500);
+                        return false;
+                    }));
+                    if (!font || !enabled || generation !== current) return;
+                    localFonts.set(id, name);
+                    loads.delete(id);
+                    callback(id);
+                } catch (error) {
+                    if (enabled && generation === current) Blockbench.showQuickMessage(label('font_import_failed'), 3500);
+                }
+            }, {once: true});
+            input.click();
+        }
+
+        async function openFontLibrary(selected) {
+            const current = generation;
+            try { await indexLocalFonts(); }
+            catch {
+                if (enabled && generation === current) Blockbench.showQuickMessage(label('font_storage_failed'), 3500);
+                return;
+            }
+            if (!enabled || generation !== current) return;
+            closeDialog();
+            const options = Object.fromEntries(localFonts);
+            const entries = Object.keys(options);
+            const owner = dialog = new Dialog({
+                id: 'studio_render_font_library', title: label('font_library'), width: 440,
+                form: {
+                    hint: {type: 'info', text: label('font_library_hint')},
+                    ...(entries.length ? {
+                        font: {type: 'select', label: label('font_library_local'), options, value: options[selected] ? selected : entries[0]}
+                    } : {empty: {type: 'info', text: label('font_library_empty')}})
+                },
+                buttons: [label('import_font'), 'dialog.close'], confirmIndex: 0, cancelIndex: 1,
+                onConfirm() {
+                    selectLocalFont(id => { if (dialog === owner) void openFontLibrary(id); });
+                    return false;
+                },
+                onCancel() { closeDialog(); return false; }
+            });
+            owner.show();
+        }
+
+        function sceneTextEditorForm(entry, panel = false) {
+            const options = Object.fromEntries(Object.entries(builtinFonts).map(([id, font]) => [id, font.name]));
+            for (const [id, name] of localFonts) options[id] = name;
+            if (!options[entry.font]) options[entry.font] = `${entry.fontName || label('local_font')} (${label('missing_font')})`;
+            const field = (type, name, value, extra = {}) => ({type, label: label(name), value, ...extra});
+            const world = result => result.mode !== 'overlay';
+            const overlay = result => result.mode === 'overlay';
+            const editEffects = result => result?.tab === 'effects';
+            const editLayout = result => panel ? result?.tab === 'layout' : !editEffects(result);
+            const editText = result => !editEffects(result) && (!panel || result?.tab !== 'layout');
+            const tabs = {text: label('content'), effects: label(panel ? 'style_tab' : 'effects'), ...(panel ? {layout: label('layout')} : {})};
+            const tab = panel ? textPanelTab : 'text';
+            const sharedTabs = window.LightManagerUI?.formDesign?.tabs?.({value: tab, label: label('title'),
+                options: Object.fromEntries(Object.entries(tabs).map(([id, name]) => [id, {name}]))});
+            const form = {
+                tab: sharedTabs || {type: 'select', value: tab, options: tabs},
+                text: field('textarea', 'content', entry.text, {height: panel ? 76 : 80, placeholder: label('placeholder')}),
+                mode: field('select', 'placement', entry.mode, {options: Object.fromEntries(Object.keys(modeIcons).map(id => [id, label(id)]))}),
+                font: field('select', 'font', entry.font, {options}),
+                textureFilter: field('select', 'filter', entry.textureFilter, {
+                    options: {auto: label('auto_filter'), nearest: label('nearest'), antialias: label('antialias')}
+                }),
+                color: field('color', 'color', entry.color),
+                align: field('select', 'align', entry.align, {options: {left: label('left'), center: label('center'), right: label('right')}}),
+                worldPosition: field('vector', 'world_position', entry.worldPosition, {dimensions: 3, step: .25, condition: world}),
+                rotation: field('vector', 'rotation', entry.rotation, {dimensions: 3, step: 1, condition: result => result.mode === 'plane'}),
+                worldSize: field('number', 'world_size', entry.worldSize, {min: .05, max: 256, step: .25, condition: world}),
+                screenPosition: field('vector', 'screen_position', entry.screenPosition, {dimensions: 2, min: 0, max: 100, step: 1, condition: overlay}),
+                screenSize: field('number', 'screen_size', entry.screenSize, {min: .5, max: 60, step: .5, condition: overlay}),
+                screenAnchor: field('select', 'anchor', entry.screenAnchor, {options: Object.fromEntries(textAnchorIds.map(id => [id, label('anchor_' + id)])), condition: overlay}),
+                screenSnap: field('checkbox', 'snap', entry.screenSnap, {condition: overlay}),
+                screenMargin: field('number', 'margin', entry.screenMargin, {min: 0, max: 20, step: 1, condition: overlay}),
+                letterSpacing: field('number', 'letter_spacing', entry.letterSpacing, {min: -15, max: 50, step: 1}),
+                lineSpacing: field('number', 'line_spacing', entry.lineSpacing, {min: 50, max: 240, step: 5}),
+                hint: {type: 'info', text: label('overlay_hint'), condition: overlay},
+                local: {type: 'info', text: label('local_hint'), condition: result => result.font?.startsWith('local-')}
+            };
+            for (const [id, row] of Object.entries(form)) {
+                if (id === 'tab') continue;
+                const condition = row.condition;
+                const placement = ['mode', 'worldPosition', 'rotation', 'worldSize', 'screenPosition', 'screenSize', 'screenAnchor', 'screenSnap', 'screenMargin', 'hint'].includes(id);
+                row.condition = result => (placement ? editLayout(result) : editText(result)) && (!condition || condition(result));
+            }
+            const effectPreview = !panel && window.LightManagerUI?.formDesign?.preview?.({
+                alt: 'studio_render.text.effect_preview', height: 88, condition: editEffects
+            });
+            if (effectPreview) form.preview = effectPreview;
+            for (const [id, defaults] of Object.entries(effectDefaults)) {
+                const effect = entry.effects[id];
+                const showDetails = result => editEffects(result) && result[id];
+                form[id] = field('checkbox', id, effect.enabled, {condition: editEffects});
+                form[id + 'Size'] = field('number', id === 'glow' ? 'glow_radius' : 'thickness', effect.size,
+                    {condition: showDetails, min: 1, max: defaults.max, step: 1});
+                form[id + 'Color'] = field('color', 'color', effect.color, {condition: showDetails});
+            }
+            return {form, effectPreview, editEffects};
+        }
+
+        function textFromForm(entry, result) {
+            return normalize({...entry, ...result,
+                fontName: !Object.hasOwn(result, 'font') || result.font === entry.font ? (localFonts.get(entry.font) || entry.fontName) : (localFonts.get(result.font) || ''),
+                effects: Object.fromEntries(Object.keys(effectDefaults).map(id => [id, {
+                    enabled: result[id] ?? entry.effects[id].enabled,
+                    size: result[id + 'Size'] ?? entry.effects[id].size,
+                    color: result[id + 'Color'] ?? entry.effects[id].color
+                }]))
+            });
+        }
+
+        function commitTextEdit(element, candidate, undoLabel = label('edit')) {
+            const project = getActiveProject();
+            if (!candidate || !canEdit() || !project?.elements.includes(element) || element.locked || Undo.current_save) return false;
+            const before = element.textConfig();
+            const next = normalize({...before, ...candidate, id: element.uuid});
+            if (JSON.stringify(next) === JSON.stringify(before)) return false;
+            Undo.initEdit({elements: [element]});
+            element.applyText(next);
+            controller.updateAll(element);
+            Undo.finishEdit(undoLabel);
+            if (next.mode !== before.mode) window.updateSelection?.();
+            scheduleRefresh();
+            scheduleTextPanel();
+            return true;
+        }
+
+        async function edit(project, element = null, draft = {}, commitLinked = null) {
+            await indexLocalFonts().catch(() => {});
+            if (!canEdit() || project !== getActiveProject() || (element && !project.elements.includes(element))) return;
+            closeDialog();
+            const editing = element || commitLinked;
+            const entry = normalize({...element?.textConfig(), ...draft, id: commitLinked ? draft.id : element?.uuid || guid()});
+            const {form, effectPreview, editEffects} = sceneTextEditorForm(entry);
+            const entryFromForm = result => textFromForm(entry, result);
+            const owner = dialog = new Dialog({
+                id: 'studio_render_scene_text', title: label(editing ? 'edit' : 'add'), width: 460,
+                form: (window.LightManagerUI?.prepareForm || (value => value))(form),
+                buttons: [label(editing ? 'apply' : 'add'), label('import_font'), 'dialog.cancel'],
+                confirmIndex: 0, cancelIndex: 2,
+                onFormChange(result) {
+                    if (!effectPreview || !editEffects(result)) return;
+                    if (previewFrame) cancelAnimationFrame(previewFrame);
+                    previewFrame = requestAnimationFrame(async () => {
+                        previewFrame = 0;
+                        const value = entryFromForm(result);
+                        await loadFont(value.font);
+                        if (dialog !== owner || !editEffects(owner.getFormResult())) return;
+                        const current = entryFromForm(owner.getFormResult());
+                        const {canvas, nearest} = rasterize({...current, text: current.text.trim() || 'Aa'}, false);
+                        const scale = Math.min(2, 400 / canvas.width, 140 / canvas.height);
+                        const sample = createCanvas(Math.max(1, Math.round(canvas.width * scale)), Math.max(1, Math.round(canvas.height * scale)));
+                        const ctx = sample.getContext('2d');
+                        ctx.imageSmoothingEnabled = !nearest;
+                        ctx.drawImage(canvas, 0, 0, sample.width, sample.height);
+                        const preview = owner.form.form_data.preview;
+                        if (preview?.image) preview.image.style.imageRendering = nearest ? 'pixelated' : 'auto';
+                        preview?.setValue(sample.toDataURL());
+                    });
+                },
+                onConfirm(result) {
+                    const layer = entryFromForm(result);
+                    if (!commitLinked && !layer.text.trim()) {
+                        Blockbench.showQuickMessage(label('empty'), 2000);
+                        return false;
+                    }
+                    if (!canEdit() || project !== getActiveProject() || Undo.current_save) return false;
+                    if (commitLinked) {
+                        if (!commitLinked(layer)) return false;
+                    } else if (element) {
+                        if (!project.elements.includes(element) || element.locked) return false;
+                        commitTextEdit(element, layer);
+                    } else {
+                        if (!canCreate()) return false;
+                        Undo.initEdit({outliner: true, elements: [], selection: true});
+                        const created = addElement(layer, getCurrentGroup() || 'root');
+                        unselectAll();
+                        created.select();
+                        Undo.finishEdit(label('add'), {outliner: true, elements: [created], selection: true});
+                    }
+                    scheduleRefresh();
+                    closeDialog();
+                    return false;
+                },
+                onButton(index) {
+                    if (index === 1) {
+                        selectLocalFont(font => {
+                            if (dialog === owner) void edit(project, element, {...entryFromForm(owner.getFormResult()), font}, commitLinked);
+                        });
+                        return false;
+                    }
+                },
+                onCancel() { closeDialog(); return false; }
+            });
+            owner.show();
+        }
+
+        function selectedTexts() {
+            const project = getActiveProject();
+            const selected = Outliner.selected;
+            if (!project || !selected.length || Group.selected?.length
+                || !selected.every(element => element.type === elementType && project.elements.includes(element))) return [];
+            return selected;
+        }
+
+        function selectedText(selection = selectedTexts()) {
+            return selection.find(element => element.uuid === textPanelTarget) || selection[selection.length - 1] || null;
+        }
+
+        function placeTextAtAnchor(element) {
+            const cfg = element.textConfig();
+            if (cfg.mode !== 'overlay') return false;
+            const [vertical, horizontal] = cfg.screenAnchor;
+            const margin = cfg.screenMargin;
+            return commitTextEdit(element, {screenPosition: [horizontal === 'l' ? margin : horizontal === 'r' ? 100 - margin : 50,
+                vertical === 't' ? margin : vertical === 'b' ? 100 - margin : 50]}, label('move_to_anchor'));
+        }
+
+        function textPanelForm(element, selection) {
+            if (!element) return {};
+            const {form} = sceneTextEditorForm(element.textConfig(), true);
+            const action = (id, shortId, icon, click, condition, primary = false) => ({
+                type: 'action_button', text: shortId ? label(shortId) : '', title: label(id), icon, semantic_button: true,
+                click, condition, background: primary ? 'var(--color-button)' : 'transparent'
+            });
+            const forOwner = fn => () => {
+                if (element === selectedText() && !element.locked && canEdit()) fn(element);
+            };
+            const overlay = r => r.tab === 'layout' && r.mode === 'overlay';
+            const canPlace = result => selection.length === 1 && overlay(result);
+            form.place = action('place_overlay', 'place_overlay', 'open_with', forOwner(() => {
+                if (Toolbox.selected === overlayTool) leaveOverlayTool();
+                else selectOverlayTool();
+                syncTextPlacementState();
+            }), canPlace, true);
+            form.alignAnchor = action('move_to_anchor', null, 'my_location', forOwner(placeTextAtAnchor), overlay);
+            form.nudgeHint = {type: 'info', text: label('nudge_help'),
+                condition: result => canPlace(result) && Toolbox.selected === overlayTool};
+            form.importFont = action('import_font', null, 'font_download', forOwner(owner => {
+                selectLocalFont(font => {
+                    if (owner !== selectedText()) return;
+                    commitTextEdit(owner, {font, fontName: localFonts.get(font) || ''});
+                    syncTextPanel(true);
+                });
+            }), r => r.tab === 'text');
+            form.dialog = action('advanced_dialog', 'dialog_short', 'open_in_new', forOwner(owner => void edit(getActiveProject(), owner)), r => r.tab === 'text');
+            const target = selection.length > 1 ? {editTarget: {
+                type: 'select', label: label('edit_target'), value: element.uuid,
+                options: Object.fromEntries(selection.map((item, index) => [item.uuid, (index + 1) + '. ' + item.name]))
+            }} : {};
+            const {tab, text, font, color, align, letterSpacing, lineSpacing, textureFilter, importFont, dialog,
+                mode, worldPosition, rotation, worldSize, screenAnchor, screenPosition, screenSize, screenSnap, screenMargin,
+                place, alignAnchor, nudgeHint, hint, local, ...effects} = form;
+            const styleTab = result => result.tab === 'effects';
+            const design = window.LightManagerUI?.formDesign;
+            const formatRow = labelKey => design?.subsection?.({value: label(labelKey), condition: styleTab}) ||
+                {type: 'info', text: label(labelKey), condition: styleTab};
+            const alignIcons = {left: 'format_align_left', center: 'format_align_center', right: 'format_align_right'};
+            const alignment = design?.inlineSelect?.({
+                label: label('align'), description: label('align'), value: align.value, condition: align.condition,
+                multi_select: false, options: Object.fromEntries(Object.entries(align.options)
+                    .map(([id, name]) => [id, {name, icon: alignIcons[id]}]))
+            }) || align;
+            font.searchable = Object.keys(font.options).length > 7;
+            Object.assign(letterSpacing, {condition: styleTab, reset_value: 0});
+            Object.assign(lineSpacing, {condition: styleTab, reset_value: 100});
+            textureFilter.condition = styleTab;
+            screenPosition.default = [50, 85];
+            const positionVector = FormElement.types.custom_vector && design?.vector
+                ? design.vector({...screenPosition, type: 'custom_vector', axis_labels: true})
+                : screenPosition;
+            return {...target, tab, text, font, importFont, color, align: alignment, local, dialog,
+                typographyHeader: formatRow('typography'), letterSpacing, lineSpacing, textureFilter,
+                effectsHeader: formatRow('effects'), ...effects,
+                mode, place, nudgeHint, screenAnchor, alignAnchor, screenPosition: positionVector, screenSize, screenSnap, screenMargin,
+                worldPosition, rotation, worldSize};
+        }
+
+        function bindTextWorkspace() {
+            const workspace = window.LightManagerUI?.workspace;
+            if (!textPanel || workspace === textPanelWorkspace) return;
+            textPanelWorkspace?.unregister?.(textPanel);
+            textPanelWorkspace = workspace || null;
+            textPanelWorkspace?.register?.(textPanel);
+        }
+
+        function syncTextPlacementState() {
+            const form = textPanel?.form;
+            const button = form?.form_data.place?.node;
+            if (!button) return;
+            const active = !!overlayTool && Toolbox.selected === overlayTool && selectedOverlayText() === textPanelOwner;
+            const title = label(active ? 'finish_placing' : 'place_overlay');
+            button.setAttribute('aria-pressed', String(active));
+            button.setAttribute('aria-label', title);
+            button.title = active ? label('nudge_help') : label('place_idle_hint');
+            const caption = button.querySelector('span');
+            if (caption) caption.textContent = title;
+            form.update?.();
+        }
+
+        function syncTextPanel(rebuild = false) {
+            if (!enabled || !textPanel?.form || syncingTextPanel) return;
+            bindTextWorkspace();
+            const selection = selectedTexts();
+            const element = selectedText(selection), form = textPanel.form;
+            const selectionKey = selection.length > 1 ? JSON.stringify(selection.map(item => [item.uuid, item.name])) : '';
+            const next = textPanelForm(element, selection);
+            const changedOwner = textPanelOwner !== element;
+            if (changedOwner || rebuild || textPanelSelectionKey !== selectionKey) {
+                syncingTextPanel = true;
+                try {
+                    textPanelOwner = element;
+                    textPanelSelectionKey = selectionKey;
+                    textPanelTarget = element?.uuid || '';
+                    form.form_config = (window.LightManagerUI?.prepareForm || (fields => fields))(next);
+                    form.buildForm();
+                    textPanel.node.querySelector('textarea')?.setAttribute('aria-label', label('content'));
+                    if (form.form_data.screenPosition?.options?.type === 'vector')
+                        form.form_data.screenPosition.inputs_container?.classList.add('lf-text-screen-axes');
+                    syncTextPlacementState();
+                    form.updateValues?.({cause: 'setup'});
+                    textPanelValues = form.getResult();
+                } finally { syncingTextPanel = false; }
+                if (changedOwner && element && Modes.render) textPanelWorkspace?.select?.(textPanel);
+                textPanelWorkspace?.refreshEditInspector?.();
+                if (changedOwner && element && element.scene_text.font?.startsWith('local-')) void loadFont(element.scene_text.font);
+                return;
+            }
+            if (!element) return;
+            syncingTextPanel = true;
+            try {
+                for (const [key, spec] of Object.entries(next)) {
+                    if (!Object.hasOwn(spec, 'value') || key === 'tab') continue;
+                    const field = form.form_data[key];
+                    if (!field || JSON.stringify(normalizeTextPanelValue(field.getValue?.())) === JSON.stringify(spec.value)) continue;
+                    field.setValue?.(spec.value);
+                }
+                form.updateValues?.({cause: 'setup'});
+                textPanelValues = form.getResult();
+            } finally { syncingTextPanel = false; }
+        }
+
+        function normalizeTextPanelValue(value) {
+            return typeof value?.toHexString === 'function' ? value.toHexString() : value;
+        }
+
+        function scheduleTextPanel() {
+            if (!enabled || textPanelRefreshQueued) return;
+            textPanelRefreshQueued = true;
+            queueMicrotask(() => {
+                textPanelRefreshQueued = false;
+                syncTextPanel();
+            });
+        }
+
+        function registerTextPanel() {
+            textPanel = new Panel('studio_render_text_properties', {
+                name: label('title'), icon: 'title', growable: true, resizable: true, fixed_height: false,
+                condition: {project: true, method: () => !!selectedText()
+                    && (Modes.render || window.LightManagerUI?.workspace?.isEditInspector?.('studio_render_text_properties'))},
+                default_position: {slot: 'right_bar', height: 325, sidebar_index: 1, float_size: [330, 360]},
+                mode_positions: {edit: {slot: 'left_bar', attached_to: 'uv', attached_index: 1, sidebar_index: 1},
+                    render: {slot: 'right_bar', height: 325, folded: false, sidebar_index: 2,
+                    attached_to: Panels.light_properties ? 'light_properties' : '', attached_index: 5}},
+                insert_after: 'transform', form: {}
+            });
+            bindTextWorkspace();
+            textPanelListener = textPanel.form.on('change', ({result, changed_keys}) => {
+                if (syncingTextPanel || !result || !textPanelOwner || textPanelOwner !== selectedText()) return;
+                if (['text', 'effects', 'layout'].includes(result.tab)) textPanelTab = result.tab;
+                if (result.editTarget && result.editTarget !== textPanelOwner.uuid && selectedTexts().some(item => item.uuid === result.editTarget)) {
+                    textPanelTarget = result.editTarget;
+                    syncTextPanel(true);
+                    textPanel.form.form_data.editTarget?.node?.querySelector('[tabindex="0"]')?.focus();
+                    return;
+                }
+                const previous = textPanelValues;
+                textPanelValues = result;
+                const keys = Array.isArray(changed_keys) && changed_keys.length ? changed_keys : Object.keys(result).filter(key =>
+                    JSON.stringify(normalizeTextPanelValue(result[key])) !== JSON.stringify(normalizeTextPanelValue(previous[key])));
+                const entry = textPanelOwner.textConfig();
+                const fields = Object.fromEntries(keys.filter(key => Object.hasOwn(entry, key) ||
+                    Object.keys(effectDefaults).some(id => [id, id + 'Size', id + 'Color'].includes(key)))
+                    .map(key => [key, result[key]]));
+                if (!Object.keys(fields).length) return;
+                if (!commitTextEdit(textPanelOwner, textFromForm(entry, fields))) scheduleTextPanel();
+            });
+            listeners.push(
+                Blockbench.addCSS(`
+                    #panel_studio_render_text_properties {
+                        container: lf-text-inspector / inline-size;
+                        min-width: 0;
+                        min-height: 0;
+                        overflow: auto;
+                    }
+                    #panel_studio_render_text_properties > .form {
+                        display: grid;
+                        grid-template-columns: minmax(0, 1fr) 72px 30px;
+                        align-content: start;
+                        align-items: center;
+                        gap: 4px 6px;
+                        padding: 8px 10px 12px;
+                        min-width: 0;
+                    }
+                    #panel_studio_render_text_properties > .form > .dialog_bar {
+                        grid-column: 1 / -1;
+                        min-width: 0;
+                        max-width: 100%;
+                        margin: 0;
+                    }
+                    #panel_studio_render_text_properties .form_bar_tab { margin-bottom: 4px; }
+                    #panel_studio_render_text_properties .form_bar_text {
+                        display: block;
+                        padding: 0;
+                        margin: 0 0 4px;
+                        height: auto !important;
+                    }
+                    #panel_studio_render_text_properties .form_bar_text > .name_space_left { display: none; }
+                    #panel_studio_render_text_properties .form_bar_text textarea {
+                        box-sizing: border-box;
+                        display: block;
+                        width: 100% !important;
+                        min-height: 64px;
+                        padding: 8px 10px;
+                        border: 1px solid var(--color-border);
+                        border-radius: var(--lf-radius-control, 8px);
+                        background: var(--color-back);
+                        color: var(--color-text);
+                        font: inherit;
+                        line-height: 1.4;
+                        resize: vertical;
+                    }
+                    #panel_studio_render_text_properties :is(button, textarea, [role="button"]):focus-visible {
+                        outline: 2px solid var(--color-accent);
+                        outline-offset: -2px;
+                    }
+                    #panel_studio_render_text_properties .lf-dropdown-row { padding-inline: 0 !important; }
+                    #panel_studio_render_text_properties .lf-dropdown-label { color: var(--color-subtle_text) !important; }
+                    #panel_studio_render_text_properties > .form > :is(.form_bar_font, .form_bar_screenAnchor) { grid-column: 1 / 3; }
+                    #panel_studio_render_text_properties > .form > :is(.form_bar_importFont, .form_bar_alignAnchor) { grid-column: 3; }
+                    #panel_studio_render_text_properties :is(.form_bar_importFont, .form_bar_alignAnchor) .light_manager_action_button {
+                        width: 30px !important;
+                        min-width: 30px !important;
+                        background: var(--color-button) !important;
+                    }
+                    #panel_studio_render_text_properties .form_bar_align .horizontal_select_label {
+                        display: none;
+                    }
+                    #panel_studio_render_text_properties .form_bar_align .light_manager_horizontal_select {
+                        max-width: 118px;
+                        margin-inline-start: auto;
+                    }
+                    #panel_studio_render_text_properties .form_bar_align .horizontal_select_icon { margin: 0 !important; }
+                    #panel_studio_render_text_properties .form_bar_align .horizontal_select_btn { min-height: 28px; }
+                    #panel_studio_render_text_properties .form_bar_dialog .light_manager_action_button {
+                        color: var(--color-subtle_text) !important;
+                        justify-content: flex-start;
+                    }
+                    #panel_studio_render_text_properties .form_bar_place .light_manager_action_button {
+                        width: 100% !important;
+                        min-height: 32px;
+                    }
+                    #panel_studio_render_text_properties .form_bar_place button[aria-pressed="true"] {
+                        background: var(--color-accent) !important;
+                        color: var(--color-accent_text, var(--color-back)) !important;
+                    }
+                    #panel_studio_render_text_properties .form_bar_place button[aria-pressed="true"] > .icon { color: inherit !important; }
+                    #panel_studio_render_text_properties :is(.form_bar_nudgeHint, .form_bar_local) {
+                        margin: 0 0 4px !important;
+                    }
+                    #panel_studio_render_text_properties :is(.form_bar_nudgeHint, .form_bar_local) > * {
+                        font-size: 11px !important;
+                        line-height: 1.4 !important;
+                        color: var(--color-subtle_text) !important;
+                    }
+                    #panel_studio_render_text_properties :is(.form_bar_screenPosition, .form_bar_worldPosition, .form_bar_rotation) {
+                        flex-direction: column !important;
+                        flex-wrap: nowrap !important;
+                        align-items: stretch !important;
+                        height: auto !important;
+                    }
+                    #panel_studio_render_text_properties .lf-text-screen-axes {
+                        flex-direction: row !important;
+                        gap: 8px !important;
+                    }
+                    #panel_studio_render_text_properties .lf-text-screen-axes > div { flex: 1 1 0; min-width: 0; }
+                    #panel_studio_render_text_properties .lf-text-screen-axes input[type="range"] { display: none !important; }
+                    #panel_studio_render_text_properties .lf-text-screen-axes .slider_input_combo { min-width: 0 !important; }
+                    #panel_studio_render_text_properties .lf-text-screen-axes .numeric_input { flex: 1 1 0 !important; min-width: 0; }
+                    #panel_studio_render_text_properties .lf-text-screen-axes input[type="number"],
+                    #panel_studio_render_text_properties .lf-text-screen-axes .lf-number-input { min-width: 0 !important; }
+                    #panel_studio_render_text_properties :is(.form_bar_letterSpacing, .form_bar_lineSpacing, .form_bar_screenSize, .form_bar_screenMargin) .lf-slider-track {
+                        display: none !important;
+                    }
+                    #panel_studio_render_text_properties :is(.form_bar_letterSpacing, .form_bar_lineSpacing, .form_bar_screenSize, .form_bar_screenMargin) > .tool.widget {
+                        display: grid !important;
+                        grid-template-columns: minmax(0, 1fr) 58px auto !important;
+                        align-items: center;
+                        height: 30px !important;
+                        min-height: 30px !important;
+                        width: 100% !important;
+                        margin: 0 !important;
+                        padding-inline: 0 !important;
+                    }
+                    #panel_studio_render_text_properties :is(.form_bar_letterSpacing, .form_bar_lineSpacing, .form_bar_screenSize, .form_bar_screenMargin) .slider_input_combo {
+                        grid-area: 1 / 2 !important;
+                        justify-content: flex-end;
+                        min-width: 0 !important;
+                        width: 100% !important;
+                        margin: 0 !important;
+                    }
+                    #panel_studio_render_text_properties :is(.form_bar_letterSpacing, .form_bar_lineSpacing, .form_bar_screenSize, .form_bar_screenMargin) .numeric_input {
+                        flex: 1 1 0 !important;
+                        min-width: 0 !important;
+                    }
+                    #panel_studio_render_text_properties :is(.form_bar_letterSpacing, .form_bar_lineSpacing, .form_bar_screenSize, .form_bar_screenMargin) .combo_slider_label {
+                        grid-area: 1 / 1 !important;
+                        width: auto !important;
+                        min-width: 0 !important;
+                        white-space: normal !important;
+                        line-height: 1.2;
+                    }
+                    #panel_studio_render_text_properties :is(.form_bar_letterSpacing, .form_bar_lineSpacing, .form_bar_screenSize, .form_bar_screenMargin) .lf-slider-reset {
+                        grid-area: 1 / 3 !important;
+                    }
+                    #panel_studio_render_text_properties :is(.lf-text-screen-axes, .form_bar_letterSpacing, .form_bar_lineSpacing, .form_bar_screenSize, .form_bar_screenMargin) .lf-number-input {
+                        background: var(--color-back) !important;
+                        border: 1px solid var(--color-border) !important;
+                        border-radius: var(--lf-radius-control, 8px);
+                    }
+                    @container lf-text-inspector (min-width: 235px) {
+                        #panel_studio_render_text_properties > .form > .form_bar_color { grid-column: 1; }
+                        #panel_studio_render_text_properties > .form > .form_bar_align { grid-column: 2 / 4; }
+                        #panel_studio_render_text_properties .form_bar_align .light_manager_horizontal_select { width: 108px !important; }
+                    }
+                `),
+                Blockbench.on('update_selection finished_edit undo redo select_project unselect_project close_project select_mode', scheduleTextPanel),
+                Blockbench.on('plugin_loaded', plugin => { if (plugin?.id === 'light_manager') syncTextPanel(true); })
+            );
+            void indexLocalFonts().then(() => syncTextPanel(true)).catch(() => {});
+            syncTextPanel(true);
+        }
+
+        function createTextFromPanel() {
+            if (!canCreate() || Undo.current_save) return;
+            const layer = normalize({id: guid(), text: label('default_text')});
+            Undo.initEdit({outliner: true, elements: [], selection: true});
+            const element = addElement(layer, getCurrentGroup() || 'root');
+            unselectAll();
+            element.select();
+            Undo.finishEdit(label('add'), {outliner: true, elements: [element], selection: true});
+            textPanelTab = 'text';
+            syncTextPanel(true);
+            if (Modes.render) {
+                textPanelWorkspace?.select?.(textPanel);
+                (textPanel?.getHostPanel?.() || textPanel)?.fold?.(false);
+            } else textPanelWorkspace?.refreshEditInspector?.();
+            scheduleRefresh();
+            requestAnimationFrame(() => {
+                if (selectedText() !== element) return;
+                const input = textPanel?.node.querySelector('textarea');
+                input?.focus();
+                input?.select();
+            });
+        }
+
+        function registerElement() {
+            class SceneTextElement extends OutlinerElement {
+                constructor(data, uuid) {
+                    super(data, uuid);
+                    for (const property of Object.values(SceneTextElement.properties)) property.reset(this);
+                    this.extend(data || {});
+                }
+
+                get origin() { return this.position; }
+                get icon() { return modeIcons[this.scene_text.mode] || 'title'; }
+                get movable() { return enabled && this.scene_text.mode !== 'overlay'; }
+                get rotatable() { return enabled && this.scene_text.mode === 'plane'; }
+                get resizable() { return this.movable; }
+
+                // Blockbench's Resize gizmo snapshots size() and passes cumulative world-space
+                // deltas. The Transform size sliders pass a modifier of the current dimension.
+                size() {
+                    const [width, height] = sceneTextWorldDimensions(this);
+                    return [width * this.scale[0], height * this.scale[1], 0];
+                }
+
+                getSize(axis) { return this.size()[axis]; }
+
+                resize(value, axis, negative = false) {
+                    if (!this.resizable || (axis !== 0 && axis !== 1)) return;
+                    const dimension = sceneTextWorldDimensions(this)[axis];
+                    if (!(dimension > 0)) return;
+                    const size = typeof value === 'function'
+                        ? value(this.getSize(axis))
+                        : (this.temp_data?.old_size?.[axis] ?? this.getSize(axis)) + value * (negative ? -1 : 1);
+                    this.scale[axis] = sceneTextScale(size / dimension);
+                    this.preview_controller.updateGeometry(this);
+                }
+
+                getWorldCenter() { return this.mesh.getWorldPosition(new THREE.Vector3()); }
+
+                getTypeBehavior(key) {
+                    if (key === 'movable') return this.movable;
+                    if (key === 'rotatable') return this.rotatable;
+                    if (key === 'resizable') return this.resizable;
+                    return super.getTypeBehavior(key);
+                }
+
+                extend(data) {
+                    for (const property of Object.values(SceneTextElement.properties)) property.merge(this, data);
+                    this.scale = [sceneTextScale(this.scale?.[0]), sceneTextScale(this.scale?.[1]), 1];
+                    this.applyText(normalize({...this.scene_text, id: this.uuid, worldPosition: this.position, rotation: this.rotation}));
+                    this.sanitizeName();
+                    return this;
+                }
+
+                applyText({id, worldPosition, rotation, ...appearance}) {
+                    this.position = worldPosition;
+                    this.rotation = rotation;
+                    this.scene_text = appearance;
+                }
+
+                textConfig() {
+                    return normalize({...this.scene_text, id: this.uuid, worldPosition: this.position, rotation: this.rotation});
+                }
+
+                static behavior = {unique_name: true, movable: true, rotatable: true, resizable: true, parent_types: ['root', 'group', 'armature_bone']};
+            }
+
+            ElementType = SceneTextElement;
+            Object.assign(ElementType.prototype, {
+                title: label('title'), type: elementType, needsUniqueName: true,
+                name_regex: () => Format.node_name_regex ?? 'a-zA-Z0-9_',
+                buttons: [Outliner.buttons.locked, Outliner.buttons.visibility],
+                menu: new Menu(['studio_render_edit_scene_text', '_', ...Outliner.control_menu_group, '_', 'rename', 'delete'])
+            });
+            for (const [name, type, value] of [
+                ['name', 'string', label('title')], ['position', 'vector', [0, 12, 0]], ['rotation', 'vector', [0, 0, 0]],
+                ['scale', 'vector', [1, 1, 1]], ['visibility', 'boolean', true], ['scene_text', 'object', {}]
+            ]) new Property(ElementType, type, name, {default: value});
+
+            controller = new NodePreviewController(ElementType, {
+                setup(element) {
+                    NodePreviewController.prototype.setup.call(this, element);
+                    const node = element.mesh;
+                    // The native picker queries element roots without recursing.
+                    node.geometry = new THREE.BufferGeometry();
+                    node.raycast = (raycaster, intersections) => {
+                        if (Modes.paint) return;
+                        for (let parent = node; parent; parent = parent.parent) if (!parent.visible) return;
+                        node.userData.sceneTextRenderable?.raycast(raycaster, intersections);
+                    };
+                    this.updateGeometry(element);
+                },
+                updateTransform(element) {
+                    NodePreviewController.prototype.updateTransform.call(this, element);
+                    if (element.scene_text.mode !== 'plane') element.mesh.rotation.set(0, 0, 0);
+                },
+                updateGeometry(element) {
+                    syncRenderable(element);
+                    scheduleRefresh();
+                },
+                updateVisibility(element) {
+                    NodePreviewController.prototype.updateVisibility.call(this, element);
+                    scheduleRefresh();
+                },
+                remove(element) {
+                    releaseRenderable(element.mesh);
+                    rasters.delete(element.uuid);
+                    NodePreviewController.prototype.remove.call(this, element);
+                    scheduleRefresh();
+                }
+            });
+            // Existing projects keep their Outliner records when the plugin reloads.
+            for (const project of ModelProject.all) {
+                for (const element of textElements(project)) {
+                    if (!Array.isArray(element.scale)) ElementType.properties.scale.reset(element);
+                    Object.setPrototypeOf(element, ElementType.prototype);
+                }
+            }
+            OutlinerElement.registerType(ElementType, elementType);
+        }
+
+        function register() {
+            enabled = true;
+            if (typeof ResizeObserver === 'function') observer = new ResizeObserver(refreshOverlay);
+            legacyProperty = new Property(ModelProject, 'string', elementType, {default: '', export: false});
+            registerElement();
+            if (typeof registerOverlayTools === 'function') registerOverlayTools();
+            registerTextPanel();
+            createAction = new Action('studio_render_scene_text', {
+                name: 'studio_render.text.add', description: 'studio_render.text.description', icon: 'title', category: 'edit',
+                condition: canCreate, click: createTextFromPanel
+            });
+            editAction = new Action('studio_render_edit_scene_text', {
+                name: 'studio_render.text.advanced_dialog', icon: 'edit', category: 'edit',
+                condition: () => canEdit() && !!selectedText() && !selectedText().locked,
+                click() { const element = selectedText(); if (element) void edit(getActiveProject(), element); }
+            });
+            libraryAction = new Action('studio_render_font_library', {
+                name: 'studio_render.text.font_library', description: 'studio_render.text.font_library_desc',
+                icon: 'font_download', category: 'tools', click: () => void openFontLibrary()
+            });
+            MenuBar.addAction(libraryAction, MenuBar.menus.filter ? 'filter' : 'tools');
+            standaloneEntry = {id: 'studio_render_scene_text_standalone', name: createAction.name, icon: createAction.icon,
+                condition: () => !BarItems.light_manager_add_light_menu && canCreate(), click: createAction.click};
+            BarItems.add_element?.side_menu?.addAction(standaloneEntry);
+            listeners.push(
+                Blockbench.on('select_project', ({project} = {}) => activateProject(project)),
+                Blockbench.on('unselect_project close_project', ({project} = {}) => {
+                    if (project && previewProject !== project) return;
+                    releaseProjectText(previewProject);
+                    previewProject = null;
+                    rasters.clear();
+                    closeDialog();
+                    refreshOverlay();
+                }),
+                Blockbench.on('update_interface studio_render_frame_visibility', refreshOverlay),
+                Blockbench.on('finished_edit undo redo', () => {
+                    if (overlays.size || linkedTexts.size) scheduleRefresh();
+                }),
+                window.Codecs?.project?.on?.('parsed', () => activateProject())
+            );
+            activateProject();
+            window.LightflowSceneText = linkedTextBridge;
+            Blockbench.dispatchEvent('lightflow_scene_text_bridge_changed');
+        }
+
+        function dispose() {
+            enabled = false;
+            generation++;
+            if (window.LightflowSceneText === linkedTextBridge) {
+                delete window.LightflowSceneText;
+                Blockbench.dispatchEvent('lightflow_scene_text_bridge_changed');
+            }
+            for (const linked of linkedTexts) releaseRenderable(linked.node);
+            linkedTexts.clear();
+            closeDialog();
+            if (typeof disposeOverlayTools === 'function') disposeOverlayTools();
+            textPanelListener?.delete?.();
+            if (textPanel) {
+                textPanelWorkspace?.unregister?.(textPanel);
+                textPanel.delete?.();
+            }
+            textPanel = textPanelOwner = textPanelWorkspace = null;
+            BarItems.add_element?.side_menu?.removeAction(standaloneEntry);
+            createAction?.delete();
+            editAction?.delete();
+            libraryAction?.delete();
+            legacyProperty?.delete();
+            listeners.splice(0).forEach(listener => listener?.delete?.());
+            observer?.disconnect();
+            observer = null;
+            overlays.forEach(canvas => canvas.remove());
+            overlays.clear();
+            for (const project of ModelProject.all) releaseProjectText(project);
+            rasters.clear();
+            fonts.forEach(font => document.fonts.delete(font.face));
+            fonts.clear();
+            localFonts.clear();
+            loads.clear();
+            database?.then(db => db.close(), () => {});
+            database = null;
+            previewProject = null;
+            window.LightflowRequestPreviewRender?.({cause: 'studio_scene_text_unload'});
+        }
+
+        return {register, dispose, refreshOverlay, async prepare(project) {
+            if (!enabled) return [];
+            const entries = textElements(project);
+            const fontIds = new Set(entries.map(element => element.scene_text.font));
+            for (const linked of linkedTexts) {
+                if (linked.project === project) fontIds.add(linked.entry.font);
+            }
+            await Promise.all([...fontIds].map(loadFont));
+            return enabled ? overlayLayers(project) : [];
+        }, composite(canvas, layers) {
+            if (layers.length) drawOverlay(canvas.getContext('2d'), canvas.width, canvas.height, layers);
+        }};
+    }
+
+    const sceneText = createSceneText();
 
     function getActiveProject() {
         return typeof Project !== 'undefined' ? Project : null;
@@ -3470,17 +5367,6 @@
         );
     }
 
-    function studioRenderNeedsShadowWarmup() {
-        if (!window.LightElement || !Array.isArray(LightElement.all)) return false;
-
-        return LightElement.all.some(element => {
-            if (!element || element.has_shadow === false) return false;
-            const previewResolution = Number(element.shadow_resolution) || 0;
-            const studioResolution = Number(element.studio_shadow_resolution) || 0;
-            return studioResolution > 0 && studioResolution !== previewResolution;
-        });
-    }
-
     function synchronizeStudioRenderLighting(renderPreview, renderSession) {
         if (renderSession?.lightingPrepared) return;
         /*
@@ -4850,12 +6736,6 @@
             reader.onabort = () => reject(new Error('Reading the encoded PNG was cancelled.'));
             reader.readAsDataURL(blob);
         });
-    }
-
-    function createTemporaryImageUrl(blob) {
-        const url = URL.createObjectURL(blob);
-        setTimeout(() => URL.revokeObjectURL(url), 120000);
-        return url;
     }
 
     async function copyImageToClipboard(image) {
@@ -8074,11 +9954,6 @@
         return state;
     }
 
-    function hideViewportComposerOverlay() {
-        // GPU composition is drawn into the viewport framebuffer, so there is
-        // no persistent DOM overlay to hide or accidentally misalign.
-    }
-
     function updateAdaptiveViewportBloom(state, elapsed, profile) {
         if (!profile.adaptive) return;
         state.composerMs = state.composerMs > 0 ? state.composerMs * 0.9 + elapsed * 0.1 : elapsed;
@@ -9039,6 +10914,46 @@
             durationMs: Math.max(0, performance.now() - startedAt) };
     }
 
+    function pauseStudioTextureAnimations() {
+        const started = performance.now();
+        studioTexturePauseTime = started;
+        const animator = window.TextureAnimator;
+        // Older hosts capture nextFrame in a running interval rather than
+        // looking up the method when the tick fires.
+        const legacyInterval = animator?.isPlaying && animator.interval;
+        if (legacyInterval) clearInterval(legacyInterval);
+        const guards = new Map();
+        let paused = true;
+        // The regular viewport clock and the animation timeline both call the
+        // native animator. Leave its playing flag and displayed frame intact.
+        for (const name of ['playAnimationFrame', 'nextFrame']) {
+            const original = animator?.[name];
+            if (typeof original !== 'function') continue;
+            const guard = function (...args) {
+                if (!paused) return original.apply(this, args);
+            };
+            animator[name] = guard;
+            guards.set(name, {original, guard});
+        }
+        return () => {
+            const now = performance.now();
+            studioTexturePausedDuration += now - started;
+            studioTexturePauseTime = null;
+            paused = false;
+            for (const [name, {original, guard}] of guards) {
+                if (animator[name] === guard) animator[name] = original;
+            }
+            if (animator?.isPlaying && Number.isFinite(animator.start_timecode)) {
+                animator.start_timecode += Math.max(0, now - Math.max(started, animator.start_timecode));
+            }
+            if (legacyInterval && animator.isPlaying && animator.interval === legacyInterval) {
+                const frame = animator.frame_total;
+                animator.start();
+                animator.frame_total = frame;
+            }
+        };
+    }
+
     async function renderWithSettings(inputSettings, options = {}) {
         const sourcePreview = getPreview();
         if (!sourcePreview) {
@@ -9068,11 +10983,20 @@
             return;
         }
 
-        if (activeRenderSession || studioRecoveryPreflight || window.LightManagerStudioRenderSession) {
+        if (activeRenderSession || studioRecoveryPreflight || studioTexturePauseTime !== null || window.LightManagerStudioRenderSession) {
             Blockbench.showQuickMessage(translate('studio_render.message.render_in_progress'));
             return;
         }
 
+        const resumeTextures = pauseStudioTextureAnimations();
+        try {
+            return await renderStudioFrame({sourcePreview, normalized, bloomSettings, anglePreset, frameRect, outputSize}, options);
+        } finally {
+            resumeTextures();
+        }
+    }
+
+    async function renderStudioFrame({sourcePreview, normalized, bloomSettings, anglePreset, frameRect, outputSize}, options) {
         // Capture the same viewport state used to resolve the crop, before
         // checkpointing, global shading changes or user input between tiles.
         let cameraSourcePreview = anglePreset ? null : snapshotCameraSource(sourcePreview);
@@ -9082,6 +11006,7 @@
         journalStudioRenderAttempt('checkpoint', { width: outputSize.width, height: outputSize.height,
             samples: normalized.samples });
         let recoveryCheckpoint;
+        let textLayers;
         try {
             // The reservation above prevents NEW viewport jobs. Preempt a
             // cooperative job that was already compiling before this click.
@@ -9099,6 +11024,7 @@
                     delivered:false, consumed:false };
             }
             recoveryCheckpoint = await checkpointStudioRenderProject(checkpointProject, options);
+            textLayers = await sceneText.prepare(checkpointProject);
             if (preflight.cancelled || checkpointProject !== getActiveProject()) {
                 journalStudioRenderAttempt('cancelled', { active: false });
                 return { ok: false, cancelled: true, cancelReason: preflight.cancelReason || 'project_changed',
@@ -9905,6 +11831,7 @@
             if (!renderSession.colorGradeApplied) await applyFinalColorGradeCooperatively(canvas, normalized, renderSession);
             window.LightflowStudioRenderDiagnostics.colorGradeMode = renderSession.colorGradeApplied ? 'gpu_fused' : 'cpu';
             if (renderSession.cancelled) return cancelledRenderResult();
+            sceneText.composite(canvas, textLayers);
             const compositeFinishedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
             if (window.LightflowStudioRenderDiagnostics) {
                 window.LightflowStudioRenderDiagnostics.finalCompositeMs =
@@ -10921,6 +12848,7 @@
             this.updateToolbarLayout(rect);
             this.updateToolbarState();
             this.saveState();
+            sceneText.refreshOverlay();
         },
 
         updateLabel() {
@@ -11845,57 +13773,6 @@
         if (!items.length) return;
         new Menu(id, items, { class: 'studio_render_quick_selector_menu' })
             .open(anchor?.currentTarget || anchor?.target || anchor);
-    }
-
-    function openStudioRenderViewModeMenu(anchor) {
-        const barItems = typeof BarItems !== 'undefined' ? BarItems : window.BarItems;
-        const selector = barItems?.view_mode;
-        if (!selector) return;
-
-        for (var option_ in selector.options){
-            if (selector.options[option_].name === true){
-                selector.options[option_].name = tl('action.view_mode.'+option_);
-            }
-        }
-        openStudioRenderSelectorMenu(
-            anchor,
-            'studio_render_view_mode_menu',
-            selector.options,
-            selector.value,
-            (value, event) => {
-                if (typeof selector.change === 'function') selector.change(value, event);
-                else selector.set?.(value);
-            }
-        );
-    }
-
-    function openStudioRenderGlobalMaterialMenu(anchor) {
-        const barItems = typeof BarItems !== 'undefined' ? BarItems : window.BarItems;
-        const selector = barItems?.sa_global_mode;
-        const materialOptions = selector?.options || Object.fromEntries(
-            Object.entries(window.MaterialManager?.materials || {}).map(([id, material]) => [
-                'sa_' + id,
-                {
-                    name: material?.name || id,
-                    icon: material?.icon || 'texture',
-                    color: material?.color
-                }
-            ])
-        );
-        const currentValue = selector?.value || ('sa_' + (window.ShaderEngine?.globalRenderMode || 'classic'));
-        openStudioRenderSelectorMenu(
-            anchor,
-            'studio_render_global_material_menu',
-            materialOptions,
-            currentValue,
-            (value, event) => {
-                if (selector && typeof selector.change === 'function') {
-                    selector.change(value, event);
-                    return;
-                }
-                window.ShaderEngine?.requestGlobalRenderModeChange?.(String(value).replace(/^sa_/, ''));
-            }
-        );
     }
 
     function requireSelectedCameraPreset(settings) {
@@ -13992,6 +15869,7 @@
     }
 
     function unloadPlugin() {
+        sceneText.dispose();
         if (studioRecoveryPreflight) {
             studioRecoveryPreflight.cancelled = true;
             studioRecoveryPreflight.cancelReason = 'plugin_unload';
@@ -14127,6 +16005,7 @@
             addStyles();
             registerCameraPresetProjectProperty();
             currentSettings = loadSettings();
+            sceneText.register();
             bindStudioCameraNavigationPreviews();
             cameraPositionListener = Blockbench.on('update_camera_position', event => {
                 const preview = event?.preview;
@@ -14381,6 +16260,8 @@
                 createCinematicRenderSession,
                 open: openStudioRenderDialog,
                 render: renderWithSettings,
+                get textureAnimationsPaused() { return studioTexturePauseTime !== null; },
+                textureAnimationTime(now) { return (studioTexturePauseTime ?? now) - studioTexturePausedDuration; },
                 resolveOutputSize(settings, options = {}) {
                     return resolveOutputSizeForSettings(settings, options);
                 },
