@@ -423,13 +423,22 @@ for (const [name, getter] of Object.entries(component.computed)) {
     context.fetch = originalFetch;
     // Updating the Hub from a local catalog must reload its .js file, never a
     // GitHub URL assembled from a Windows directory.
-    context.require = name => name === 'fs' ? fs : name === 'path' ? path : undefined;
+    const desktopModules = {fs, path, buffer: require('node:buffer')};
+    context.require = name => desktopModules[name];
+    const localNetworkRequests = [];
+    context.fetch = async url => {
+        localNetworkRequests.push(String(url));
+        throw new Error('A local Hub update must not access the network');
+    };
     storage.set('lightflow_hub_preferences_v1', JSON.stringify({source: 'local', localDirectory: root, automaticChecks: false}));
     context.LightflowHub.open();
     const localComponent = lastDialogConfig.component, localView = localComponent.data();
     for (const [name, method] of Object.entries(localComponent.methods)) localView[name] = method.bind(localView);
     for (const [name, getter] of Object.entries(localComponent.computed)) Object.defineProperty(localView, name, {get: getter.bind(localView)});
     await localView.refresh();
+    assert.strictEqual(localView.sourceReady, true, localView.error || 'Local catalog must be readable');
+    assert.strictEqual(localView.manifestOrigin, 'local');
+    assert.strictEqual(localView.canUpdateHub, true);
     assert(localView.artwork.startsWith('data:image/webp;base64,'), 'Local catalog must display the updated WebP artwork');
     assert.strictEqual(Buffer.from(localView.artwork.split(',')[1], 'base64').equals(fs.readFileSync(path.join(root, manifest.artwork))), true);
     const updateCallbacks = [];
@@ -440,6 +449,11 @@ for (const [name, getter] of Object.entries(component.computed)) {
     await new Promise(resolve => setImmediate(resolve));
     assert.strictEqual(context.Plugins.registered.lightflow_hub.path, path.join(root, 'lightflow_hub.js'));
     assert.strictEqual(context.Plugins.registered.lightflow_hub.source, 'file');
+    assert.deepStrictEqual(localNetworkRequests, []);
+    // Blockbench 5.2 can expose a scoped filesystem without file descriptors.
+    const scopedRead = {statSync: fs.statSync, readFileSync: fs.readFileSync};
+    const manifestPath = path.join(root, 'lightflow.manifest.json');
+    assert.strictEqual(api.readBoundedLocalFile(scopedRead, manifestPath, 1024 * 1024, 'utf8'), fs.readFileSync(manifestPath, 'utf8'));
     console.log(`Lightflow Hub contract passed (${cleanManifest.modules.length} managed modules).`);
 })().catch(error => {
     console.error(error);
