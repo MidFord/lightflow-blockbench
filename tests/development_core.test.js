@@ -60,7 +60,13 @@ test('Visual Shader Graph exposes required staged authoring nodes', () => {
 
 test('Bedrock Structure Studio exposes the preserved codec/plugin core', () => {
     const bedrock = require(path.join(ROOT, 'bedrock_structure_studio.js'));
-    assert.equal(bedrock.BedrockStructureStudioPlugin.VERSION, '2.2.1');
+    const manifest = require(path.join(ROOT, 'lightflow.manifest.json'));
+    const terrain = manifest.modules.find(module => module.id === 'bedrock_structure_studio');
+    assert.ok(terrain, 'Terrain must be listed in the Hub catalog');
+    assert.equal(terrain.file, 'dist/bedrock_structure_studio.js');
+    const bundle = require(path.join(ROOT, terrain.file));
+    assert.equal(bedrock.BedrockStructureStudioPlugin.VERSION, terrain.version, 'Terrain source version must match the catalog');
+    assert.equal(bundle.BedrockStructureStudioPlugin.VERSION, terrain.version, 'Installable Terrain version must match the catalog');
     assert.equal(typeof bedrock.LittleEndianNBTReader, 'function');
     assert.equal(typeof bedrock.LittleEndianNBTWriter, 'function');
     assert.equal(typeof bedrock.MinecraftBedrockStructure, 'function');

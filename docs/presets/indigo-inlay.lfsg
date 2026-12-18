@@ -1,0 +1,224 @@
+{
+  "format": "lightflow_visual_shader_graph",
+  "formatVersion": 3,
+  "graph": {
+    "format": "lightflow_visual_shader_graph",
+    "formatVersion": 3,
+    "id": "ba76523b-7a1f-bafd-539b-084e5a044899",
+    "name": "Indigo Inlay",
+    "nodes": [
+      {
+        "id": "55b9b118-ca4c-e473-d634-72a38a7f9b66",
+        "type": "normalized_face_uv",
+        "title": "",
+        "x": 48,
+        "y": 70,
+        "data": {},
+        "inputValues": {},
+        "width": 220
+      },
+      {
+        "id": "9a82a1e6-2fa1-8e41-b022-1ba2f682d459",
+        "type": "float_parameter",
+        "title": "",
+        "x": 48,
+        "y": 220,
+        "data": {
+          "name": "Tile count",
+          "value": 6,
+          "min": 2,
+          "max": 18,
+          "step": 1,
+          "expose": true
+        },
+        "inputValues": {},
+        "width": 210
+      },
+      {
+        "id": "361f3f54-d96a-c6b0-0417-c1a3691646f8",
+        "type": "color_parameter",
+        "title": "",
+        "x": 48,
+        "y": 365,
+        "data": {
+          "name": "Indigo",
+          "value": [
+            0.09803921568627451,
+            0.2,
+            0.34901960784313724
+          ],
+          "hex": "#193359",
+          "expose": true
+        },
+        "inputValues": {},
+        "width": 210
+      },
+      {
+        "id": "1ff75b0e-5fe8-2653-753b-5c32af560351",
+        "type": "color_parameter",
+        "title": "",
+        "x": 48,
+        "y": 518,
+        "data": {
+          "name": "Glaze",
+          "value": [
+            0.3607843137254902,
+            0.5490196078431373,
+            0.6588235294117647
+          ],
+          "hex": "#5c8ca8",
+          "expose": true
+        },
+        "inputValues": {},
+        "width": 210
+      },
+      {
+        "id": "16b64a42-9541-e3ad-8809-e35536aa27c6",
+        "type": "checkerboard",
+        "title": "",
+        "x": 332,
+        "y": 99,
+        "data": {},
+        "inputValues": {},
+        "width": 210
+      },
+      {
+        "id": "8313b937-6c9d-8e5e-48fa-7af20116d6e8",
+        "type": "lerp",
+        "title": "",
+        "x": 620,
+        "y": 214,
+        "data": {},
+        "inputValues": {},
+        "width": 210
+      },
+      {
+        "id": "f7c03b3d-de2a-d29c-9739-10b7e5a88adb",
+        "type": "float_parameter",
+        "title": "",
+        "x": 620,
+        "y": 399,
+        "data": {
+          "name": "Roughness",
+          "value": 0.27,
+          "min": 0.1,
+          "max": 0.9,
+          "step": 0.01,
+          "expose": true
+        },
+        "inputValues": {},
+        "width": 210
+      },
+      {
+        "id": "81c3008b-695c-4682-3118-d39ca78980b5",
+        "type": "surface_output",
+        "title": "",
+        "x": 900,
+        "y": 171,
+        "data": {
+          "lightingModel": "lightflow",
+          "doubleSided": false,
+          "depthWrite": true
+        },
+        "inputValues": {},
+        "width": 238
+      }
+    ],
+    "edges": [
+      {
+        "id": "60e63521-1869-7dbb-072e-71b857acf5ca",
+        "from": {
+          "node": "55b9b118-ca4c-e473-d634-72a38a7f9b66",
+          "port": "uv"
+        },
+        "to": {
+          "node": "16b64a42-9541-e3ad-8809-e35536aa27c6",
+          "port": "uv"
+        }
+      },
+      {
+        "id": "3332174b-3208-cb74-a0a9-c2bfb3674cbf",
+        "from": {
+          "node": "9a82a1e6-2fa1-8e41-b022-1ba2f682d459",
+          "port": "value"
+        },
+        "to": {
+          "node": "16b64a42-9541-e3ad-8809-e35536aa27c6",
+          "port": "scale"
+        }
+      },
+      {
+        "id": "289b1ade-eb33-6802-688a-2b68bd633c59",
+        "from": {
+          "node": "16b64a42-9541-e3ad-8809-e35536aa27c6",
+          "port": "out"
+        },
+        "to": {
+          "node": "8313b937-6c9d-8e5e-48fa-7af20116d6e8",
+          "port": "t"
+        }
+      },
+      {
+        "id": "91eda813-be76-96f9-e295-0f56c532e557",
+        "from": {
+          "node": "361f3f54-d96a-c6b0-0417-c1a3691646f8",
+          "port": "value"
+        },
+        "to": {
+          "node": "8313b937-6c9d-8e5e-48fa-7af20116d6e8",
+          "port": "a"
+        }
+      },
+      {
+        "id": "bfb559ab-c794-73ca-8e97-324e733102a4",
+        "from": {
+          "node": "1ff75b0e-5fe8-2653-753b-5c32af560351",
+          "port": "value"
+        },
+        "to": {
+          "node": "8313b937-6c9d-8e5e-48fa-7af20116d6e8",
+          "port": "b"
+        }
+      },
+      {
+        "id": "67d4253d-6769-3cfa-da5b-f8e445326c83",
+        "from": {
+          "node": "8313b937-6c9d-8e5e-48fa-7af20116d6e8",
+          "port": "out"
+        },
+        "to": {
+          "node": "81c3008b-695c-4682-3118-d39ca78980b5",
+          "port": "baseColor"
+        }
+      },
+      {
+        "id": "2f502938-ca06-0dd5-34d9-89dd0e1e6a79",
+        "from": {
+          "node": "f7c03b3d-de2a-d29c-9739-10b7e5a88adb",
+          "port": "value"
+        },
+        "to": {
+          "node": "81c3008b-695c-4682-3118-d39ca78980b5",
+          "port": "roughness"
+        }
+      }
+    ],
+    "settings": {
+      "materialId": "vsg_material_ba76523b_7a1f_bafd_539b_084e5a044899",
+      "livePreview": true,
+      "alphaMode": "cutout",
+      "graphKind": "material",
+      "snapToGrid": true,
+      "gridSize": 20
+    },
+    "groups": [],
+    "viewport": {
+      "x": 141.60676156583628,
+      "y": -5.629893238434164,
+      "zoom": 0.4804270462633452
+    },
+    "createdAt": 1797553560526,
+    "updatedAt": 1797553560526,
+    "revision": 1
+  }
+}

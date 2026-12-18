@@ -1,85 +1,66 @@
-# Performance and Troubleshooting
+# Something looks wrong
 
-## Start with these safe settings
+[Manual](README.md) · [Start with two cubes](FIRST_RENDER.md)
 
-- Preview shadows: Balanced.
-- Studio shadows: High only for the lights that need it.
-- Atmosphere preview: Balanced or Draft.
-- Atmosphere render: High.
-- Viewport Bloom: Adaptive.
-- Studio Render: 4K, 4x samples.
+## Hub
 
-## The viewport stutters
+**404, GitHub limit, timeout or an empty catalog?** Check the version in [Releases](https://github.com/MidFord/lightflow-blockbench/releases). The original v0.1.0 tag lacks a manifest. Select the Hub 1.0.1 release for those five modules. A rate limit can leave a cached or older catalog visible. Stop retrying until the limit clears. Check the source and version again before installing.
 
-Check the most expensive systems first:
+If Reframed is listed, use its [extracted ZIP on Desktop](INSTALLATION.md#get-reframed). For the original preview you can also download the [v0.1.0 source ZIP](https://github.com/MidFord/lightflow-blockbench/tree/v0.1.0) from **Code → Download ZIP**, extract it and [load the five scripts manually](INSTALLATION.md#manual-fallback). On macOS, make sure Blockbench can read the chosen folder. A GitHub 404 won't be fixed by granting wider disk access.
 
-1. realtime Atmosphere;
-2. high-resolution shadow maps;
-3. multiple shadow-casting lights;
-4. high-quality realtime Bloom;
-5. AO and SSR on large or highly segmented scenes;
-6. very large viewport dimensions or display scaling.
+**A panel vanished or a plugin asks for Light Manager?** Check [dependencies and minimums](MODULES.md). Open a 3D project. Check **File → Plugins** for disabled or duplicate files. Switch all modules to one source, save every tab, restart and reopen a copy. If Image Properties won't open either, test with a new texture and the matched essentials before adding other plugins back.
 
-Reduce preview quality rather than final-render quality. Keep directional shadow bounds and atmosphere domains close to the subject.
+**Hub couldn't install a group of modules.** On Desktop, confirm the requested folder is your Blockbench plugin folder. Cancel if it isn't. Retry from Hub after checking the source. If the update rolls back, check which modules are now installed and enabled before trying again.
 
-## Shadows look detached or acne-covered
+**UV is gone.** In Edit select an ordinary textured cube, not a light or a Scene Link. Some Lightflow inspectors temporarily use that space. If UV is still gone, check the tabs and [workspace layout](INSTALLATION.md#where-did-the-new-tools-go) before resetting all of Blockbench.
 
-- Tighten light range, near/far clipping, cone, or directional bounds.
-- Return bias and normal bias to an automatic or known preset value.
-- Do not use an unnecessarily large shadow area.
-- Raise shadow resolution only after correcting the projection area.
+## Light
 
-## Bloom appears through foreground objects
+**No cast shadow.** Toggle the key light's eye. If the bright side never changes, check the viewport look, **Shading**, material and light intensity first. If the bright side changes but there's no shadow, check **Cast Shadows**, the receiving material and the floor. Use **Fit shadows to scene**. A ground guide isn't a modeled floor.
 
-Use matching module versions and confirm Bloom occlusion is enabled. Foreground geometry must remain in the emissive mask depth path even when it does not glow.
+**Bright edge on only one face.** Check the Art Key's influence, included objects and point radius. Compare **Edge lighting → Continuous** with **Classic**. Set the key's rim width back to 100% for the [material's width](WORKFLOWS.md#a-light-just-for-the-edge). Check cutout alpha separately.
 
-## Bloom or Atmosphere is offset at Windows scaling above 100%
+## Speed
 
-Use a recent matched build. Lightflow contains DPI-safe render-target viewport handling, but older mixed module versions can reintroduce scale or alignment errors.
+- **First picture takes forever.** A new look may need shader compilation, textures and shadow maps. Save first. Compare a single opaque cube against your set in Classic. Large Rendercraft scenes with linked Terrain can take minutes or stall. Avoid repeatedly switching looks while the first one is preparing.
+- **First picture is fine, orbiting stutters.** Open **Tools → Diagnostics → Render Performance**. For linked scenes or terrain, try **Tools → Diagnostics → Scene Cost**. Isolate one link. Reduce preview shadows, reflections, AO and volume quality one at a time. Keep separate Studio settings for the final shot. A faster empty viewport says little about your actual scene.
+- **Everything is dark even after removing plugins.** Check Blockbench **Settings → Preview → Brightness**. Restore your usual value before changing all your lights.
 
-## Transparent output becomes black
+## Materials and sky
 
-- Set Studio Render background to Transparent.
-- Verify the destination supports alpha.
-- Use current Studio Render Bloom composition.
-- Inspect whether an atmosphere or material intentionally writes opacity.
+- **Sky shows through the model.** Test a solid opaque texture with Environment off, then on. Check alpha, texture render mode, material overrides and duplicates. Compare Vanilla with the affected sky from exactly the same angle.
+- **Glass turned solid or a sprite has a fringe.** Check the source alpha and the [texture and material modes](WORKFLOWS.md#texture-modes-and-flipbooks). Cutout discards pixels. Blending keeps partial alpha but overlapping surfaces can sort differently. Test a single face first.
+- **No sun or moon.** [Restore the four Vanilla images](VANILLA_RESOURCES.md) on this device. A preset doesn't carry the cache.
+- **Floating shadow or stripes.** Tighten shadow bounds first. Reduce excessive normal bias for a gap, increase slightly for self-shadowing. Check near and far clipping before increasing resolution.
+- **Missing texture after a move.** Reconnect the linked file with **Find**, then check its own texture paths, relative folder structure and pack order. [Inspect the extracted project](SCENE_LINKS.md#when-files-move). A verified archive can still require an external font or pack.
 
-## Lights or materials disappear after opening a project
+**All the props changed together.** Check **World Render Mode** and which objects share an [override](MATERIALS.md#give-two-objects-the-same-look-then-change-just-one). Duplicate the shared override and assign it to just one prop before editing.
 
-- Confirm Light Manager loaded first.
-- Confirm all modules come from the same build.
-- Use `.bbmodel`.
-- Check the developer console for parsing or hydration errors.
-- Test with a backup copy after updating.
+**My new shader doesn't change anything.** Is the sample showing its [last valid preview](MATERIAL_STUDIO.md#when-the-preview-stops-changing)? Compile, save and check the assignment. A draft, a saved world trial and an override on the object can all show different things.
 
-## A Volume Domain casts a box shadow
+## Scene Links and Designer
 
-That is not intended. Use a current Atmosphere and Light Manager pair; the editing proxy should be excluded from scene shadow casting and receiving.
+| Symptom | Try this first |
+| --- | --- |
+| No Designer or Link a scene | Open a 3D project on Desktop. Check Scene Links and Light Manager in the [Reframed catalog](INSTALLATION.md#get-reframed). |
+| No sliders on an imported model | Select its root. A plain model won't have controls until you [create them in the source](DESIGNER.md), save, then [update the link](SCENE_LINKS.md#update-or-pin). |
+| The wrong hand moves | [Swap the binding folders](DESIGNER.md#find-and-repair-a-binding) rather than deleting and rebuilding them. |
+| A slider is hiding, or the shield stays invisible | Clear the panel search. Check **Show when**, **Enable when**, the visibility binding, parent visibility and the Outliner eye. Check **Preview** versus the saved default. |
+| The torso walks but the feet stay put | [Bind the leg branches](DESIGNER.md#pose-a-whole-rig) that live outside Waist. |
+| Two armor choices use the same image | Check UVs and duplicate file names. Pick the thumbnail that inserts a [unique texture ID](DESIGNER.md#give-a-helmet-a-wardrobe). |
+| Reset works until I scrub | Look for a key on the [local property track](SCENE_LINKS.md#animate-one-copy). A key can drive the value again. |
+| A copy stayed on the old model | Check the instance name and pin before applying the revision. **Find** reconnects a path. **Update** accepts changes. |
 
-## A shader does not compile
+## Output
 
-Open Material Studio validation and inspect the complete GLSL error. Custom shaders that use Three.js chunks must remain compatible with the Three.js revision bundled by the target Blockbench version.
+**White frame, crash or oversized image** — Save a copy. Try HD, one sample, Auto tiles and solid background. Disable Bloom and volumes. If that works, raise one setting at a time. Tiling reduces individual render targets but the final image still needs memory. Check Studio's GPU information. On Windows, check **Settings → System → Display → Graphics** for the GPU assigned to Blockbench.
 
-## Studio Render fails at a very large resolution
+**Glow leaks or the crop shifted** — Compare Full Composition with Render Frame at the same aspect ratio. Check a small PNG at 100% with Bloom off, then with Bloom on. Include display scaling and both images in a report.
 
-GPU texture size, renderbuffer size, memory, total pixel count, and browser/desktop process limits still apply. Try:
+**Video export failed or the background is black** — Test several PNG frames over a colored background. H.264 MP4 discards transparency. Keep the image sequence if the codec is unavailable. [Resume a compatible take](MOTION.md#save-and-recover-a-take).
 
-- 4K before 8K;
-- lower samples;
-- a smaller tile size;
-- fewer high-resolution shadow maps;
-- lower Atmosphere render quality;
-- closing other GPU-heavy applications.
+**Wrong name or lettering.** Check the camera preset, project and destination before exporting again. Try the frame toolbar's **Reopen Last Render** if the image already exists. If a title uses Sans Serif unexpectedly, [restore the exact font](WORKFLOWS.md#scene-text) in this Blockbench profile.
 
-## Information to include in a bug report
+## Still stuck?
 
-- Blockbench version;
-- operating system;
-- GPU;
-- display scaling;
-- Lightflow module versions;
-- model type and approximate scene size;
-- active effects;
-- exact reproduction steps;
-- console error;
-- minimal project or recording.
+[Open an issue](https://github.com/MidFord/lightflow-blockbench/issues). Include the installation source, module versions, Blockbench version, OS, GPU, what you expected and the fewest steps that reproduce it. Attach a small shareable scene and a cropped screenshot. Remove personal paths and account details from error text.

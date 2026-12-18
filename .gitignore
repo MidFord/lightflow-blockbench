@@ -1,0 +1,14 @@
+
+# Assistant state, archived QA and generated local work. This does not untrack existing history.
+/.agents/
+/.codex/
+/.lightflow-workspace/
+/.playwright-cli/
+/.workbench/
+/.worktrees/
+/.cinematic-media-qa/
+/output/
+/artifacts/
+/handoff/
+/node_modules/
+/Reframed 0.2.0 - Release/
