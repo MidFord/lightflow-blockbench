@@ -1,0 +1,148 @@
+{
+    "sa_format_version": "2.0",
+    "id": "8c0e0900-9fa1-3063-2879-bcb5341000f8",
+    "name": "Ink on Paper",
+    "icon": "lightflow:material",
+    "isCustom": true,
+    "enableShadows": false,
+    "supportsScreenSpaceReflections": false,
+    "screenAccess": "none",
+    "vertex": "varying vec2 vUvPaint;\nvarying vec3 vPosPaint;\nvarying vec3 vNormalPaint;\nvarying vec3 vViewPaint;\nvoid main() {\n    vUvPaint = uv;\n    vPosPaint = position;\n    vNormalPaint = normalize(normal);\n    vViewPaint = normalize(normalMatrix * normal);\n    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);\n}\n",
+    "fragment": "varying vec2 vUvPaint;\nvarying vec3 vPosPaint;\nvarying vec3 vNormalPaint;\nvarying vec3 vViewPaint;\n\nfloat tileSeed(vec2 tile) {\n    return fract(52.9829189 * fract(dot(tile, vec2(.06711056, .00583715))));\n}\nfloat pixelThreshold(vec2 pixel) {\n    vec2 p = mod(pixel, 4.0);\n    vec2 low = mod(p, 2.0);\n    vec2 top = floor(p * .5);\n    float a = mod(low.x + low.y, 2.0) * 2.0 + low.y;\n    float b = mod(top.x + top.y, 2.0) * 2.0 + top.y;\n    return (4.0 * a + b + .5) * .0625;\n}\nvec2 surfacePlane(vec3 modelPos, vec3 modelNormal) {\n    vec3 n = abs(modelNormal);\n    if (n.y > max(n.x, n.z)) return modelPos.xz;\n    if (n.x > n.z) return modelPos.zy;\n    return modelPos.xy;\n}\n// Two values and a limited edge treatment. No outline or texture dependency by default.\nuniform vec3 uPaper, uInk;\nuniform float uSpread, uGrain, uBrush;\nuniform bool uLayer;\nuniform sampler2D map;\nvoid main() {\n    vec3 n = normalize(vNormalPaint);\n    vec2 face = surfacePlane(vPosPaint,n);\n    float lit = clamp(.5+.55*dot(n,normalize(vec3(-.49,.80,.58))),0.,1.);\n    if (uLayer) {\n        vec4 albedo = texture2D(map, vUvPaint);\n        if(albedo.a < .08) discard;\n        lit = mix(lit, dot(albedo.rgb,vec3(.21,.72,.07)),.76);\n    }\n    vec2 cell = floor(face * vec2(1.6,.53));\n    float tooth = (tileSeed(cell)-.5)*uBrush*.23;\n    float detail = 1.0-smoothstep(.66,2.5,length(fwidth(face*1.6)));\n    float edge = clamp(fwidth(lit+tooth)*.52,.005,.13);\n    float mask = 1.0-smoothstep(uSpread-edge,uSpread+edge,lit+tooth*detail);\n    float fiber = step(.88,tileSeed(floor(face*vec2(.63,2.12))));\n    float pinhole = step(.978,tileSeed(floor(face*1.7)+9.0));\n    vec3 paper = uPaper - vec3(.13,.10,.078)*fiber*uGrain*detail;\n    float edgeFade = smoothstep(.48,.94,lit)*uBrush;\n    vec3 ink = mix(uInk,paper,pinhole*detail*(uGrain*.22+edgeFade));\n    gl_FragColor = vec4(clamp(mix(paper,ink,mask),0.,1.),1.);\n}\n",
+    "uniforms": {
+        "uPaper": {
+            "type": "vec3",
+            "expose": true,
+            "hexValue": "#f2ead5",
+            "is_color": true,
+            "translations": {
+                "en": "Paper"
+            },
+            "description": "The unprinted highlight color.",
+            "group": "Palette",
+            "advanced": false,
+            "value": {
+                "x": 0.9490196078431372,
+                "y": 0.9176470588235294,
+                "z": 0.8352941176470589
+            }
+        },
+        "uInk": {
+            "type": "vec3",
+            "expose": true,
+            "hexValue": "#292f42",
+            "is_color": true,
+            "translations": {
+                "en": "Ink"
+            },
+            "description": "The dark printed area.",
+            "group": "Palette",
+            "advanced": false,
+            "value": {
+                "x": 0.1607843137254902,
+                "y": 0.1843137254901961,
+                "z": 0.25882352941176473
+            }
+        },
+        "uSpread": {
+            "type": "float",
+            "expose": true,
+            "min": 0.16,
+            "max": 0.84,
+            "step": 0.02,
+            "allow_higher": false,
+            "allow_lower": false,
+            "translations": {
+                "en": "Ink spread"
+            },
+            "description": "Controls how far black ink reaches into the lit faces.",
+            "group": "Finish",
+            "advanced": false,
+            "value": 0.52
+        },
+        "uGrain": {
+            "type": "float",
+            "expose": true,
+            "min": 0,
+            "max": 1,
+            "step": 0.04,
+            "allow_higher": false,
+            "allow_lower": false,
+            "translations": {
+                "en": "Paper grain"
+            },
+            "description": "Sparse, stationary paper flecks.",
+            "group": "Finish",
+            "advanced": false,
+            "value": 0.22
+        },
+        "uBrush": {
+            "type": "float",
+            "expose": true,
+            "min": 0,
+            "max": 1,
+            "step": 0.04,
+            "allow_higher": false,
+            "allow_lower": false,
+            "translations": {
+                "en": "Dry edge"
+            },
+            "description": "Breaks the boundary into short dry brush marks.",
+            "group": "Finish",
+            "advanced": false,
+            "value": 0.33
+        },
+        "uLayer": {
+            "type": "bool",
+            "expose": true,
+            "translations": {
+                "en": "Use texture"
+            },
+            "description": "Preserve the object texture’s cutout and use its painted values.",
+            "group": "Finish",
+            "advanced": false,
+            "value": false
+        },
+        "map": {
+            "type": "sampler2D",
+            "expose": false,
+            "advanced": false,
+            "repeat": false,
+            "value": null
+        },
+        "AFFECTED_BY_LIGHT": {
+            "type": "bool",
+            "expose": true,
+            "advanced": false,
+            "value": true
+        },
+        "uSAAlphaMode": {
+            "type": "int",
+            "expose": true,
+            "group": "surface",
+            "min": 0,
+            "max": 4,
+            "options": {
+                "0": "shader_architect.enum.alpha_auto",
+                "1": "shader_architect.enum.alpha_opaque",
+                "2": "shader_architect.enum.alpha_mask",
+                "3": "shader_architect.enum.alpha_blend",
+                "4": "shader_architect.enum.alpha_additive"
+            },
+            "advanced": false,
+            "value": 0
+        },
+        "uSAOpacity": {
+            "type": "float",
+            "expose": true,
+            "group": "surface",
+            "min": 0,
+            "max": 1,
+            "step": 0.01,
+            "allow_higher": false,
+            "allow_lower": false,
+            "advanced": false,
+            "value": 1
+        }
+    }
+}

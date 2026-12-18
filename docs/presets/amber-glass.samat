@@ -1,0 +1,170 @@
+{
+    "sa_format_version": "2.0",
+    "id": "0f80e2ed-ed0b-252a-0579-2905b7f77fd0",
+    "name": "Amber Glass",
+    "icon": "lightflow:material",
+    "isCustom": true,
+    "enableShadows": false,
+    "supportsScreenSpaceReflections": false,
+    "screenAccess": "none",
+    "vertex": "varying vec2 vUvPaint;\nvarying vec3 vPosPaint;\nvarying vec3 vNormalPaint;\nvarying vec3 vViewPaint;\nvoid main() {\n    vUvPaint = uv;\n    vPosPaint = position;\n    vNormalPaint = normalize(normal);\n    vViewPaint = normalize(normalMatrix * normal);\n    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);\n}\n",
+    "fragment": "varying vec2 vUvPaint;\nvarying vec3 vPosPaint;\nvarying vec3 vNormalPaint;\nvarying vec3 vViewPaint;\n\nfloat tileSeed(vec2 tile) {\n    return fract(52.9829189 * fract(dot(tile, vec2(.06711056, .00583715))));\n}\nfloat pixelThreshold(vec2 pixel) {\n    vec2 p = mod(pixel, 4.0);\n    vec2 low = mod(p, 2.0);\n    vec2 top = floor(p * .5);\n    float a = mod(low.x + low.y, 2.0) * 2.0 + low.y;\n    float b = mod(top.x + top.y, 2.0) * 2.0 + top.y;\n    return (4.0 * a + b + .5) * .0625;\n}\nvec2 surfacePlane(vec3 modelPos, vec3 modelNormal) {\n    vec3 n = abs(modelNormal);\n    if (n.y > max(n.x, n.z)) return modelPos.xz;\n    if (n.x > n.z) return modelPos.zy;\n    return modelPos.xy;\n}\n// Opaque coloured glass study. Uses the model's grid, not the screen.\nuniform vec3 uJade, uHoney, uLead;\nuniform float uBacklight, uColumns, uLeadWidth, uBlur;\nvoid main() {\n    vec3 normalObj = normalize(vNormalPaint);\n    vec2 face = surfacePlane(vPosPaint, normalObj);\n    vec2 ground = face * vec2(1.0, .72) * (uColumns / 16.0);\n    float stagger = mod(floor(ground.y), 2.0) * .5;\n    ground.x += stagger;\n    vec2 grid = floor(ground), p = fract(ground);\n    float distanceToLead = min(min(p.x, 1.0-p.x), min(p.y, 1.0-p.y));\n    float antialias = clamp(fwidth(distanceToLead)*.72, .003, .1);\n    float pane = smoothstep(uLeadWidth-antialias, uLeadWidth+antialias, distanceToLead);\n    float parcel = .5 + .5 * cos(grid.x * 1.31 + 0.24 * grid.y + 1.2);\n    float warm = smoothstep(.06, .91, parcel*.65 + tileSeed(grid)*.35);\n    vec3 glass = mix(uJade, uHoney, warm);\n    vec2 stripe = floor(p * vec2(7.0, 10.0));\n    float frost = (tileSeed(grid * 21.0 + stripe) - .5) * uBlur;\n    float bevel = smoothstep(.02,.95,smoothstep(.07,.24,distanceToLead));\n    float viewAngle = pow(1.0 - clamp(abs(normalize(vViewPaint).z), 0.0, 1.0), 3.0);\n    float paneLight = (.58 + frost + p.y * .17 + bevel * .05)*(0.6 + uBacklight * .80);\n    glass = glass * paneLight + vec3(.37,.22,.096) * (uBacklight * warm * .29 + viewAngle*.21);\n    float copperTrace = 1.0-smoothstep(.002,.026,abs(distanceToLead-uLeadWidth*.32));\n    vec3 joints = uLead + vec3(.25,.14,.06)*(copperTrace*.47+.09*viewAngle);\n    float broadLight = .87 + .13 * max(0., dot(normalObj, normalize(vec3(-.55,.7,.42))));\n    gl_FragColor = vec4(clamp(mix(joints,glass,pane)*broadLight,0.,1.),1.);\n}\n",
+    "uniforms": {
+        "uJade": {
+            "type": "vec3",
+            "expose": true,
+            "hexValue": "#247967",
+            "is_color": true,
+            "translations": {
+                "en": "Jade"
+            },
+            "description": "Cool ends of the glass panels.",
+            "group": "Palette",
+            "advanced": false,
+            "value": {
+                "x": 0.1411764705882353,
+                "y": 0.4745098039215686,
+                "z": 0.403921568627451
+            }
+        },
+        "uHoney": {
+            "type": "vec3",
+            "expose": true,
+            "hexValue": "#f19d50",
+            "is_color": true,
+            "translations": {
+                "en": "Honey"
+            },
+            "description": "Amber panes near the middle of each window.",
+            "group": "Palette",
+            "advanced": false,
+            "value": {
+                "x": 0.9450980392156862,
+                "y": 0.615686274509804,
+                "z": 0.3137254901960784
+            }
+        },
+        "uLead": {
+            "type": "vec3",
+            "expose": true,
+            "hexValue": "#222a28",
+            "is_color": true,
+            "translations": {
+                "en": "Lead"
+            },
+            "description": "Dark joints between panes.",
+            "group": "Palette",
+            "advanced": false,
+            "value": {
+                "x": 0.13333333333333333,
+                "y": 0.16470588235294117,
+                "z": 0.1568627450980392
+            }
+        },
+        "uBacklight": {
+            "type": "float",
+            "expose": true,
+            "min": 0,
+            "max": 1,
+            "step": 0.05,
+            "allow_higher": false,
+            "allow_lower": false,
+            "translations": {
+                "en": "Backlight"
+            },
+            "description": "Brightens the glass without adding a bloom post-effect.",
+            "group": "Finish",
+            "advanced": false,
+            "value": 0.78
+        },
+        "uColumns": {
+            "type": "float",
+            "expose": true,
+            "min": 2,
+            "max": 8,
+            "step": 1,
+            "allow_higher": false,
+            "allow_lower": false,
+            "translations": {
+                "en": "Mullions"
+            },
+            "description": "Number of wide cells per 16-unit span.",
+            "group": "Finish",
+            "advanced": false,
+            "value": 4
+        },
+        "uLeadWidth": {
+            "type": "float",
+            "expose": true,
+            "min": 0.015,
+            "max": 0.13,
+            "step": 0.005,
+            "allow_higher": false,
+            "allow_lower": false,
+            "translations": {
+                "en": "Lead width"
+            },
+            "description": "Width of the narrow lines in the glass.",
+            "group": "Finish",
+            "advanced": false,
+            "value": 0.044
+        },
+        "uBlur": {
+            "type": "float",
+            "expose": true,
+            "min": 0,
+            "max": 0.45,
+            "step": 0.025,
+            "allow_higher": false,
+            "allow_lower": false,
+            "translations": {
+                "en": "Frost"
+            },
+            "description": "Soft mottling inside individual panes.",
+            "group": "Finish",
+            "advanced": false,
+            "value": 0.15
+        },
+        "AFFECTED_BY_LIGHT": {
+            "type": "bool",
+            "expose": true,
+            "advanced": false,
+            "value": true
+        },
+        "uSAAlphaMode": {
+            "type": "int",
+            "expose": true,
+            "group": "surface",
+            "min": 0,
+            "max": 4,
+            "options": {
+                "0": "shader_architect.enum.alpha_auto",
+                "1": "shader_architect.enum.alpha_opaque",
+                "2": "shader_architect.enum.alpha_mask",
+                "3": "shader_architect.enum.alpha_blend",
+                "4": "shader_architect.enum.alpha_additive"
+            },
+            "advanced": false,
+            "value": 0
+        },
+        "uSAOpacity": {
+            "type": "float",
+            "expose": true,
+            "group": "surface",
+            "min": 0,
+            "max": 1,
+            "step": 0.01,
+            "allow_higher": false,
+            "allow_lower": false,
+            "advanced": false,
+            "value": 1
+        },
+        "map": {
+            "type": "sampler2D",
+            "expose": true,
+            "repeat": false,
+            "advanced": false,
+            "value": null
+        }
+    }
+}

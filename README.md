@@ -33,6 +33,8 @@ Lightflow focuses on **real-time, artist-friendly rendering**. It's not an offli
 
 ## Get started in a few minutes
 
+Start here: **[Artist manual](docs/README.md)** · **[Presentation files](docs/PRESENTATION.md#presentation-files)** · **[Install and releases](docs/INSTALLATION.md)**
+
 The easiest way to install and manage Lightflow is with **Lightflow Hub**.
 
 1. Install [Lightflow Hub v1.0.1](https://github.com/MidFord/lightflow-blockbench/releases/tag/lightflow-hub-v1.0.1) using the [step-by-step installation guide](docs/INSTALLATION.md).

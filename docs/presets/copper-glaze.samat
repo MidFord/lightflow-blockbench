@@ -1,0 +1,154 @@
+{
+    "sa_format_version": "2.0",
+    "id": "b69d8f9e-7d5c-d553-c954-746c2431b8af",
+    "name": "Copper Glaze",
+    "icon": "lightflow:material",
+    "isCustom": true,
+    "enableShadows": false,
+    "supportsScreenSpaceReflections": false,
+    "screenAccess": "none",
+    "vertex": "varying vec2 vUvPaint;\nvarying vec3 vPosPaint;\nvarying vec3 vNormalPaint;\nvarying vec3 vViewPaint;\nvoid main() {\n    vUvPaint = uv;\n    vPosPaint = position;\n    vNormalPaint = normalize(normal);\n    vViewPaint = normalize(normalMatrix * normal);\n    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);\n}\n",
+    "fragment": "varying vec2 vUvPaint;\nvarying vec3 vPosPaint;\nvarying vec3 vNormalPaint;\nvarying vec3 vViewPaint;\n\nfloat tileSeed(vec2 tile) {\n    return fract(52.9829189 * fract(dot(tile, vec2(.06711056, .00583715))));\n}\nfloat pixelThreshold(vec2 pixel) {\n    vec2 p = mod(pixel, 4.0);\n    vec2 low = mod(p, 2.0);\n    vec2 top = floor(p * .5);\n    float a = mod(low.x + low.y, 2.0) * 2.0 + low.y;\n    float b = mod(top.x + top.y, 2.0) * 2.0 + top.y;\n    return (4.0 * a + b + .5) * .0625;\n}\nvec2 surfacePlane(vec3 modelPos, vec3 modelNormal) {\n    vec3 n = abs(modelNormal);\n    if (n.y > max(n.x, n.z)) return modelPos.xz;\n    if (n.x > n.z) return modelPos.zy;\n    return modelPos.xy;\n}\n// Palette and dither are anchored to each face of the painted object.\nuniform vec3 uCopper, uBlueGreen, uDark;\nuniform float uOxide, uSteps, uGrain;\nvoid main() {\n    vec3 n = normalize(vNormalPaint);\n    vec2 face = surfacePlane(vPosPaint,n);\n    vec2 px = floor(face * 1.25);\n    float detail = 1.0-smoothstep(.62,2.25,length(fwidth(face*1.25)));\n    vec2 mottled = floor(face*.23);\n    float flecks = tileSeed(mottled) * .72 + tileSeed(floor(face*.49))*.28;\n    float mineral = smoothstep(.51-uOxide*.39,.93-uOxide*.49,flecks);\n    vec3 pigment = mix(uCopper,uBlueGreen,mineral);\n    float raised = clamp(dot(n, normalize(vec3(-.55,.73,.54))) * .55 + .48,0.,.999);\n    float pastel = (pixelThreshold(px)-.5) * uGrain * detail;\n    float steps = max(2., floor(uSteps+.5));\n    float quantized = clamp(floor(raised*steps+pastel+.05)/(steps-1.),0.,1.);\n    float streak = smoothstep(.68,.96,tileSeed(vec2(floor(face.x*1.1),floor(face.y*.20))));\n    float sheen = pow(clamp(normalize(vViewPaint).z,0.,1.), 7.0) * .13;\n    vec3 outColor = mix(uDark,pigment,.33+.61*quantized) + vec3(.31,.21,.105)*(sheen+.15*streak*detail*(1.-mineral));\n    gl_FragColor = vec4(clamp(outColor,0.,1.),1.);\n}\n",
+    "uniforms": {
+        "uCopper": {
+            "type": "vec3",
+            "expose": true,
+            "hexValue": "#c77f56",
+            "is_color": true,
+            "translations": {
+                "en": "Copper"
+            },
+            "description": "The warm undertone exposed in bands of light.",
+            "group": "Palette",
+            "advanced": false,
+            "value": {
+                "x": 0.7803921568627451,
+                "y": 0.4980392156862745,
+                "z": 0.33725490196078434
+            }
+        },
+        "uBlueGreen": {
+            "type": "vec3",
+            "expose": true,
+            "hexValue": "#567e73",
+            "is_color": true,
+            "translations": {
+                "en": "Patina color"
+            },
+            "description": "Cool oxidized surface color.",
+            "group": "Palette",
+            "advanced": false,
+            "value": {
+                "x": 0.33725490196078434,
+                "y": 0.49411764705882355,
+                "z": 0.45098039215686275
+            }
+        },
+        "uDark": {
+            "type": "vec3",
+            "expose": true,
+            "hexValue": "#302d3e",
+            "is_color": true,
+            "translations": {
+                "en": "Mottled shade"
+            },
+            "description": "Color in the least-lit region.",
+            "group": "Palette",
+            "advanced": false,
+            "value": {
+                "x": 0.18823529411764706,
+                "y": 0.17647058823529413,
+                "z": 0.24313725490196078
+            }
+        },
+        "uOxide": {
+            "type": "float",
+            "expose": true,
+            "min": 0,
+            "max": 1,
+            "step": 0.025,
+            "allow_higher": false,
+            "allow_lower": false,
+            "translations": {
+                "en": "Patina"
+            },
+            "description": "Coverage of patina, locked to the model.",
+            "group": "Finish",
+            "advanced": false,
+            "value": 0.48
+        },
+        "uSteps": {
+            "type": "float",
+            "expose": true,
+            "min": 2,
+            "max": 7,
+            "step": 1,
+            "allow_higher": false,
+            "allow_lower": false,
+            "translations": {
+                "en": "Tone steps"
+            },
+            "description": "Controls the number of painted light bands.",
+            "group": "Finish",
+            "advanced": false,
+            "value": 4
+        },
+        "uGrain": {
+            "type": "float",
+            "expose": true,
+            "min": 0,
+            "max": 1,
+            "step": 0.05,
+            "allow_higher": false,
+            "allow_lower": false,
+            "translations": {
+                "en": "Dither"
+            },
+            "description": "Breaks the tone boundary on a fixed pixel grid.",
+            "group": "Finish",
+            "advanced": false,
+            "value": 0.37
+        },
+        "AFFECTED_BY_LIGHT": {
+            "type": "bool",
+            "expose": true,
+            "advanced": false,
+            "value": true
+        },
+        "uSAAlphaMode": {
+            "type": "int",
+            "expose": true,
+            "group": "surface",
+            "min": 0,
+            "max": 4,
+            "options": {
+                "0": "shader_architect.enum.alpha_auto",
+                "1": "shader_architect.enum.alpha_opaque",
+                "2": "shader_architect.enum.alpha_mask",
+                "3": "shader_architect.enum.alpha_blend",
+                "4": "shader_architect.enum.alpha_additive"
+            },
+            "advanced": false,
+            "value": 0
+        },
+        "uSAOpacity": {
+            "type": "float",
+            "expose": true,
+            "group": "surface",
+            "min": 0,
+            "max": 1,
+            "step": 0.01,
+            "allow_higher": false,
+            "allow_lower": false,
+            "advanced": false,
+            "value": 1
+        },
+        "map": {
+            "type": "sampler2D",
+            "expose": true,
+            "repeat": false,
+            "advanced": false,
+            "value": null
+        }
+    }
+}

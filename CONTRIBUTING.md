@@ -110,3 +110,7 @@ Do not submit material whose license is unknown or incompatible with the project
 ## Community
 
 Be constructive, technically specific, and respectful when reviewing work or discussing problems. The goal is to make Lightflow reliable, understandable, and useful to artists and developers across the Blockbench ecosystem.
+
+## Repository layout
+
+Use the [repository map](docs/REPOSITORY_LAYOUT.md) to distinguish the public source tree, the artist installer, and private QA. Run the layout check before moving an installable script or a release input.

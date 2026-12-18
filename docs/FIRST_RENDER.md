@@ -1,120 +1,44 @@
-# Your First Lightflow Render
+# Your first Lightflow render
 
-This tutorial creates a clean showcase image without requiring custom shaders or advanced volumetrics.
+[Manual](README.md) · [Install the essentials](INSTALLATION.md) · [A shadow is missing](TROUBLESHOOTING.md#light)
 
-## 1. Prepare the model
+You'll save a **1920 × 1080 PNG** with one bright face, a darker side and a shadow touching the ground. Start with a tiny set so a problem is easy to spot. Bring your own model if you already have one. You'll need an opaque surface under it.
 
-Open a model with correct textures, UVs, transparency, hierarchy, and pose. Save a copy as `.bbmodel` before adding Lightflow-specific data.
+These instructions use Reframed. On the original preview, follow [the shorter route](#using-the-original-five). No Minecraft world, resource pack or separate renderer is needed.
 
-Switch to **Lightflow Render** mode.
+## Build the set
 
-## 2. Create the key light
+1. Choose **File → New → Free Model**. In **Edit**, use **Add Cube** twice. Rename the two cubes **Floor** and **Block** in the Outliner.
+2. Set **Floor** to position `−16, 0, −16` and size `32, 1, 32`. Set **Block** to position `−4, 1, −4` and size `8, 8, 8`. These are X, Y, Z values. The second number is height.
+3. Select both cubes. In **Textures → Create Texture**, make a blank, opaque texture. Try cream (`#FCE3BA`). Apply it to both cubes. If you see a missing-texture pattern, right-click the texture and apply it to the selection.
+4. Save the project as `Plinth.bbmodel` and keep any separately saved texture with it. Orbit until you can see the top and two sides of Block. Leave room beside it for a shadow.
 
-Use Light Manager to add a **Directional Light**.
+**Check the contact.** Floor ends at Y = 1. Block starts at Y = 1. If the cube floats now, fix the position before touching any shadow setting.
 
-Start with:
+## Add the first light
 
-- one neutral or slightly warm key light;
-- medium intensity;
-- Balanced preview shadows;
-- tight directional shadow bounds around the model;
-- a separate higher Studio Shadow Resolution for the final render.
+1. In the viewport, choose **World Render Mode → Lightflow**. Check that the viewport's view mode is also **Lightflow**. The first choice sets the look. The second lets you see it. Wait for the first image to settle.
+2. Clear the selection. Choose **Edit → Create in scene → Add Directional Light**. The arrow beside the bulb in the Outliner opens the same list. The bulb itself can add a point light.
+3. Move the light to `−12, 24, 16`. Right-click the light in the Outliner, choose **Move aim target**, then right-click it again and choose **Aim target position**. Enter `0, 5, 0` for the middle of Block.
+4. Switch to **Render**. Keep the light selected, set **Intensity** to **1** and turn **Cast Shadows** on. Move the light from one side to the other. The shadow should follow on the opposite side. Settle on the angle you like.
 
-Aim the light from above and to one side so the model has a readable light side and shadow side.
+**Still flat?** Check viewport **Shading**, the material's **Shadows** switch and the light's **Cast Shadows**. If the lit face changes but the shadow is missing, try **Fit shadows to scene**. Turn off Ambient Occlusion while you check: the dark seam at the bottom isn't a cast shadow.
 
-## 3. Add a simple fill
+## Save the PNG
 
-Add a low-intensity Point or Spot light from the opposite side only when the shadows are too dark. The fill should recover information, not remove the lighting direction.
+1. Choose **File → Export → Studio Render**. On the frame toolbar open **Render Settings**.
+2. Under **Camera & frame**, choose **Current View** and **Capture Area → Full Composition**. Under **Output**, choose **HD**, **Draft · 1 sample** and **Background → Solid Color**. Try dark gray. Set **Resolution Scale** to 1× if you changed it earlier. Leave **Show Gizmos** off.
+3. Choose **After Render → Save PNG**, enter `Plinth` as the name, click **Render** and save when prompted. If a viewer opens, save the image there.
+4. Open the PNG outside the viewport. Check the pixel size, the point where the shadow touches the cube and the outer edges of the picture. Save the project separately.
 
-Two useful rules:
+## Give it a little color
 
-- keep the fill dimmer than the key;
-- avoid giving every side the same brightness.
+Keep the camera and light. Save a second project. Put a grass texture you can use on the block, with green on top and dirt at the sides. Add a red flower on top if you have one. A cutout flower needs transparent pixels around the petals and a [material that honors them](MATERIALS.md#keep-holes-in-leaves-and-hair). Set a light blue background. Compare the two images. If the flower blends into the dark side, rotate the light before adding another one.
 
-## 4. Choose an environment
+No flower handy? Paint a red stripe at one edge of the top face. It gives you a clear place to check the framing. Keep the plain `Plinth.bbmodel` for the rest of the exercises.
 
-Open Environment Composer.
+## Using the original five
 
-- Use **Vanilla** for a familiar Minecraft-inspired presentation.
-- Use **Vibrant Visuals** for stronger sky color and a more modern response.
-- Change Minecraft time to move quickly between daylight, sunset, and night.
-- Adjust ambient strength only after the key light already reads clearly.
+Build the same two cubes. Choose **Edit → Add Directional Light** directly and rotate the light down across the floor. Choose **Lightflow** in **World Render Mode**. Open **File → Export → Studio Render**, choose HD and one sample, then save the PNG. The aim target, grouped creation menu and frame toolbar above refer to Reframed.
 
-The environment can provide sky color, horizon color, ground response, reflections, sun/moon light, stars, clouds, and directional shadows.
-
-## 5. Apply a material
-
-Open Material Studio and apply a built-in material globally.
-
-Good starting choices:
-
-- **Lightflow** for a flexible stylized result;
-- **Cinematic Craft** for a stronger hero/trailer presentation;
-- **Lightflow Principled PBR** for more physically inspired controls;
-- **Vibrant Visuals PBR** for environment-aware Minecraft PBR presentation.
-
-Use a Material Instance only when a specific part needs different values. Use per-face overrides sparingly; global consistency is easier to art-direct.
-
-## 6. Refine the shape
-
-Adjust only the controls that solve a visible problem:
-
-- roughness/specular for highlight size;
-- bevel or normal shaping for edge readability;
-- ambient occlusion for contact depth;
-- rim light for silhouette separation;
-- outline for graphic definition;
-- subsurface scattering for skin, wax, leaves, or other thin materials;
-- pixelated shadows when the visual language should remain voxel-like.
-
-Do not enable every effect by default.
-
-## 7. Add atmosphere only when it helps
-
-Create a Volume Domain and fit it around the relevant part of the scene.
-
-- **Soft Mist** adds depth separation.
-- **God Rays** creates additive shafts from a shadowed Spot or Directional light.
-- **Cloud Volume** creates local procedural cloud forms.
-- **Stage Haze** adds a restrained studio atmosphere.
-- **Cinematic Dust** creates textured shafts and floating density variation.
-
-Keep preview quality at Balanced while editing. Raise render quality only for the final image.
-
-## 8. Compose the image
-
-Open Scene Composer.
-
-1. Frame the model with a clear silhouette.
-2. Enable Bloom only when emissive or bright areas should glow.
-3. Adjust exposure before contrast.
-4. Use saturation, temperature, and tint in small amounts.
-5. Add vignette only when it directs attention rather than hiding the frame.
-6. Save a camera preset when the composition matters.
-
-## 9. Export with Studio Render
-
-For a first polished still:
-
-- Resolution: 3840 × 2160 or a suitable square preset.
-- Samples: 4x while learning; increase only when the improvement is visible.
-- Background: Transparent for compositing, or Solid Color for a finished plate.
-- Frame: use the adjustable render frame when the viewport composition and output ratio differ.
-- Destination: Preview first, then Save.
-
-Studio Render uses tiled output for high resolutions and can reuse the same Bloom and grading language shown in Scene Composer.
-
-## A reliable order of decisions
-
-When a render is not working, fix it in this order:
-
-1. camera and silhouette;
-2. key light direction;
-3. shadow shape;
-4. environment and fill;
-5. material response;
-6. atmosphere;
-7. Bloom and color grading;
-8. final sample count and resolution.
-
-More effects cannot rescue a weak camera or unreadable light direction.
+**Next:** [Soften just the far end of the shadow](WORKFLOWS.md#lights-and-shadows) or [change the finish of one face](MATERIALS.md).
