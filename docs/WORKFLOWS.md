@@ -1,8 +1,10 @@
-# From test cube to finished shot
+# <img src="../assets/readme/0.2.0/brand/icons/main.png" width="26" alt=""> From test cube to finished shot
 
-Open a copy of [Plinth.bbmodel, the scene you built in First Render](FIRST_RENDER.md). These exercises use the five [Reframed essentials](INSTALLATION.md), English labels and a mouse. For each exercise you can start again from that first file. A few exercises use another copy of the block, a texture you can paint or an optional module. If you need a Free Model with animation, check that your project actually has **Animate** before starting.
+Start with a copy of [Plinth.bbmodel from your first render](FIRST_RENDER.md) and the five [essentials](INSTALLATION.md). Use the same set to soften a shadow, compare material looks, catch dust in a beam and export a square image with a title. Each exercise can start from that first file. For the animation exercises, check that your project supports **Animate**.
 
 [Lights](#lights-and-shadows) · [Materials](#materials) · [Paint](#texture-modes-and-flipbooks) · [Sky](#sky-and-fog) · [Particles](#rays-and-particles) · [Output](#frame-and-export) · [Titles](#scene-text)
+
+[Cut a film in Animate](CINEMA_WORKSPACE.md)
 
 ## Find your way around Render
 
@@ -41,7 +43,7 @@ A negative **Intensity** on an ordinary light darkens its volume. Try black for 
 
 ## Materials
 
-[Material panel](MATERIALS.md) changes a selection. [Material Studio](MATERIAL_STUDIO.md) edits the recipe. [Shader Graph](GRAPH.md) builds it with nodes.
+[Render → Material](MATERIALS.md) assigns a finish to a selection. [More modes → Material](MATERIAL_STUDIO.md) opens Material Studio to edit the finish itself. [Visual Shader Graph](GRAPH.md) (Beta) builds it with nodes. Here we're choosing the look under the same lighting.
 
 **Goal ·** Round the light on the cube's edges while keeping the floor plain. Keep the first camera and key fixed.
 
@@ -55,9 +57,9 @@ A negative **Intensity** on an ordinary light darkens its volume. Try black for 
    | Vibrant Visuals (PBR) | Compare the surface in sun and shade with Environment active. This is an interpretation of the look. |
    | Rendercraft | Check the bright bevel, the broad face gradient and the silhouette separately. |
 
-2. Return to **Lightflow**. Select only Block. In **Render → Material**, set **Override Scope** to **Element** and click **Create Override**. Choose **Rendercraft** as **Base Material**, name the instance `Porcelain` and confirm. Leave the color texture inherited. You should now have a Rendercraft block on a Lightflow floor.
+2. Return to **Lightflow**. Follow [A porcelain box on a plain floor](MATERIALS.md#a-porcelain-box-on-a-plain-floor) to give only Block a Rendercraft finish named `Porcelain`. Leave the floor on Lightflow so you can see the difference in one shot.
 3. Adjust **Bevel Width** until you can see the bright edge without losing the flat center. Orbit to check the silhouette. The bevel shades the surface, so a sharp geometric corner stays sharp in profile. Try **Connected Clip** where two blocks meet. For **Texture Relief**, paint a contrasting stripe first. Tune **Relief Edge** to pick up the stripe and **Relief Power** to control the response. A solid fill gives relief very little to work with.
-4. For just the lid of a box, choose **Up Face** instead of **Element** and assign a second override. Return the face to **Element Material** to inherit again. If two objects change together, they may share one instance. In the **···** menu, duplicate it and assign the copy before editing.
+4. [Give the box a metal lid](MATERIALS.md#give-it-a-metal-lid) to compare two finishes on one object. Return the face to **Element Material** to inherit again. If another object changes too, it may share the override; duplicate it from **···** and assign the copy before editing.
 
 ### Useful variations
 
@@ -67,6 +69,8 @@ A negative **Intensity** on an ordinary light darkens its volume. Try black for 
 - In **More modes → Material**, choose **Create copy** before editing a built-in. Try **Appearance** first. Give other artists only the controls they need in **Uniforms**. [Try a blue tint and a dimmer](MATERIAL_STUDIO.md). To compare the cost in the project, use **Tools → Diagnostics → Render Performance**.
 
 ## Texture modes and flipbooks
+
+For a full comparison of **Texture Emit**, packed MER, a separate emission map and emissive alpha, see [Light only the painted detail](MATERIALS.md#light-only-the-painted-detail).
 
 **Try a glowing stripe.** Give Block its own color texture so you don't paint the floor. Choose CineFlow, then **Paint → Textures → Set up PBR channels** with the color texture selected. Under **Paint channel** choose **Emission · G** and paint a short bright stripe. Compare it with the surrounding surface in low light. Turn on Studio **Bloom** to give the stripe a halo. If the whole object glows, check the texture's render mode and the green channel.
 
@@ -119,6 +123,10 @@ Use **Import .particle.json** for your own Bedrock effect and **Set Particle Tex
 
 ## Frame and export
 
+![The Render Frame surrounds the Lantern project in Blockbench, with the frame size at the top and the render toolbar at the bottom.](../assets/readme/0.2.0/release-media/demos/studio-render-frame-lantern.webp)
+
+*Frame the subject before choosing resolution. The sliders beside Render open the settings for the shot.*
+
 **Goal ·** Turn the landscape test into a square thumbnail. Open the original plinth, choose **File → Export → Studio Render** and use the toolbar on the frame.
 
 1. Under **Aspect ratio**, choose a square. Enable **Rule of thirds** in the frame tools. Drag the size label to move the frame while keeping navigation inside it. Drag a corner with **Alt** to resize from center, **Ctrl** for a square or **Shift** to toggle the proportion lock. With the frame focused, arrows move it, **Shift+arrows** resize it and **Alt** gives single-pixel steps.
@@ -135,14 +143,19 @@ After you render, open **Reopen Last Render** from the frame toolbar's tools men
 
 For compositing, select at least one mesh-bearing actor in the Outliner and use **File → Export → Export PNG Passes**. The ZIP contains `master.png`, `actors.png`, `depth.png` and `depth.json` with the depth decoding instructions. The mask and depth sample pixel centers. Compare edges against the antialiased master before cutting out a character.
 
-## Scene Text
+### The lantern behind the logo
 
-![The Title element is selected in the Outliner. Its existing text uses Minecraft TEN in the Scene Text panel.](../assets/readme/0.2.0/release-media/demos/scene-text-r06.webp)
+![Studio Render's image viewer shows a lantern on a checkerboard. Save Image is at bottom right, next to Copy Image.](../assets/readme/0.2.0/release-media/demos/studio-finished-png-lantern.webp)
+
+*If you chose Open Preview instead of Save PNG, use Save Image here. This lantern is a transparency example; the plinth exercise uses HD and a solid background.*
+
+I'd just come out of a debugging spiral getting shadows to land correctly on angled faces. I picked this little lantern on a whim, and that's where I got the idea for the Lightflow logo. I made the logo right here in Lightflow. :)
+
+## Scene Text
 
 *The original title of EYES ON TARGET, with its exact Minecraft TEN font restored. The font lives in the Blockbench profile, not inside the model.*
 
 In the **Scene Text** inspector, use **Text** for the words, font and color, **Style** for effects and **Position** for placement. If a project opens in a fallback font, select the typeface you own or use **Tools → Resources → Font Library → Import font…** to restore the matching file. Keep the text editable when saving the project. A raster export contains the letters, not the font file.
-
 
 **Goal ·** Give your square a title that stays put when the camera moves.
 

@@ -1,0 +1,285 @@
+{
+  "format": "lightflow_visual_shader_graph",
+  "formatVersion": 3,
+  "graph": {
+    "format": "lightflow_visual_shader_graph",
+    "formatVersion": 3,
+    "id": "a8f95d6e-b2a4-9117-a938-5b1766fe8d15",
+    "name": "Indigo Ghost",
+    "nodes": [
+      {
+        "id": "59300671-69e8-2843-46d4-d36056a4a0dd",
+        "type": "project_texture",
+        "title": "",
+        "x": 0,
+        "y": 0,
+        "data": {},
+        "inputValues": {},
+        "width": 180,
+        "collapsed": true
+      },
+      {
+        "id": "dfcd03db-3f26-2857-6589-6b4e6e68e04f",
+        "type": "uv",
+        "title": "",
+        "x": 0,
+        "y": 56,
+        "data": {},
+        "inputValues": {},
+        "width": 180,
+        "collapsed": true
+      },
+      {
+        "id": "d21b1809-5449-e34b-b663-86ea06b90a80",
+        "type": "normalized_face_uv",
+        "title": "",
+        "x": 0,
+        "y": 151,
+        "data": {},
+        "inputValues": {},
+        "width": 185
+      },
+      {
+        "id": "938f341c-91e4-7f6e-872e-5565be5eff61",
+        "type": "float_parameter",
+        "title": "",
+        "x": 0,
+        "y": 262,
+        "data": {
+          "name": "Fade start",
+          "value": 0.31,
+          "min": 0.06,
+          "max": 0.8,
+          "step": 0.01,
+          "expose": true
+        },
+        "inputValues": {},
+        "width": 185,
+        "collapsed": true
+      },
+      {
+        "id": "bb6a736a-8c22-0a36-4236-f10512d62a8f",
+        "type": "float_parameter",
+        "title": "",
+        "x": 0,
+        "y": 320,
+        "data": {
+          "name": "Interference",
+          "value": 0.43,
+          "min": 0,
+          "max": 1,
+          "step": 0.01,
+          "expose": true
+        },
+        "inputValues": {},
+        "width": 185,
+        "collapsed": true
+      },
+      {
+        "id": "5cc1db51-66fa-342f-db16-653548020cf5",
+        "type": "sample_texture",
+        "title": "",
+        "x": 230,
+        "y": 19,
+        "data": {},
+        "inputValues": {},
+        "width": 198,
+        "collapsed": true
+      },
+      {
+        "id": "f7244f92-283c-e13c-7b42-8449ee717d9d",
+        "type": "color_parameter",
+        "title": "",
+        "x": 230,
+        "y": 78,
+        "data": {
+          "name": "Phosphor blue",
+          "value": [
+            0.14901960784313725,
+            0.3607843137254902,
+            0.6784313725490196
+          ],
+          "hex": "#265cad",
+          "expose": true
+        },
+        "inputValues": {},
+        "width": 198,
+        "collapsed": true
+      },
+      {
+        "id": "13c1bc5b-e45a-b25b-97fb-29f74182532c",
+        "type": "custom_expression",
+        "title": "Phosphor & static",
+        "x": 460,
+        "y": 12,
+        "data": {
+          "expression": "clamp(C * (0.08 + 1.21 * dot(A, vec3(0.299, 0.587, 0.114))) + vec3(0.18, 0.31, 0.43) * (smoothstep(0.59, 0.93, fract(sin(floor(B.y * 57.0) * 23.746 + floor(B.x * 9.0) * 67.339) * 3187.33)) * 0.64 + (1.0 - step(0.29, fract(B.y * 37.0))) * 0.14 - 0.08), 0.0, 1.0)",
+          "outputType": "color"
+        },
+        "inputValues": {},
+        "width": 205
+      },
+      {
+        "id": "e6191bf0-66f3-503f-0f26-86772884337e",
+        "type": "custom_expression",
+        "title": "Ordered fade",
+        "x": 460,
+        "y": 218,
+        "data": {
+          "expression": "step((((2.0 * mod(mod(floor(A * vec2(32.0, 36.0)), 2.0).x + mod(floor(A * vec2(32.0, 36.0)), 2.0).y, 2.0) + mod(floor(A * vec2(32.0, 36.0)), 2.0).x) * 4.0 + (2.0 * mod(mod(floor(floor(A * vec2(32.0, 36.0)) * 0.5), 2.0).x + mod(floor(floor(A * vec2(32.0, 36.0)) * 0.5), 2.0).y, 2.0) + mod(floor(floor(A * vec2(32.0, 36.0)) * 0.5), 2.0).x) + 0.5) / 16.0), (1.0 - smoothstep(B, 0.98, A.x + C * (0.16 * (fract(sin(floor(A.y * 31.0) * 67.493) * 3147.621) - 0.5) + 0.13 * step(0.77, fract(sin(floor(A.y * 47.0) * 13.711 + floor(A.x * 8.0) * 47.31) * 2231.791))))))",
+          "outputType": "float"
+        },
+        "inputValues": {},
+        "width": 205
+      },
+      {
+        "id": "02fc69ac-d9af-5b34-1001-2f62a479eafb",
+        "type": "surface_output",
+        "title": "",
+        "x": 733,
+        "y": 119,
+        "data": {
+          "lightingModel": "pbr",
+          "doubleSided": false,
+          "depthWrite": true
+        },
+        "inputValues": {
+          "alphaClip": 0.5,
+          "roughness": 0.69
+        },
+        "width": 200,
+        "collapsed": true
+      }
+    ],
+    "edges": [
+      {
+        "id": "886c8046-8338-ae5a-0a1d-d2dd1db6066c",
+        "from": {
+          "node": "59300671-69e8-2843-46d4-d36056a4a0dd",
+          "port": "texture"
+        },
+        "to": {
+          "node": "5cc1db51-66fa-342f-db16-653548020cf5",
+          "port": "texture"
+        }
+      },
+      {
+        "id": "090c7194-a34c-4579-4e12-f91b7bd40fc6",
+        "from": {
+          "node": "dfcd03db-3f26-2857-6589-6b4e6e68e04f",
+          "port": "uv"
+        },
+        "to": {
+          "node": "5cc1db51-66fa-342f-db16-653548020cf5",
+          "port": "uv"
+        }
+      },
+      {
+        "id": "8d54f95e-8eaa-9214-95a7-e63b8abb56f5",
+        "from": {
+          "node": "5cc1db51-66fa-342f-db16-653548020cf5",
+          "port": "rgb"
+        },
+        "to": {
+          "node": "13c1bc5b-e45a-b25b-97fb-29f74182532c",
+          "port": "a"
+        }
+      },
+      {
+        "id": "b8814a24-238a-b341-17a6-1ab444b1bfa5",
+        "from": {
+          "node": "d21b1809-5449-e34b-b663-86ea06b90a80",
+          "port": "uv"
+        },
+        "to": {
+          "node": "13c1bc5b-e45a-b25b-97fb-29f74182532c",
+          "port": "b"
+        }
+      },
+      {
+        "id": "6214aac0-73af-c284-9f1a-7cb6bfca4dee",
+        "from": {
+          "node": "f7244f92-283c-e13c-7b42-8449ee717d9d",
+          "port": "value"
+        },
+        "to": {
+          "node": "13c1bc5b-e45a-b25b-97fb-29f74182532c",
+          "port": "c"
+        }
+      },
+      {
+        "id": "a065ff54-ba68-c8ae-9bc8-31885c8b43a0",
+        "from": {
+          "node": "d21b1809-5449-e34b-b663-86ea06b90a80",
+          "port": "uv"
+        },
+        "to": {
+          "node": "e6191bf0-66f3-503f-0f26-86772884337e",
+          "port": "a"
+        }
+      },
+      {
+        "id": "37adacd8-4996-7f66-ce39-f08da8346e48",
+        "from": {
+          "node": "938f341c-91e4-7f6e-872e-5565be5eff61",
+          "port": "value"
+        },
+        "to": {
+          "node": "e6191bf0-66f3-503f-0f26-86772884337e",
+          "port": "b"
+        }
+      },
+      {
+        "id": "b2b664a1-8b73-ab37-9914-8689f23d83c0",
+        "from": {
+          "node": "bb6a736a-8c22-0a36-4236-f10512d62a8f",
+          "port": "value"
+        },
+        "to": {
+          "node": "e6191bf0-66f3-503f-0f26-86772884337e",
+          "port": "c"
+        }
+      },
+      {
+        "id": "0467caf5-a86c-49c2-ed7f-f5033b80c58a",
+        "from": {
+          "node": "13c1bc5b-e45a-b25b-97fb-29f74182532c",
+          "port": "out"
+        },
+        "to": {
+          "node": "02fc69ac-d9af-5b34-1001-2f62a479eafb",
+          "port": "baseColor"
+        }
+      },
+      {
+        "id": "fd2283f6-ce0c-8ebe-8789-1bdd586b17e8",
+        "from": {
+          "node": "e6191bf0-66f3-503f-0f26-86772884337e",
+          "port": "out"
+        },
+        "to": {
+          "node": "02fc69ac-d9af-5b34-1001-2f62a479eafb",
+          "port": "alpha"
+        }
+      }
+    ],
+    "settings": {
+      "materialId": "vsg_material_a8f95d6e_b2a4_9117_a938_5b1766fe8d15",
+      "livePreview": true,
+      "alphaMode": "cutout",
+      "graphKind": "material",
+      "snapToGrid": false,
+      "spaceNodes": false,
+      "gridSize": 20
+    },
+    "groups": [],
+    "viewport": {
+      "x": 115.3474358974359,
+      "y": 28,
+      "zoom": 0.7256410256410256
+    },
+    "createdAt": 1797884339879,
+    "updatedAt": 1797884339881,
+    "revision": 1
+  }
+}

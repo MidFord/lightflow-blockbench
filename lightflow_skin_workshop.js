@@ -1,8 +1,10 @@
 (() => {
     'use strict';
 
+    const PLUGIN_ICON = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABEAAAARCAYAAAA7bUf6AAAA2ElEQVR4AbSSsQ3CMBBFL7AFfSLEBmkRIzADFUVKRmAAKmagpKZAiPRUKJEQFUsgFPzPOetkZBIREuX5zmf7+RRlQH94WLI6vCqf/f1ZtQE9sATJbjEmTTabUBM4B5wEE01ZFqSRtdGykNTFoMTtUIkIJMpSUJLnuewhyR+bhGsSeWKGoCRNU7NsX537Auz4kMh3wKImVMcelpwvHDD/iW6n6yv7kcRxQqC+xAXUgCuY5HSzPdjRFLq8/UrQuuZbp64T/Mqa+fZKTYiYJccsinzW02HUBojeAAAA///vJUsuAAAABklEQVQDAF2djiN9qVMFAAAAAElFTkSuQmCC";
     const ID = 'lightflow_skin_workshop';
-    const VERSION = '0.1.0';
+    if (globalThis.LightflowLifecycle?.reuseStartupFile?.(ID)) return;
+    const VERSION = '3.4.0';
     const WIDTHS = Object.freeze({wide: 4, slim: 3});
     const ARMS = [[40, 16], [40, 32], [32, 48], [48, 48]];
     const MAX_BYTES = 512 * 1024;
@@ -10,7 +12,9 @@
     let action, css, active, enabled = false;
 
     const validVariant = variant => Object.hasOwn(WIDTHS, variant);
-    const fail = message => { throw new Error(message); };
+    class SkinError extends Error {}
+    const fail = message => { throw new SkinError(message); };
+    const explain = (error, fallback) => error instanceof SkinError ? error.message : t(fallback);
     function surface(width, height) {
         const canvas = document.createElement('canvas');
         canvas.width = width;
@@ -33,11 +37,11 @@
         const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
         if (view.byteLength < 33 || view.byteLength > MAX_BYTES ||
             ![137, 80, 78, 71, 13, 10, 26, 10].every((byte, index) => view[index] === byte) ||
-            String.fromCharCode(...view.subarray(12, 16)) !== 'IHDR') fail('Invalid or oversized PNG.');
+            String.fromCharCode(...view.subarray(12, 16)) !== 'IHDR') fail(t('invalid_png'));
         const header = new DataView(view.buffer, view.byteOffset, view.byteLength);
         const width = header.getUint32(16);
         const height = header.getUint32(20);
-        if (width !== 64 || (height !== 32 && height !== 64)) fail('A Java skin must be 64 × 64 or 64 × 32 pixels.');
+        if (width !== 64 || (height !== 32 && height !== 64)) fail(t('invalid_size'));
         let binary = '';
         for (let index = 0; index < view.length; index += 8192) binary += String.fromCharCode(...view.subarray(index, index + 8192));
         return 'data:image/png;base64,' + btoa(binary);
@@ -45,7 +49,7 @@
 
     async function decode(dataURL) {
         if (typeof dataURL !== 'string' || !dataURL.startsWith('data:image/png;base64,') ||
-            dataURL.length > MAX_BYTES * 1.4) fail('Expected a Java skin PNG.');
+            dataURL.length > MAX_BYTES * 1.4) fail(t('invalid_png'));
         const bytes = Uint8Array.from(atob(dataURL.slice(22)), character => character.charCodeAt(0));
         pngURL(bytes);
         const image = new Image();
@@ -86,10 +90,10 @@
     }
 
     async function convert(dataURL, sourceVariant, output = 'both') {
-        if (!validVariant(sourceVariant) || (output !== 'both' && !validVariant(output))) fail('Expected wide or slim variants.');
+        if (!validVariant(sourceVariant) || (output !== 'both' && !validVariant(output))) fail(t('invalid_arms'));
         const image = await decode(dataURL);
         const legacy = image.height === 32;
-        if (legacy && sourceVariant !== 'wide') fail('Legacy 64 × 32 skins use Wide arms.');
+        if (legacy && sourceVariant !== 'wide') fail(t('legacy_arms'));
         const source = legacy ? upgradeLegacy(image) : image;
         const variants = {};
         for (const key of output === 'both' ? ['wide', 'slim'] : [output]) {
@@ -103,9 +107,7 @@
             const request = https.get(url, {signal, headers: {Accept: 'application/json,image/png'}}, response => {
                 if (response.statusCode !== 200) {
                     response.resume();
-                    const error = new Error(response.statusCode === 429
-                        ? 'Minecraft is rate limiting requests. Try again shortly.'
-                        : `Minecraft returned HTTP ${response.statusCode}.`);
+                    const error = new SkinError(t(response.statusCode === 429 ? 'rate_limit' : 'network_error'));
                     error.status = response.statusCode;
                     reject(error);
                     return;
@@ -134,26 +136,26 @@
     async function lookup(username, options = {}) {
         if (!enabled) fail('Skin Workshop is unloaded.');
         const name = typeof username === 'string' ? username.trim() : '';
-        if (!/^[A-Za-z0-9_]{1,16}$/.test(name)) fail('Enter a valid Minecraft Java username.');
-        if (!isApp) fail('Player lookup is available in Blockbench Desktop. Open a downloaded PNG here.');
-        const https = require('node:https', {message: 'Look up a player and download their active skin directly from Minecraft.'});
-        if (!https) fail('Network permission was declined.');
+        if (!/^[A-Za-z0-9_]{1,16}$/.test(name)) fail(t('invalid_username'));
+        if (!isApp) fail(t('web'));
+        const https = require('node:https', {message: t('network_reason')});
+        if (!https) fail(t('network_denied'));
         let identity;
         try {
             identity = JSON.parse(await get(https, 'https://api.minecraftservices.com/minecraft/profile/lookup/name/' + name, 4096, options));
         } catch (error) {
-            if (error.status === 404 || error.status === 204) fail('No Minecraft Java player with that name.');
+            if (error.status === 404 || error.status === 204) fail(t('not_found'));
             throw error;
         }
-        if (!/^[a-f0-9]{32}$/i.test(identity.id)) fail('Minecraft returned an invalid player profile.');
+        if (!/^[a-f0-9]{32}$/i.test(identity.id)) fail(t('network_error'));
         const profile = JSON.parse(await get(https, 'https://sessionserver.mojang.com/session/minecraft/profile/' + identity.id, 32768, options));
         const property = profile.properties?.find(item => item.name === 'textures');
-        if (!property || profile.id !== identity.id) fail('Minecraft returned no skin for this player profile.');
+        if (!property || profile.id !== identity.id) fail(t('no_skin'));
         const skin = JSON.parse(Buffer.from(property.value, 'base64').toString('utf8')).textures?.SKIN;
-        if (!skin?.url) fail('This player has no custom skin published on their profile.');
+        if (!skin?.url) fail(t('no_skin'));
         const texture = new URL(skin.url);
         if (texture.hostname !== 'textures.minecraft.net' || !/^\/texture\/[a-f0-9]{32,128}$/i.test(texture.pathname)) {
-            fail('Minecraft returned an unexpected texture address.');
+            fail(t('network_error'));
         }
         const bytes = await get(https, 'https://textures.minecraft.net' + texture.pathname, MAX_BYTES, options);
         if (!enabled || options.signal?.aborted) fail('Skin lookup cancelled.');
@@ -168,9 +170,9 @@
 
     async function addToProject(dataURL, name) {
         const project = window.Project;
-        if (!project?.uuid) fail('Open a Blockbench project to add a texture.');
+        if (!project?.uuid) fail(t('no_project'));
         const image = await decode(dataURL);
-        if (!enabled || window.Project !== project || Undo.current_save) fail('The project changed or another edit is active.');
+        if (!enabled || window.Project !== project || Undo.current_save) fail(t('add_failed'));
         const textures = [];
         Undo.initEdit({textures});
         try {
@@ -249,7 +251,7 @@
                     ['save', () => Blockbench.export({type: 'Minecraft Skin', extensions: ['png'],
                         name: fileName(variant).slice(0, -4), savetype: 'image', content: result.dataURL})],
                     ['add', () => addToProject(result.dataURL, fileName(variant)).then(() => updateNotice(t('added')))
-                        .catch(error => updateNotice(error.message))]
+                        .catch(error => updateNotice(explain(error, 'add_failed')))]
                 ]) {
                     const button = document.createElement('button');
                     button.type = 'button';
@@ -268,15 +270,15 @@
             if (active !== session || !files?.length) return;
             session.task?.abort();
             const selection = session.selection = Symbol();
-            session.output = null;
-            session.local = null;
-            updateFileControl();
-            draw();
+            updateNotice(t('working'));
             try {
                 const file = files[0];
                 const dataURL = localPNG(file.content);
                 const image = await decode(dataURL);
                 if (active !== session || session.selection !== selection) return;
+                session.task?.abort();
+                session.output = null;
+                draw();
                 session.local = {
                     name: file.name.replace(/\.png$/i, ''), filename: file.name, dataURL,
                     dimensions: image.width + ' × ' + image.height
@@ -285,11 +287,16 @@
                 if (image.height === 32) session.dialog.form.form_data.arms.setValue('wide');
                 updateNotice(localNotice());
             } catch (error) {
-                if (session.selection === selection) updateNotice(error.message);
+                if (session.selection === selection) {
+                    updateNotice(explain(error, 'invalid_png') + (session.local ? ' ' + t('previous') : ''));
+                }
+            } finally {
+                if (session.selection === selection) session.selection = null;
             }
         });
 
         const run = async () => {
+            if (session.selection) return;
             const form = session.dialog.getFormResult();
             session.task?.abort();
             const task = session.task = new AbortController();
@@ -307,7 +314,7 @@
                 updateNotice(source.name + ' · ' + t(converted.source) + (converted.legacy ? ' · ' + t('legacy') : ''));
                 draw();
             } catch (error) {
-                if (!task.signal.aborted) updateNotice(error.message);
+                if (!task.signal.aborted) updateNotice(explain(error, local(form) ? 'invalid_png' : 'network_error'));
             }
         };
 
@@ -341,6 +348,7 @@
                 }
                 if (session.formKey === key) return;
                 session.formKey = key;
+                session.selection = null;
                 session.task?.abort();
                 if (session.output) {
                     session.output = null;
@@ -380,7 +388,21 @@
             wide: 'Wide · 4 px', slim: 'Slim · 3 px', save: 'Save PNG', add: 'Add to Project',
             generate: 'Generate', close: 'Close', working: 'Preparing skin…', added: 'Texture added to the project.',
             legacy: 'Converted from 64 × 32', web: 'Open a Minecraft Java skin. Player lookup is available on Desktop.',
-            ready: 'Look up the active Java skin or open a local PNG.', pick_first: 'Choose a skin PNG first.',
+            ready: 'Look up the active Java skin or open a local PNG.', pick_first: 'Choose a Java skin PNG (64 × 64 or 64 × 32 px).',
+            invalid_png: 'Choose a valid PNG up to 512 KB.',
+            invalid_size: 'Choose a Java skin: 64 × 64 or 64 × 32 px.',
+            invalid_arms: 'Choose Wide or Slim.',
+            legacy_arms: 'For a 64 × 32 skin, set Source arms to Wide.',
+            invalid_username: 'Enter a Java username (1–16 letters, numbers or underscores).',
+            network_reason: 'Look up the Java username and download the active skin from Minecraft.',
+            network_denied: 'Network access denied. Choose Local PNG instead.',
+            network_error: 'Could not load the skin. Retry or choose Local PNG.',
+            rate_limit: 'Minecraft is busy. Retry later or choose Local PNG.',
+            not_found: 'Player not found. Check the Java username.',
+            no_skin: 'No custom skin for this player. Choose Local PNG.',
+            no_project: 'Open a project before adding the texture.',
+            add_failed: 'Could not add the texture. Check the active project and retry.',
+            previous: 'Previous PNG retained.',
             requires_manager: 'Skin Workshop requires Light Manager.'
         },
         es: {
@@ -389,21 +411,42 @@
             wide: 'Wide · 4 px', slim: 'Slim · 3 px', save: 'Guardar PNG', add: 'Añadir al proyecto',
             generate: 'Generar', close: 'Cerrar', working: 'Preparando skin…', added: 'Textura añadida al proyecto.',
             legacy: 'Convertida desde 64 × 32', web: 'Abre una skin de Minecraft Java. La búsqueda por usuario está disponible en Desktop.',
-            ready: 'Busca la skin activa de Java o abre un PNG local.', pick_first: 'Elige primero un PNG de skin.',
+            ready: 'Busca la skin activa de Java o abre un PNG local.', pick_first: 'Elige una skin PNG de Java (64 × 64 o 64 × 32 px).',
+            invalid_png: 'Elige un PNG válido de hasta 512 KB.',
+            invalid_size: 'Elige una skin de Java de 64 × 64 o 64 × 32 px.',
+            invalid_arms: 'Elige Wide o Slim.',
+            legacy_arms: 'Para una skin de 64 × 32, elige Wide en Brazos de origen.',
+            invalid_username: 'Escribe un usuario de Java (1 a 16 letras, números o guiones bajos).',
+            network_reason: 'Buscar el usuario de Java y descargar su skin activa de Minecraft.',
+            network_denied: 'Sin permiso de red. Elige PNG local.',
+            network_error: 'No se pudo cargar la skin. Reintenta o elige PNG local.',
+            rate_limit: 'Minecraft limita las solicitudes. Reintenta más tarde o elige PNG local.',
+            not_found: 'No se encontró al jugador. Revisa el usuario de Java.',
+            no_skin: 'Este jugador no tiene una skin personalizada. Elige PNG local.',
+            no_project: 'Abre un proyecto antes de añadir la textura.',
+            add_failed: 'No se pudo añadir la textura. Revisa el proyecto activo y reintenta.',
+            previous: 'Se conserva el PNG anterior.',
             requires_manager: 'Skin Workshop requiere Light Manager.'
         }
     };
 
     Plugin.register(ID, {
         title, author: 'MidFord', description: 'Find Minecraft Java skins and create Wide and Slim variants.',
-        variant: 'both', icon: 'person', version: VERSION, min_version: '5.2.0',
+        variant: 'both', icon: PLUGIN_ICON, version: VERSION, min_version: '5.2.0',
         onload() {
+            // Local suite modules have no separate plugin-store about.md.
+            if (this.source === 'file') this.new_repository_format = false;
             enabled = true;
             for (const [locale, entries] of Object.entries(strings)) {
                 Language.addTranslations(locale, Object.fromEntries(Object.entries(entries).map(([key, value]) => [ID + '.' + key, value])));
             }
-            action = new Action(ID + '_open', {name: title + '…', icon: 'person', click: open});
+            action = new Action(ID + '_open', {name: 'Skin Workshop', icon: 'face', click: open});
             MenuBar.addAction(action, 'view');
+            const textureToolbar = globalThis.Toolbars?.texturelist;
+            if (textureToolbar) {
+                const createIndex = textureToolbar.children.findIndex(item => item?.id === 'create_texture');
+                textureToolbar.add(action, createIndex < 0 ? undefined : createIndex + 1);
+            }
             css = Blockbench.addCSS(`
                 .lf-skin-workshop-file .light_manager_action_button { flex-basis: 57%; justify-content: flex-start; text-align: start; }
                 .lf-skin-workshop-file .light_manager_action_button > .icon { flex: none; }
@@ -413,6 +456,8 @@
                 .lf-skin-workshop-result { display: grid; justify-items: center; gap: 8px; padding: 12px 8px; border: 1px solid var(--color-border); border-radius: 8px; }
                 .lf-skin-workshop-result img { width: 64px; height: 128px; image-rendering: pixelated; object-fit: contain; }
                 .lf-skin-workshop-result > div { display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; }
+            .dialog .lf-skin-workshop-result button { box-shadow: none; min-width: 0; }
+            .dialog .lf-skin-workshop-result button:focus-visible { outline: 1px solid var(--color-accent); }
             `);
             window.LightflowSkinWorkshop = Object.freeze({lookup, convert, addToProject, pngURL});
         },

@@ -144,9 +144,34 @@
         }
     }
 
+    function expandTerrainSections(terrain) {
+        // The desktop writer compresses large sections independently. Bound
+        // both the individual allocation and the whole model before inflate.
+        let remaining = 768 * 1048576;
+        const sections = terrain.sections.map(section => {
+            const packed = section?.terrain_geometry;
+            if (!packed?.codec) return section;
+            if (packed.codec !== 'deflate' || !Number.isSafeInteger(packed.bytes) ||
+                packed.bytes <= 0 || packed.bytes > Math.min(remaining, 64 * 1048576) ||
+                typeof packed.data !== 'string' || packed.data.length > packed.bytes) {
+                throw new Error('Invalid compressed terrain section.');
+            }
+            remaining -= packed.bytes;
+            const bytes = require('node:zlib').inflateSync(Buffer.from(packed.data,'base64'), {maxOutputLength:packed.bytes});
+            if (bytes.length !== packed.bytes) throw new Error('Invalid terrain section length.');
+            return {...section, terrain_geometry:JSON.parse(bytes.toString('utf8'))};
+        });
+        // Commit only once all sections have passed the ordinary v1 checks.
+        terrainSections({lightflow_terrain:{...terrain,version:1,sections}});
+        terrain.sections = sections;
+        terrain.version = 1;
+        return sections;
+    }
+
     function terrainSections(model) {
         const terrain=model?.lightflow_terrain;
         if(!terrain)return [];
+        if(terrain.version===2 && Array.isArray(terrain.sections))return expandTerrainSections(terrain);
         if(terrain.version!==1||!Array.isArray(terrain.sections)||!Array.isArray(terrain.textures))throw new Error('Unsupported terrain render snapshot. Save the terrain with the current Lightflow Terrain Render.');
         const types={Float32Array:4,Uint8Array:1,Uint16Array:2,Uint32Array:4,Int8Array:1,Int16Array:2,Int32Array:4};
         const sizes=new Map([['position',[3]],['normal',[3]],['uv',[2]],['color',[3,4]],['bedrockTileUv',[2]],['bedrockAtlasRect',[4]],['bedrockGreedyRepeat',[1]],['bedrockBlockAo',[1]]]);
@@ -299,8 +324,14 @@
         for (const [id, holder] of templates) {
             if (!holder.visible || holder.userData.lightflowKind !== 'geometry') continue;
             const mesh = holder.children?.length === 1 ? holder.children[0] : null;
-            if (!mesh?.isMesh || !mesh.visible || !mesh.userData.lightflowTerrainSection || mesh.geometry.index) continue;
+            if (!mesh?.isMesh || !mesh.visible || !mesh.userData.lightflowTerrainSection) continue;
             const geometry = mesh.geometry;
+            // Indexed groups address draw cursors, but connected clips address
+            // vertices. Keep the entire vertex domain intact for a single group.
+            // Multiple groups may share vertices across material boundaries.
+            const indices = geometry.index;
+            if (indices && (geometry.groups.length !== 1 || indices.itemSize !== 1 ||
+                indices.normalized || !(indices.array instanceof Uint16Array || indices.array instanceof Uint32Array))) continue;
             const attributes = Object.entries(geometry.attributes);
             const positions = geometry.getAttribute('position'), normals = geometry.getAttribute('normal');
             if (!attributes.length || !(positions?.array instanceof Float32Array) || positions.itemSize !== 3 ||
@@ -315,7 +346,8 @@
             // front-face culling. Rotated precomputed clip AABBs are also not
             // equivalent to an AABB transformed again by a rotated receiver.
             if (mesh.matrixWorld.determinant() <= 0) continue;
-            const count = geometry.getAttribute('position').count;
+            const count = indices ? indices.count : positions.count;
+            if (indices && indices.array.some(vertex => vertex >= positions.count)) continue;
             if (geometry.groups.reduce((sum, group) => sum + group.count, 0) !== count ||
                 geometry.drawRange.start > 0 || geometry.drawRange.count < count) continue;
             const orderedGroups=geometry.groups.slice().sort((a,b)=>a.start-b.start);
@@ -323,11 +355,14 @@
             if(orderedGroups.some(group=>{if(group.start!==covered)return true;covered+=group.count;return false;})||covered!==count)continue;
             const clip = geometry.userData.lightflowTerrainConnectedClip;
             if (clip && !keepsClipBoundsAxisAligned(mesh.matrixWorld)) continue;
-            const containsRange=clip?terrainGroupLookup(geometry.groups):null;
+            const containsRange=clip&&!indices?terrainGroupLookup(geometry.groups):null;
             if (clip && (!Number.isInteger(clip.resolution) || !Array.isArray(clip.faces) ||
                 !(clip.data instanceof Uint8Array) ||
                 clip.data.length !== clip.faces.length * clip.resolution * 4 ||
-                clip.faces.some(face => !containsRange(Math.min(...face.vertices),Math.max(...face.vertices)+1,face.materialIndex))))
+                clip.faces.some(face => indices
+                    ? face.materialIndex!==geometry.groups[0].materialIndex ||
+                      face.vertices.some(vertex=>!Number.isInteger(vertex)||vertex<0||vertex>=positions.count)
+                    : !containsRange(Math.min(...face.vertices),Math.max(...face.vertices)+1,face.materialIndex))))
                 continue;
             const runs = geometry.userData.lightflowTerrainFaceData?.face_runs;
             if(runs){
@@ -343,7 +378,10 @@
                 if(invalid||index!==runs.length)continue;
             }
             const center = geometry.boundingBox.getCenter(new THREE.Vector3()).applyMatrix4(mesh.matrixWorld);
-            const cell = [center.x, center.y, center.z].map(value => Math.floor(value / cellSize)).join(',');
+            // Dense indexed snapshots contain many more sections than legacy
+            // triangle lists. Bound their culling granularity on close shots.
+            const span = indices ? (options.cellSize ?? 512) : cellSize;
+            const cell = [center.x, center.y, center.z].map(value => Math.floor(value / span)).join(',');
             const layout = attributes.map(([name, attribute]) =>
                 [name, attribute.itemSize, attribute.normalized ? 1 : 0, attribute.array.constructor.name, attribute.data?.stride || 0, attribute.offset || 0].join(':')).join('|');
             const sourceGroupId = groupsByElement.get(id) || '';
@@ -353,7 +391,7 @@
                 if (!material || group.count < 3 || group.count % 3 || group.start < 0 ||
                     group.start + group.count > count) { members.length = 0; break; }
                 const key = JSON.stringify([
-                    sourceGroupId, cell, layout, material.uuid, clip?.resolution || 0,
+                    sourceGroupId, cell, layout, !!indices, material.uuid, clip?.resolution || 0,
                     mesh.userData.bedrockRenderLayer || '', mesh.userData.bedrockChunkLayer || 0,
                     holder.userData.lightflowTerrainLayer || '',
                     mesh.castShadow ? 1 : 0, mesh.receiveShadow ? 1 : 0, mesh.renderOrder
@@ -361,10 +399,11 @@
                 const clipFaceRows = [];
                 if (clip) for (let row = 0; row < clip.faces.length; row++) {
                     const face = clip.faces[row];
-                    if (face.materialIndex === group.materialIndex && face.vertices[0] >= group.start &&
-                        face.vertices[0] < group.start + group.count) clipFaceRows.push(row);
+                    if (indices || (face.materialIndex === group.materialIndex && face.vertices[0] >= group.start &&
+                        face.vertices[0] < group.start + group.count)) clipFaceRows.push(row);
                 }
-                members.push({key, id, mesh, group, material, holder, attributes, runs, sourceGroupId, clip, clipFaceRows});
+                const vertexCount = indices ? positions.count : group.count;
+                members.push({key, id, mesh, group, material, holder, attributes, runs, sourceGroupId, clip, clipFaceRows, indices, vertexCount});
             }
             if (members.length !== geometry.groups.length) continue;
             selected.add(id);
@@ -383,21 +422,43 @@
                 if (live.length === 1) selected.delete(live[0].id);
             }
         } while (selected.size !== previousSize);
-        const retainedBuckets = [...buckets.values()]
+        const candidates = [...buckets.values()]
             .map(members => members.filter(member => selected.has(member.id)))
             .filter(members => members.length > 1);
-        const oldDraws = retainedBuckets.reduce((sum, members) => sum + members.length, 0);
-        let anticipatedBytes = 0;
-        for (const members of retainedBuckets) for (const member of members) {
+        const memberBytes = member => {
+            let bytes = 0;
             const storage = new Set();
             for (const [, attribute] of member.attributes) {
                 const buffer = attribute.data || attribute;
                 if (storage.has(buffer)) continue;
                 storage.add(buffer);
-                anticipatedBytes += member.group.count * (buffer.stride || attribute.itemSize) * buffer.array.BYTES_PER_ELEMENT;
+                bytes += member.vertexCount * (buffer.stride || attribute.itemSize) * buffer.array.BYTES_PER_ELEMENT;
             }
-            if (member.clip) anticipatedBytes += member.clipFaceRows.length * member.clip.resolution * 4;
+            if (member.clip) bytes += member.clipFaceRows.length * member.clip.resolution * 4;
+            return bytes;
+        };
+        // Reserve the pre-existing multi-material batches atomically. Indexed
+        // buckets are independent, so a tight budget can keep the best savings.
+        const retainedBuckets = candidates.filter(members => !members[0].indices);
+        let anticipatedBytes = 0;
+        for (const members of retainedBuckets) for (const member of members) anticipatedBytes += memberBytes(member);
+        const indexed = candidates.filter(members => members[0].indices).map(members => {
+            const vertices = members.reduce((sum, member) => sum + member.vertexCount, 0);
+            const IndexArray = vertices <= 65535 ? Uint16Array : Uint32Array;
+            const bytes = members.reduce((sum, member) =>
+                sum + memberBytes(member) + member.group.count * IndexArray.BYTES_PER_ELEMENT, 0);
+            return {members, bytes, cost:bytes/(members.length-1)};
+        });
+        if (Number.isFinite(maxAdditionalBytes)) indexed.sort((a,b) => a.cost-b.cost);
+        for (const {members, bytes} of indexed) {
+            if (anticipatedBytes + bytes > maxAdditionalBytes) {
+                for (const member of members) selected.delete(member.id);
+                continue;
+            }
+            anticipatedBytes += bytes;
+            retainedBuckets.push(members);
         }
+        const oldDraws = retainedBuckets.reduce((sum, members) => sum + members.length, 0);
         if (selected.size < minimumSections || oldDraws - retainedBuckets.length < minimumSavedDraws ||
             retainedBuckets.length > oldDraws * 0.7 || anticipatedBytes > maxAdditionalBytes) return null;
 
@@ -410,20 +471,26 @@
             // sub-block faces when the source is far from the origin.
             const batchOrigin = new THREE.Vector3().setFromMatrixPosition(first.mesh.matrixWorld);
             const total = members.reduce((sum, member) => sum + member.group.count, 0);
+            const vertexTotal = members.reduce((sum, member) => sum + member.vertexCount, 0);
+            const mergedIndex = first.indices ? (vertexTotal <= 65535 ? new Uint16Array(total) : new Uint32Array(total)) : null;
+            if (mergedIndex) {
+                geometry.setIndex(new THREE.BufferAttribute(mergedIndex, 1));
+                bakedBytes += mergedIndex.byteLength;
+            }
             const storage = new Map();
             for (const [name, original] of first.attributes) {
                 const buffer = original.data || original;
                 const stride = buffer.stride || original.itemSize;
                 if (!storage.has(buffer)) {
-                    const array = new buffer.array.constructor(total * stride);
+                    const array = new buffer.array.constructor(vertexTotal * stride);
                     let start = 0;
                     for (const member of members) {
                         const attribute = member.mesh.geometry.getAttribute(name);
                         array.set(attribute.array.subarray(
                             member.group.start * stride,
-                            (member.group.start + member.group.count) * stride
+                            (member.group.start + member.vertexCount) * stride
                         ), start * stride);
-                        start += member.group.count;
+                        start += member.vertexCount;
                     }
                     storage.set(buffer, original.isInterleavedBufferAttribute
                         ? new THREE.InterleavedBuffer(array, stride)
@@ -453,11 +520,15 @@
                 box.min.sub(batchOrigin);box.max.sub(batchOrigin);
                 return [...box.min.toArray(), ...box.max.toArray()];
             };
-            let start = 0;
+            let start = 0, vertexStart = 0;
             for (const member of members) {
                 const transform = member.mesh.matrixWorld;
                 normalMatrix.getNormalMatrix(transform);
-                for (let vertex = start; vertex < start + member.group.count; vertex++) {
+                if (mergedIndex) {
+                    for (let i = 0; i < member.group.count; i++)
+                        mergedIndex[start+i] = vertexStart + member.indices.array[i];
+                }
+                for (let vertex = vertexStart; vertex < vertexStart + member.vertexCount; vertex++) {
                     point.fromBufferAttribute(positions, vertex).applyMatrix4(transform).sub(batchOrigin);
                     positions.setXYZ(vertex, point.x, point.y, point.z);
                     normal.fromBufferAttribute(normals, vertex).applyNormalMatrix(normalMatrix);
@@ -476,7 +547,7 @@
                         clipCursor * clipResolution * 4);
                     clipFaces.push({
                         ...record,
-                        vertices:record.vertices.map(vertex => start + vertex - member.group.start),
+                        vertices:record.vertices.map(vertex => vertexStart + vertex - member.group.start),
                         materialIndex:0,
                         bounds:transformBounds(record.bounds, transform),
                         ramp:transformBounds(record.ramp, transform)
@@ -485,6 +556,7 @@
                 }
                 sourceRanges.push({source:member.id, start, count:member.group.count});
                 start += member.group.count;
+                vertexStart += member.vertexCount;
             }
             geometry.addGroup(0, total, 0);
             geometry.userData.lightflowLinkedTerrain = true;
@@ -651,6 +723,10 @@
         } catch (_) {
             return new Map();
         }
+    }
+
+    function sceneTextEntriesForPose(records, pose) {
+        return records ? [...records].filter(([,record])=>(record.pose ?? null)===(pose ?? null)) : [];
     }
 
     function sceneTextOverride(source, edited) {
@@ -1013,9 +1089,13 @@
             .sort((a,b)=>a.time-b.time);tracks.set(trackId,keys);}
         if(!keys.length)return null;
         if(time<keys[0].time)return keys[0].incoming;
-        const exact=keys.find(key=>Math.abs(key.time-time)<1e-9);if(exact)return exact.incoming;
+        // Keep the first matching incoming key, including duplicates or near-exact
+        // sampling, without scanning the same sorted track twice.
+        let lo=0,hi=keys.length;
+        while(lo<hi){const mid=(lo+hi)>>>1;if(time-keys[mid].time>=1e-9)lo=mid+1;else hi=mid;}
+        const next=keys[lo];if(next&&Math.abs(next.time-time)<1e-9)return next.incoming;
         if(time>=keys.at(-1).time)return keys.at(-1).value;
-        const nextIndex=keys.findIndex(key=>key.time>time),left=keys[nextIndex-1],right=keys[nextIndex];
+        const nextIndex=lo,left=keys[nextIndex-1],right=keys[nextIndex];
         if(left.interpolation==='step')return left.value;
         const fraction=(time-left.time)/Math.max(1e-6,right.time-left.time);
         if(left.interpolation==='catmullrom'||right.interpolation==='catmullrom'){
@@ -1265,9 +1345,9 @@
             ? '_'+(clean||'Scene') : clean;
     }
 
-    async function buildSceneBundle(rootModel, rootPath, rootName, paths, {readProject,readAsset,prepareModel,checkActive=()=>{}}) {
+    async function buildSceneBundle(rootModel, rootPath, rootName, paths, {readProject,readAsset,prepareModel,digest,checkActive=()=>{}}) {
         checkActive();
-        const entries=new Map(),projects=new Map(),assets=new Map();
+        const entries=new Map(),projects=new Map(),assets=new Map(),issues=[],external=[];
         const root={model:parseBBModel(JSON.parse(JSON.stringify(rootModel))),source:rootPath,
             path:bundleFileName(String(rootName||'Scene').replace(/\.bbmodel$/i,''))+'.bbmodel'};
         const queue=[root];
@@ -1280,17 +1360,43 @@
         };
         for(const project of queue){
             checkActive();
+            const packStack=project.model.mcstructure_resource_pack_stack_json;
+            let packs=[];
+            try{packs=JSON.parse(packStack||'[]');}catch(_){/* Preserve the original stack for native recovery. */}
+            if(Array.isArray(packs))for(const id of new Set(packs)){
+                if(typeof id==='string'&&/^[\w.-]+$/.test(id))external.push({kind:'pack',project:project.path,id});
+            }
+            if(project.model.mcstructure_resource_pack_path){
+                if(!external.some(item=>item.kind==='pack'&&item.project===project.path)){
+                    external.push({kind:'pack',project:project.path,id:bundleFileName(project.model.mcstructure_resource_pack_path)});
+                }
+                delete project.model.mcstructure_resource_pack_path;
+            }
             for(const node of project.model.elements||[]){
+                if(node.type===SCENE_TEXT_TYPE&&/^local-[a-f\d]{40}$/.test(node.scene_text?.font)){
+                    const name=typeof node.scene_text.fontName==='string'&&node.scene_text.fontName.trim();
+                    external.push({kind:'font',project:project.path,owner:node.name||node.uuid,id:node.scene_text.font,
+                        ...(name?{name:bundleFileName(name)}:{})});
+                }
                 if(node.type!=='lightflow_scene_instance'||!node.source_link)continue;
                 try{
-                    const result=await readLinkedFile(JSON.parse(node.source_link),project.source,paths,read);
+                    const reference=JSON.parse(node.source_link);
+                    const snapshot=node.source_revision_snapshot&&JSON.parse(node.source_revision_snapshot);
+                    const pinned=snapshot?.revision===node.source_revision_pin?snapshot:null;
+                    const result=pinned?{status:'ready',path:resolveLinkReference(reference,project.source,paths)}:
+                        await readLinkedFile(reference,project.source,paths,read);
                     checkActive();
-                    if(result.status!=='ready')throw new Error(result.path||node.name||node.uuid);
-                    const key=canonicalPathKey(result.path,paths);
+                    if(result.status!=='ready'||!result.path)throw new Error(result.path||node.name||node.uuid);
+                    const key=canonicalPathKey(result.path,paths)+(pinned?'#'+pinned.revision:'');
                     let target=projects.get(key);
                     if(!target){
                         const java=javaSource(result.path);
-                        const model=java?(await convertJavaModel(result.bytes.text,result.path,paths,{readFile:readProject,readAsset})).model:parseBBModel(result.bytes.text);
+                        const converted=java&&!pinned?await convertJavaModel(result.bytes.text,result.path,paths,{readFile:readProject,readAsset}):null;
+                        if(!pinned&&node.source_revision_pin&&digest){
+                            const sourceText=converted?JSON.stringify([result.bytes.text,...converted.revisions]):result.bytes.text;
+                            if(await digest(new TextEncoder().encode(sourceText))!==node.source_revision_pin)throw Error('Pinned source revision unavailable.');
+                        }
+                        const model=pinned?parseBBModel(pinned.model):converted?.model||parseBBModel(result.bytes.text);
                         // Skin presets need reconstructed geometry for validation.
                         // Archive the native source so Blockbench can still edit it as a Skin.
                         const inspectionModel=prepareModel?await prepareModel(model):model;
@@ -1301,9 +1407,10 @@
                         queue.push(target);
                     }
                     node.source_link=JSON.stringify({version:VERSION,sourcePath:relative(project.path,target.path),absoluteFallback:null,portable:true});
+                    if(pinned){delete node.source_revision_snapshot;delete node.source_revision_pin;}
                 }catch(error){
                     checkActive();
-                    throw new Error(`${project.path} → ${node.name||node.uuid||'Scene Link'}\n${error.message}`);
+                    issues.push({kind:'link',project:project.path,owner:node.name||node.uuid||'Scene Link',detail:error.message});
                 }
             }
             const textures=project.model.textures||[],textureNames=new Set(),texturePaths=new Map();
@@ -1315,7 +1422,7 @@
                 const name=node.texture_name;
                 if(node.type==='texture_mesh'&&!textureNames.has(name)&&texturePaths.get(name))node.texture_name=texturePaths.get(name);
             }
-            for(const texture of textures){
+            for(const texture of [...textures,...(project.model.lightflow_terrain?.textures||[])]){
                 const pathsToTry=[texture.relative_path,texture.path,texture.source]
                     .filter(value=>typeof value==='string'&&value&&!/^(?:data:|blob:|https?:)/i.test(value));
                 const embedded=typeof texture.source==='string'&&texture.source.startsWith('data:');
@@ -1337,23 +1444,160 @@
                         }catch(_){checkActive();/* Try the original absolute texture path. */}
                     }
                     checkActive();
-                    if(!packed)throw new Error(`${project.path} → ${texture.name||pathsToTry[0]}`);
+                    if(!packed){
+                        issues.push({kind:'texture',project:project.path,owner:texture.name||bundleFileName(pathsToTry[0])});
+                        continue;
+                    }
                     texture.relative_path=relative(project.path,packed);
                     delete texture.source;
                 }else if(!embedded&&texture.source){
-                    throw new Error(`${project.path} → ${texture.name||'Texture'}`);
+                    issues.push({kind:'texture',project:project.path,owner:texture.name||'Texture'});
+                    continue;
                 }else delete texture.relative_path;
                 delete texture.path;
             }
             entries.set(project.path,JSON.stringify(project.model));
         }
-        return {entries,root:root.path,projectCount:queue.length};
+        checkActive();
+        if(issues.length){
+            const detail=issues.map(issue=>[issue.project,issue.owner].join(' → ')+(issue.detail?'\n'+issue.detail:''));
+            throw Object.assign(new Error(detail.join('\n\n')),{code:'LF_SCENE_BUNDLE_DEPENDENCIES',issues,external});
+        }
+        if(digest){
+            const files=[];
+            for(const [path,content] of entries){
+                const bytes=typeof content==='string'?new TextEncoder().encode(content):content;
+                const sha256=await digest(bytes);
+                checkActive();
+                files.push({path,byteLength:bytes.byteLength,sha256});
+            }
+            entries.set('scene-bundle.json',JSON.stringify({version:1,root:root.path,files,external},null,2));
+        }
+        return {entries,root:root.path,projectCount:queue.length,external};
     }
 
     function sourceDisplayStatus(previousRevision, readResult) {
         if(readResult?.status!=='ready')return readResult?.status||'missing';
         if(previousRevision&&previousRevision!==readResult.revision)return 'changed';
         return 'ready';
+    }
+
+    async function snapshotPinnedScene(result, paths, readAsset, encode) {
+        const model=JSON.parse(JSON.stringify(result.model));
+        const packed=new Map();
+        const pathsToIds=new Map((model.textures||[]).filter(texture=>texture.path).map(texture=>[texture.path,texture.uuid||texture.id||texture.name]));
+        for(const node of model.elements||[])if(node.type==='texture_mesh'&&pathsToIds.has(node.texture_name))node.texture_name=pathsToIds.get(node.texture_name);
+        let bytes=0;
+        for(const texture of [...(model.textures||[]),...(model.lightflow_terrain?.textures||[])]){
+            if(typeof texture.source==='string'&&texture.source.startsWith('data:')){
+                delete texture.path;delete texture.relative_path;continue;
+            }
+            const candidates=[texture.relative_path,texture.path,texture.source].filter(value=>typeof value==='string'&&value&&!/^(?:https?:|blob:|data:)/i.test(value));
+            let embedded;
+            for(const candidate of candidates){
+                const file=paths.resolve(paths.dirname(result.path),candidate);
+                if(packed.has(file)){embedded=packed.get(file);break;}
+                let data;
+                try{data=await readAsset(file);}catch(_){continue;}
+                bytes+=data.byteLength;
+                if(bytes>16*1024*1024)throw Error('The pinned texture data exceeds 16 MiB.');
+                embedded=await encode(data,file);packed.set(file,embedded);break;
+            }
+            if(!embedded&&(candidates.length||texture.source))throw Error(texture.name||'A texture could not be pinned.');
+            if(embedded)texture.source=embedded;
+            delete texture.path;delete texture.relative_path;
+        }
+        const snapshot=JSON.stringify({revision:result.revision,model});
+        if(snapshot.length>32*1024*1024)throw Error('The pinned Scene Link exceeds 32 MiB.');
+        return snapshot;
+    }
+
+    function compareDesignerRevisions(previous,next){
+        const before=sceneDefinition(previous),after=sceneDefinition(next);
+        const canonical=value=>JSON.stringify(value,(_,entry)=>plain(entry)
+            ?Object.fromEntries(Object.keys(entry).sort().map(key=>[key,entry[key]])):entry);
+        const compare=(oldItems=[],newItems=[],key,display,signature)=>{
+            const old=new Map(oldItems.map(item=>[key(item),item]));
+            const current=new Map(newItems.map(item=>[key(item),item]));
+            return {
+                added:[...current].filter(([id])=>!old.has(id)).map(([,item])=>display(item)),
+                removed:[...old].filter(([id])=>!current.has(id)).map(([,item])=>display(item)),
+                changed:[...current].filter(([id,item])=>old.has(id)&&signature(old.get(id))!==signature(item)).map(([,item])=>display(item))
+            };
+        };
+        return {
+            controls:compare(before?.properties,after?.properties,p=>p.id,p=>p.name||p.id,canonical),
+            bindings:compare(before?.bindings,after?.bindings,b=>b.target+'|'+b.channel,b=>b,b=>b.expr)
+        };
+    }
+    function compareSourceRevisions(previous, next) {
+        const afterGroups=new Map(next.manifest.groups.map(group=>[group.id,group]));
+        const beforeGroups=previous?.manifest.groups||[];
+        const elements=new Set((next.model.elements||[]).map(node=>node.uuid));
+        const textureState=model=>[model?.textures,model?.lightflow_terrain?.textures].map(list=>(list||[]).map(texture=>
+            [texture.uuid||texture.id||texture.name,texture.path,texture.source,texture.flipbook,texture.frame_time,texture.frame_order]));
+        return {
+            missingGroups:beforeGroups.filter(group=>!afterGroups.has(group.id)).map(group=>group.name),
+            renamedGroups:beforeGroups.filter(group=>afterGroups.has(group.id)&&afterGroups.get(group.id).name!==group.name)
+                .map(group=>`${group.name} → ${afterGroups.get(group.id).name}`),
+            missingSlots:(previous?.model.elements||[]).filter(node=>node.type==='locator'&&!elements.has(node.uuid)).map(node=>node.name),
+            materialsChanged:!!previous&&(previous.model.sa_material_instances_json!==next.model.sa_material_instances_json||
+                JSON.stringify((previous.model.elements||[]).map(node=>[node.uuid,node.sa_material_instance_id]).filter(([,id])=>id))!==
+                JSON.stringify((next.model.elements||[]).map(node=>[node.uuid,node.sa_material_instance_id]).filter(([,id])=>id))),
+            texturesChanged:!!previous&&JSON.stringify(textureState(previous.model))!==JSON.stringify(textureState(next.model)),
+            designer:previous?compareDesignerRevisions(previous.model,next.model):null
+        };
+    }
+
+    // The passport keeps the exact font ID for relinking. People need a file
+    // name, not one opaque 40-character fingerprint per text layer.
+    function sceneBundleResources(external, es) {
+        if (!Array.isArray(external)) return [];
+        const names = new Map(), resources = new Map();
+        const clean = value => value.split(/[\\/]/).pop().replace(/[^\p{L}\p{M}\p{N} ._()+-]/gu,'').trim().slice(0,120);
+        for (const item of external) {
+            if (!item || typeof item.id !== 'string') continue;
+            const {kind,id} = item;
+            if (kind === 'font' ? !/^local-[a-f\d]{40}$/.test(id) : kind !== 'pack') continue;
+            const key = kind + ':' + id;
+            if (resources.has(key)) continue;
+            const name = kind === 'font' && typeof item.name === 'string' ? clean(item.name) : '';
+            if (name) names.set(name, (names.get(name)||0) + 1);
+            resources.set(key, {kind,id,name});
+        }
+        if (!resources.size) return [];
+        const items = [...resources.values()];
+        const rows = items.slice(0,8).map(({kind,id,name})=>{
+            if (kind !== 'font') return 'Pack: ' + clean(id);
+            const tag = id.slice(6,14);
+            return (es ? 'Fuente: ' : 'Font: ') + (name ? name + (names.get(name)>1 ? ' · ' + tag : '') : tag);
+        });
+        if (items.length > rows.length) rows.push('+' + (items.length - rows.length) + ' · scene-bundle.json');
+        if (items.some(item=>item.kind==='font')) rows.push(es
+            ? 'Importa los archivos originales desde «Biblioteca de fuentes». Sin ellos, el texto se verá en Sans Serif.'
+            : 'Import the original files in Font Library. Otherwise, the text uses Sans Serif.');
+        return rows;
+    }
+
+    async function verifySceneBundle(zip, digest) {
+        const index=zip.file('scene-bundle.json');
+        if(!index)throw Error('scene-bundle.json');
+        const passport=JSON.parse(await index.async('string'));
+        if(passport.version!==1||!Array.isArray(passport.files))throw Error('scene-bundle.json');
+        const verified=new Set();
+        for(const record of passport.files){
+            const path=record?.path;
+            if(typeof path!=='string'||path==='scene-bundle.json'||/[\\:\x00-\x1f]/.test(path)||
+                path.split('/').some(part=>!part||part==='.'||part==='..')||verified.has(path))throw Error('scene-bundle.json');
+            const entry=zip.file(path);
+            if(!entry||(entry.unsafeOriginalName&&entry.unsafeOriginalName!==path))throw Error(path);
+            const bytes=await entry.async('uint8array');
+            if(bytes.byteLength!==record.byteLength||await digest(bytes)!==record.sha256)throw Error(path);
+            verified.add(path);
+        }
+        if(typeof passport.root!=='string'||!passport.root.endsWith('.bbmodel')||!verified.has(passport.root)||
+            Object.values(zip.files).some(entry=>!entry.dir&&entry.name!=='scene-bundle.json'&&!verified.has(entry.name)))throw Error('scene-bundle.json');
+        return passport;
     }
 
     function detectReferenceCycle(edges, start) {
@@ -1368,11 +1612,313 @@
         return walk(start);
     }
 
-    return {VERSION,SCENE_TEXT_TYPE,readSceneTextOverrides,sceneTextOverride,textureMeshTexture,updateTextureMeshGeometry,patchTerrainMapSamples,terrainGridOffset,terrainFlipbookLayout,modelFlipbookLayout,terrainFlipbookFrame,unpackTerrainMer,copyTerrainMerFrame,terrainFaceRanges,createTerrainInstanceGeometry,selectionEdgeMeshes,materialRequiresSortedTerrain,createStaticTerrainBatchTemplates,createTerrainBufferOwnerGeometry,parseBBModel,convertJavaModel,terrainSections,inspectBBModel,sourceMaterialDefinitions,linkedMaterialDefinition,linkedTextureReferences,linkedTextureBindings,normalizePose,portablePathAPI,quaternionFromDegrees,resolveGroupPose,normalizePoseSnapshot,groupLocalOrigin,rigPosePaths,retargetRigPose,retargetLegacyPose,animationSupported,normalizeLinkedAnimations,sampleAnimationChannel,linkedAnimationTime,reconcilePoses,makeLinkReference,resolveLinkReference,rebaseLinkReference,canonicalPathKey,sourceCacheKey,readLinkedFile,readLinkedSource,buildSceneBundle,sourceDisplayStatus,detectReferenceCycle};
+
+    // Small expression grammar. No host object access or dynamic code evaluation.
+    const sceneFunctions = new Map(Object.entries({
+        min:Math.min,max:Math.max,abs:Math.abs,floor:Math.floor,ceil:Math.ceil,round:Math.round,
+        sin:x=>Math.sin(x*Math.PI/180),cos:x=>Math.cos(x*Math.PI/180),
+        clamp:(x,a,b)=>Math.max(a,Math.min(x,b)),lerp:(a,b,t)=>a+(b-a)*t
+    }));
+    const sceneTextureEnvironment=Symbol('Scene Link texture lookup');
+    function sceneTextureCatalog(textures=[]){
+        const byId=new Map(),byName=new Map(),byStem=new Map();
+        const key=value=>String(value??'').trim().toLowerCase();
+        const stem=value=>key(value).replace(/\.(?:png|jpe?g|webp|gif|tga|bmp)$/, '');
+        const add=(map,id,entry)=>{if(id){if(!map.has(id))map.set(id,[]);map.get(id).push(entry);}};
+        const entries=[];
+        for(const [index,texture] of (Array.isArray(textures)?textures:[]).entries()){
+            if(!texture)continue;
+            const id=String(texture.uuid||texture.id||index),name=String(texture.name||id);
+            if(!id||/['"\r\n]/.test(id))continue;
+            const entry={id,name,reference:'source:'+id,texture,duplicate:false};
+            entries.push(entry);
+            add(byId,key(id),entry);add(byName,key(name),entry);add(byStem,stem(name),entry);
+        }
+        for(const entry of entries)entry.duplicate=byName.get(key(entry.name))?.length>1;
+        return {entries,resolve(value){
+            if(typeof value!=='string'||!value.trim())throw Error('Enter a texture name or UUID.');
+            const id=key(value),exactId=byId.get(id.replace(/^source:/,''));
+            const matches=exactId||byName.get(id)||(!id.includes('.')?byStem.get(id):null)||[];
+            if(matches.length>1)throw Error('Duplicate texture name or ID: '+value+' — choose a texture by UUID.');
+            if(!matches.length)throw Error('Texture not found in the source project: '+value);
+            return matches[0].reference;
+        }};
+    }
+    function sceneTextureArgument(source,position){
+        const before=String(source).slice(0,position),after=String(source).slice(position);
+        const argument=before.match(/(?:^|[^\w.])texture\s*\(\s*(?:'([^']*)|"([^"]*)|())$/);
+        if(!argument)return null;
+        const begin=argument.index+argument[0].indexOf('texture');
+        let activeQuote='';
+        for(const char of before.slice(0,begin)){
+            if(activeQuote===char)activeQuote='';
+            else if(!activeQuote&&(char==="'"||char==='"'))activeQuote=char;
+        }
+        if(activeQuote)return null;
+        const [,single,double,empty]=argument;
+        const quote=double!==undefined?'"':"'",fragment=single??double??empty??'';
+        const existingQuote=empty===undefined&&after.startsWith(quote);
+        const suffix=existingQuote?'':quote+(/^\s*\)/.test(after)?'':')');
+        return {fragment,overlap:fragment.length,insert:id=>(empty!==undefined?quote:'')+id+suffix};
+    }
+    function sceneExpressionSuggestions(def,source,position,axis=false,catalog){
+        const before=String(source).slice(0,position);
+        const argument=catalog&&sceneTextureArgument(source,position);
+        if(argument){
+            const needle=argument.fragment.trim().toLowerCase();
+            return catalog.entries.filter(entry=>entry.name.toLowerCase().includes(needle)||entry.id.toLowerCase().includes(needle)).slice(0,80)
+                .map(entry=>({text:argument.insert(entry.id),overlap:argument.overlap,label:entry.name,
+                    textureId:entry.id,detail:entry.duplicate?entry.id:'',tooltip:entry.name+' · '+entry.id}));
+        }
+        let quote='';
+        for(const char of before){
+            if(quote===char)quote='';
+            else if(!quote&&(char==="'"||char==='"'))quote=char;
+        }
+        if(quote)return [];
+        const token=before.match(/(?:^|[^\w.])([a-zA-Z_]\w*)(?:\.([a-zA-Z_0-9]*))?$/);
+        if(!token)return [];
+        const [,space,prefix]=token;
+        const axes=axis?['position','rotation','scale'].flatMap(key=>[...'xyz'].map(a=>key+'_'+a)):[];
+        const groups={
+            v:(def?.properties||[]).map(({id,name})=>({text:id,label:name&&name!==id?id+' · '+name:id})),
+            q:[{text:'time'}],math:[...sceneFunctions.keys()].map(id=>({text:id+'()'})),
+            ...(axis?{this:axes.map(text=>({text})),pose:axes.map(text=>({text}))}:{})
+        };
+        const list=prefix===undefined?[...Object.keys(groups).map(name=>({text:name+'.'})),{text:'true'},{text:'false'},
+            ...(catalog?[{text:'texture(',label:'texture(…)'}]:[])]:Object.hasOwn(groups,space)?groups[space]:[];
+        const fragment=prefix??space;
+        return list.filter(({text})=>text!==fragment&&text.toLowerCase().startsWith(fragment.toLowerCase()))
+            .map(entry=>({...entry,overlap:fragment.length}));
+    }
+    // Detached folders occupy a separate namespace from Blockbench node UUIDs.
+    const unassignedBindingTarget=id=>typeof id==='string'&&id.startsWith('unassigned:');
+    function changeSceneBindingFolder(bindings, {from, to, label, destinationLabel, copies}){
+        const source=copies||bindings.filter(binding=>binding.target===from);
+        if(!source.length||(!copies&&(!from||from===to))||(copies&&!to))return {bindings,count:0,parked:null};
+        const occupied=new Set(bindings.map(binding=>binding.target));
+        const reserve=id=>{
+            const base='unassigned:'+id;
+            let key=base,index=1;
+            while(occupied.has(key))key=base+':'+(++index);
+            occupied.add(key);
+            return key;
+        };
+        const channels=copies&&new Set(source.map(binding=>binding.channel));
+        const displaced=!!to&&bindings.some(binding=>binding.target===to&&(!copies||channels.has(binding.channel)));
+        const parked=displaced?reserve(to):!to?reserve(from):null;
+        const move=(binding,target,name)=>({...binding,target,targetLabel:name||binding.targetLabel||''});
+        const next=bindings.map(binding=>{
+            if(!copies&&binding.target===from)return move(binding,to||parked,to?destinationLabel:label);
+            if(displaced&&binding.target===to&&(!copies||channels.has(binding.channel)))
+                return move(binding,parked,destinationLabel);
+            return binding;
+        });
+        if(copies)for(const binding of copies)next.push(move(binding,to,destinationLabel));
+        return {bindings:next,count:source.length,parked};
+    }
+    const expressionCache=new Map();
+    function sceneExpression(source) {
+        if(typeof source!=='string'||source.length>512)throw Error('Invalid expression');
+        if(expressionCache.has(source))return expressionCache.get(source);
+        const tokens=source.match(/(?:\d+\.?\d*|\.\d+)|[a-zA-Z_]\w*(?:\.\w+)?|'[^']*'|"[^"]*"|&&|\|\||==|!=|<=|>=|\S/g)||[];
+        if(tokens.length>150)throw Error('Expression too long');
+        const ops={'||':1,'&&':2,'==':3,'!=':3,'<':4,'>':4,'<=':4,'>=':4,'+':5,'-':5,'*':6,'/':6,'%':6};
+        let i=0,usesTexture=false,usesLocal=false;
+        const textureReferences=[];
+        const take=t=>tokens[i]===t&&!!++i;
+        const expect=t=>{if(!take(t))throw Error('Expected '+t);};
+        function parse(priority=0){
+            const t=tokens[i++];
+            let left;
+            if(t==='('){left=parse();expect(')');}
+            else if(t==='!'||t==='-'||t==='+'){
+                const arg=parse(7);
+                left=c=>t==='!'?!arg(c):t==='-'?-arg(c):+arg(c);
+            }else if(t==='texture'){
+                usesTexture=true;
+                expect('(');const start=i,arg=parse();
+                if(i===start+1&&/^['"]/.test(tokens[start]))textureReferences.push(tokens[start].slice(1,-1));
+                expect(')');
+                left=c=>{
+                    const catalog=c[sceneTextureEnvironment];
+                    if(!catalog)throw Error('texture() is only available on Texture bindings.');
+                    return catalog.resolve(arg(c));
+                };
+            }else if(t?.startsWith('math.')&&sceneFunctions.has(t.slice(5))){
+                const fn=sceneFunctions.get(t.slice(5)),args=[];
+                expect('(');do{args.push(parse());}while(take(','));expect(')');
+                left=c=>fn(...args.map(a=>a(c)));
+            }else if(/^(v|q|pose|this)\.[a-zA-Z_]\w*$/.test(t)){
+                if(t.startsWith('pose.')||t.startsWith('this.'))usesLocal=true;
+                left=c=>{if(!Object.hasOwn(c,t))throw Error('? '+t);return c[t];};
+            }else if(t==='true'||t==='false')left=()=>t==='true';
+            else if(/^['"]/.test(t)&&t.length>1)left=()=>t.slice(1,-1);
+            else if(Number.isFinite(Number(t)))left=()=>Number(t);
+            else throw Error('? '+(t||'…'));
+            while(Object.hasOwn(ops,tokens[i])&&ops[tokens[i]]>priority){
+                const op=tokens[i++],a=left,b=parse(ops[op]);
+                left=c=>{
+                    const x=a(c);
+                    if(op==='&&')return x&&b(c);
+                    if(op==='||')return x||b(c);
+                    const y=b(c);
+                    switch(op){
+                        case '==':return x===y;case '!=':return x!==y;
+                        case '<':return x<y;case '>':return x>y;case '<=':return x<=y;case '>=':return x>=y;
+                        case '+':return Number(x)+Number(y);case '-':return x-y;
+                        case '*':return x*y;case '/':return x/y;case '%':return x%y;
+                    }
+                };
+            }
+            if(!priority&&take('?')){
+                const condition=left,yes=parse();expect(':');const no=parse();
+                left=c=>condition(c)?yes(c):no(c);
+            }
+            return left;
+        }
+        const run=parse();
+        if(i!==tokens.length)throw Error('? '+tokens[i]);
+        const evaluate=c=>{
+            const value=run(c);
+            if(typeof value==='number'&&!Number.isFinite(value))throw Error('Invalid number');
+            return value;
+        };
+        if(expressionCache.size>=512)expressionCache.clear();
+        evaluate.usesTexture=usesTexture;
+        evaluate.usesLocal=usesLocal;
+        evaluate.textureReferences=Object.freeze(textureReferences);
+        expressionCache.set(source,evaluate);
+        return evaluate;
+    }
+    function sceneDefinition(model){
+        let d=model?.lightflow_scene_definition;
+        if(typeof d==='string')try{d=JSON.parse(d);}catch{return null;}
+        if(d?.version!==1||!Array.isArray(d.properties)||!Array.isArray(d.bindings)||
+            d.properties.length>256||d.bindings.length>2048)return null;
+        if(!d.properties.every(p=>plain(p)&&typeof p.id==='string'&&/^[a-zA-Z_]\w*$/.test(p.id)&&
+            !Object.hasOwn(Object.prototype,p.id)&&typeof p.name==='string'&&typeof p.type==='string'&&
+            (!p.options||Array.isArray(p.options)&&p.options.every(x=>typeof x==='string'))))return null;
+        if(!d.bindings.every(b=>plain(b)&&typeof b.target==='string'&&typeof b.channel==='string'&&
+            (b.targetLabel===undefined||typeof b.targetLabel==='string')&&typeof b.expr==='string'&&/^(visible|texture|text|color|pose|position_[xyz]|rotation_[xyz]|scale_[xyz]|uniform\.[a-zA-Z_]\w*)$/.test(b.channel)))return null;
+        return d;
+    }
+    const sceneSectionIcon=/^(?:(?:fas|far|fab)\.fa-[a-z0-9-]+|(?:lightflow:)?[a-z][a-z0-9_-]{0,60})$/i;
+    const normalizeSceneSectionIcon=value=>typeof value==='string'&&sceneSectionIcon.test(value)?value:'';
+    // No icon is a valid section value, not an empty Material Icons glyph.
+    const sceneControlSection=(id,name,icon)=>({id,name,icon:normalizeSceneSectionIcon(icon)});
+    function sceneControlSections(def){
+        const sections=new Map(),byControl=new Map();
+        const authored=Array.isArray(def?.control_sections)?def.control_sections.slice(0,256):[];
+        for(const item of authored){
+            if(!plain(item)||typeof item.id!=='string'||!item.id||item.id.length>4096||
+                typeof item.name!=='string'||!item.name.trim()||sections.has(item.id))continue;
+            sections.set(item.id,sceneControlSection(item.id,item.name,item.icon));
+        }
+        for(const p of def?.properties||[]){
+            const category=typeof p.category==='string'?p.category:'';
+            const id=sections.has(p.section_id)?p.section_id:category?'legacy:'+category:'';
+            if(!sections.has(id))sections.set(id,sceneControlSection(id,category));
+            byControl.set(p.id,id);
+        }
+        return {sections:[...sections.values()],byControl};
+    }
+    function setSceneControlSection(p,section){
+        if(section?.id){p.section_id=section.id;p.category=section.name;}
+        else{delete p.section_id;delete p.category;}
+        return p;
+    }
+    function moveSceneControlLayout(def,source,target,after=false){
+        if(!def||!source||!target||source.kind===target.kind&&source.id===target.id)return null;
+        const layout=sceneControlSections(def),sections=layout.sections.filter(section=>section.id);
+        if(source.kind==='section'){
+            if(target.kind!=='section'||!target.id)return null;
+            const from=sections.findIndex(section=>section.id===source.id);
+            const to=sections.findIndex(section=>section.id===target.id);
+            if(from<0||to<0)return null;
+            const next=sections.slice(),[entry]=next.splice(from,1);
+            next.splice(to-(from<to?1:0)+(after?1:0),0,entry);
+            if(next.every((entry,index)=>entry===sections[index]))return null;
+            return {...def,control_sections:next};
+        }
+        if(source.kind!=='control'||!['section','control'].includes(target.kind))return null;
+        const properties=def.properties.slice(),from=properties.findIndex(p=>p.id===source.id);
+        if(from<0)return null;
+        const [control]=properties.splice(from,1);
+        const targetIndex=target.kind==='control'?properties.findIndex(p=>p.id===target.id):-1;
+        if(target.kind==='control'&&targetIndex<0)return null;
+        const sectionId=target.kind==='control'?layout.byControl.get(target.id):target.id;
+        const section=sections.find(item=>item.id===sectionId);
+        if(sectionId&&!section)return null;
+        const lastChild=properties.findLastIndex(p=>layout.byControl.get(p.id)===sectionId);
+        const to=targetIndex>=0?targetIndex+(after?1:0):lastChild>=0?lastChild+1:properties.length;
+        if(to===from&&layout.byControl.get(control.id)===sectionId)return null;
+        properties.splice(to,0,setSceneControlSection({...control},section));
+        return {...def,properties,control_sections:sections};
+    }
+    function suggestSceneControlId(label,properties=[]){
+        let base=String(label??'').normalize('NFKD').replace(/\p{M}+/gu,'').toLowerCase()
+            .replace(/[^a-z0-9]+/g,'_').replace(/^_+|_+$/g,'');
+        if(!base)base='control';
+        else if(/^\d/.test(base)||Object.hasOwn(Object.prototype,base))base='control_'+base;
+        const taken=new Set(properties.map(p=>String(p?.id??'').toLowerCase()));
+        let id=base;
+        for(let suffix=2;taken.has(id);suffix++)id=base+'_'+suffix;
+        return id;
+    }
+    function normalizeSceneControlValue(p,v){
+        if(p.type==='checkbox')v=!!v;
+        else if(['number','slider'].includes(p.type)){
+            v=finite(v);
+            if(p.type==='slider')v=Math.min(finite(p.max,1),Math.max(finite(p.min),v));
+        }else{
+            v=String(v??'');
+            if(p.type==='text')v=v.replace(/\r\n?/g,'\n');
+            v=v.slice(0,4096);
+        }
+        if(p.type==='select'&&!p.options?.includes(v))v=p.options?.includes(p.value)?p.value:p.options?.[0]||'';
+        return v;
+    }
+    function sceneValues(def,overrides={},time=0,tracks={},hasTarget,animated,textureCatalog){
+        const ctx=Object.create(null),values=Object.create(null),errors=[];
+        ctx['q.time']=time;
+        for(const p of def.properties){
+            let v=Object.hasOwn(overrides,p.id)?overrides[p.id]:p.value;
+            const keys=tracks?.[p.id];
+            if(Array.isArray(keys)&&keys.length&&keys.every(k=>Number.isFinite(k?.time))){
+                const i=keys.findIndex(k=>k.time>time),a=keys[i<0?keys.length-1:Math.max(0,i-1)],b=keys[i];
+                v=i>0&&typeof a.value==='number'&&typeof b.value==='number'
+                    ?a.value+(b.value-a.value)*(time-a.time)/(b.time-a.time):a.value;
+            }
+            v=normalizeSceneControlValue(p,animated&&Object.hasOwn(animated,p.id)?animated[p.id]:v);
+            ctx['v.'+p.id]=values[p.id]=v;
+        }
+        const test=(s,fallback=true)=>{
+            if(!s)return true;
+            try{return !!sceneExpression(s)(ctx);}catch(e){errors.push(e.message);return fallback;}
+        };
+        const controls=def.properties.map(p=>({p,show:test(p.show),enabled:test(p.enabled,false)}));
+        const targets=new Map();
+        let textureContext;
+        for(const b of def.bindings){
+            if(unassignedBindingTarget(b.target)||(hasTarget&&!hasTarget(b.target)))continue;
+            try{
+                const evaluate=sceneExpression(b.expr);
+                const bindingContext=evaluate.usesTexture&&b.channel==='texture'&&textureCatalog
+                    ?(textureContext||={...ctx,[sceneTextureEnvironment]:textureCatalog}):ctx;
+                const value=evaluate.usesLocal?local=>evaluate({...bindingContext,...local}):evaluate(bindingContext);
+                if(!targets.has(b.target))targets.set(b.target,Object.create(null));
+                targets.get(b.target)[b.channel]=value;
+            }catch(e){errors.push(b.channel+' · '+e.message);}
+        }
+        return {values,controls,targets,errors};
+    }
+    return {sceneExpression,sceneExpressionSuggestions,sceneTextureCatalog,sceneTextureArgument,changeSceneBindingFolder,unassignedBindingTarget,sceneValues,sceneDefinition,sceneControlSection,sceneControlSections,setSceneControlSection,moveSceneControlLayout,normalizeSceneSectionIcon,suggestSceneControlId,normalizeSceneControlValue,VERSION,SCENE_TEXT_TYPE,readSceneTextOverrides,sceneTextEntriesForPose,sceneTextOverride,textureMeshTexture,updateTextureMeshGeometry,patchTerrainMapSamples,terrainGridOffset,terrainFlipbookLayout,modelFlipbookLayout,terrainFlipbookFrame,unpackTerrainMer,copyTerrainMerFrame,terrainFaceRanges,createTerrainInstanceGeometry,selectionEdgeMeshes,materialRequiresSortedTerrain,createStaticTerrainBatchTemplates,createTerrainBufferOwnerGeometry,parseBBModel,convertJavaModel,terrainSections,inspectBBModel,sourceMaterialDefinitions,linkedMaterialDefinition,linkedTextureReferences,linkedTextureBindings,normalizePose,portablePathAPI,quaternionFromDegrees,resolveGroupPose,normalizePoseSnapshot,groupLocalOrigin,rigPosePaths,retargetRigPose,retargetLegacyPose,animationSupported,normalizeLinkedAnimations,sampleAnimationChannel,linkedAnimationTime,reconcilePoses,makeLinkReference,resolveLinkReference,rebaseLinkReference,canonicalPathKey,sourceCacheKey,readLinkedFile,readLinkedSource,buildSceneBundle,snapshotPinnedScene,compareSourceRevisions,verifySceneBundle,sceneBundleResources,sourceDisplayStatus,detectReferenceCycle};
 });
 
-if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
-    const PROJECT_ICON = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABYAAAAWCAYAAADEtGw7AAABjElEQVR4AbSUPUpDURCFhxQ2NoqCokUiCIoGLcRKFyCksxYtXIG9exDB1k5bOzcgWloIGrRKFAQFgzaCnfI9OJfh/iSkMPBxZu7MnJvhPV6tXm/8/gc1i371g44Bxyj4OM59jVgkxs9HcwY0oODjOPc1YpEY6x9NHrdMbJ7eWz8w0xwxJMYciqXxMQPyxvSo5aCWIzHWqrnmfmfxXGIcrySz7VkzKOXxXGIc3yyjQRrPJcbxzTK8eDWDUh7PBeO4IINhVT7BWKtIMWx/fhkQd9++LQc10Jw0GOumqcayLa5u2Nb8ScXKz56NfLSt93RbKTH4fOeyY8AF8qmR9GOmuW4wsbBWKTH4PDcfjLXCe/fBHu9u7Kw1V/HSOzTIDatHSo98gjErAEUUiAdBH9CHAnEw5ibgUErMwwNi//DIhfpR4DwYk3jUwLcCqPGtkCpWH+eeorFW8s25uNRXNM6ZDHNWNNaKV7vnBtf7zeotkfImcJH6iD1FY62IAkNefUwtpmisf4ICg159TC3mDwAA//993qksAAAABklEQVQDAPQIBToKDpbRAAAAAElFTkSuQmCC';
+if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
+    !globalThis.LightflowLifecycle?.reuseStartupFile?.('lightflow_scene_links')) {
+    const PROJECT_ICON = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABYAAAAWCAYAAADEtGw7AAABj0lEQVR4AbSULUtEURCGzzVYNCgW0WIQBFksi0a3CAqCwbrBH2Cxa91u8B/IVhHBIFg0CjZZsIkgGFw0KNjO8lx4D8P52GXDLjy8M2dm3rPDvdwpN6FfYrx97j1wHwo2jnNbIxaJ8eNJVQENKNg4zm2NWCTG+kfN62Mv2ve/fhiYaY4YEmMOxfr8nAPylcUZl4NajsRYq+aah53Fc4lxvJLMDpedg1IezyXG8c0yGqXxXGIc3yzDqw/noJTHc8E4LshgXJVPMNYqUgx73z8OiN8+/1wOaqA5aTDWTVutfb970PZ7qxcONv6P3PRXz/Vfn2slBpufvngPXCCfYMxhjqXGpoOFtWatxGDz3Fww1gpPD7fV3U236jSqmvf+mYPcsHqk9MgnGLMCUESBeBT0AX0oEAdjbgIOpcQ8PCC2D49cqB8FzoMxiUUNfCuAGt8KqWL1cW4pGmsl25yLS31F45zJOGdFY6142epU0N2Zrd8SKW8CF6mP2FI01oooMGTVxtRiisb6JygwaNXG1GIGAAAA///FfmBCAAAABklEQVQDANhsHDzdV+mGAAAAAElFTkSuQmCC';
 
 
     Plugin.register('lightflow_scene_links', {
@@ -1380,7 +1926,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
         icon: PROJECT_ICON, 
         author:'MidFord327',
         description:'Compose scenes with linked Blockbench projects and independent group poses.',
-        tags:['Lightflow','Scenes','Composition'], version:'0.1.0', min_version:'4.9.0', variant:'desktop',
+        tags:['Lightflow','Scenes','Composition'], version:'3.4.0', min_version:'4.9.0', variant:'desktop',
         about:'Linked Blockbench projects with independent transforms, poses and source animations.',
         onload() {
             // Local development files have no catalog folder/about.md to fetch.
@@ -1402,6 +1948,8 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
             const poseTrackFrames=new WeakMap();
             const mountedCubes=new WeakMap();
             const mountedSceneTexts=new WeakMap();
+            // Migrated poses can rebuild their preview controllers during plugin load.
+            const designs=new WeakMap();
             const selectedSceneTexts=new WeakMap();
             const sourceForPose=new WeakMap();
             let disposed=false;
@@ -1428,6 +1976,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                 "choose_key_pose": ["Choose pose for keyframe…","Elegir pose del keyframe…"],
                 "pose_channel": ["Pose","Pose"],
                 "select_local_animation": ["Select or create a local animation first.","Selecciona o crea primero una animación local."],
+                "choose_linked_model": ["Choose linked model","Elegir modelo vinculado"],
                 "linked_model_file": ["Blockbench Project or Minecraft Java Model","Proyecto de Blockbench o modelo de Minecraft Java"],
                 "pose_source_changed": ["The linked source changed. Select the pose again.","El origen vinculado cambió. Selecciona la pose de nuevo."],
                 "pose_no_matching_bones": ["This pose has no matching bones in the linked source.","Esta pose no tiene huesos que coincidan con el origen vinculado."],
@@ -1503,7 +2052,8 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                 "open": ["Open","Abierto"],
                 "recent": ["Recent","Reciente"],
                 "no_matching_projects_choose_a_bbmodel_file_to_continue": ["No matching projects. Browse for a model file to continue.","No hay proyectos coincidentes. Busca un archivo de modelo para continuar."],
-                "choose_file": ["Choose file","Elegir archivo"],
+                "no_linkable_projects": ["Open another project to link it here, or choose a model file.","Abre otro proyecto para vincularlo aquí o elige un archivo de modelo."],
+                "scene_cost": ["Scene Cost","Coste de escena"],
                 "the_source_remains_editable_in_its_own_tab": ["The source remains editable in its own tab.","El origen se puede seguir editando en su propia pestaña."],
                 "close": ["Close","Cerrar"],
                 "apply_skin_pose": ["Apply pose","Aplicar pose"],
@@ -1601,17 +2151,17 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
             };
             Language.addTranslations('en',{
                 'lightflow_links.name':'Scene instance', 'lightflow_links.pose':'Local pose',
-                'lightflow_links.add':'Linked scene…','lightflow_links.inspector':'Scene Links',
+                'lightflow_links.add':'Link a scene…','lightflow_links.inspector':'Scene Links',
                 'lightflow_links.open':'Open source','lightflow_links.refresh':'Update from source',
                 'lightflow_links.relocate':'Find source…','lightflow_links.reset':'Reset local pose',
-                'lightflow_links.export_bundle':'Export project with Scene Links…'
+                'lightflow_links.export_bundle':'Export project with Scene Links…', 'lightflow_links.verify_bundle':'Verify Scene Bundle ZIP…'
             });
             Language.addTranslations('es',{
                 'lightflow_links.name':'Instancia de escena', 'lightflow_links.pose':'Pose local',
-                'lightflow_links.add':'Escena vinculada…','lightflow_links.inspector':'Escenas vinculadas',
+                'lightflow_links.add':'Vincular una escena…','lightflow_links.inspector':'Escenas vinculadas',
                 'lightflow_links.open':'Abrir origen','lightflow_links.refresh':'Actualizar desde origen',
                 'lightflow_links.relocate':'Buscar origen…','lightflow_links.reset':'Restablecer pose local',
-                'lightflow_links.export_bundle':'Exportar proyecto con escenas vinculadas…'
+                'lightflow_links.export_bundle':'Exportar proyecto con escenas vinculadas…', 'lightflow_links.verify_bundle':'Verificar ZIP de escena…'
             });
             const hash=async value=>{
                 const bytes=typeof value==='string'?new TextEncoder().encode(value):value;
@@ -1729,6 +2279,16 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                 let link;
                 try{link=JSON.parse(element.source_link);if(!link||typeof link!=='object'||Array.isArray(link))return {status:'incompatible'};}catch(_){return {status:'incompatible'};}
                 const key=core.sourceCacheKey(link,receiver,paths);
+                if(!force&&element.source_revision_pin&&element.source_revision_snapshot){
+                    try{
+                        const snapshot=JSON.parse(element.source_revision_snapshot);
+                        if(snapshot.revision===element.source_revision_pin){
+                            const model=core.parseBBModel(snapshot.model),manifest=core.inspectBBModel(model);
+                            const path=core.resolveLinkReference(link,receiver,paths),cacheKey=key+'#'+snapshot.revision;
+                            if(manifest.canLink)return {status:'ready',path,cacheKey,key:cacheKey,revision:snapshot.revision,manifest,model};
+                        }
+                    }catch(_){/* Read the exact pinned revision from disk when possible. */}
+                }
                 if(!force&&key&&assetCache.has(key))return assetCache.get(key);
                 const result=await core.readLinkedSource(link,receiver,paths,{readFile,readAsset:path=>readFile(path,'buffer'),prepareModel:prepareSourceModel},hash);
                 if(result.status==='ready'){
@@ -1790,18 +2350,21 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                 }
                 forEachChild(callback,type,includeSelf=false){if(includeSelf)callback(this);const visit=child=>{if(!type||(Array.isArray(type)?type.some(nodeType=>child instanceof nodeType):child instanceof type))callback(child);for(const nested of child.children||[])visit(nested);};this.children.forEach(visit);}
                 openUp(){this.isOpen=true;this.parent?.openUp?.();return this;}
-                select(...args){const changed=Outliner.selected[0]!==this;super.select(...args);arrangeInspector();syncPanel();if(Modes.animate){ensureTimeline();Animation.selected?.getBoneAnimator(this)?.select(true);}else if(changed&&Modes.edit)Panels.transform?.getHostPanel?.()?.selectTab?.(Panels.transform);return this;}
+                select(...args){super.select(...args);syncPanel();if(Modes.animate){ensureTimeline();Animation.selected?.getBoneAnimator(this)?.select(true);}return this;}
                 unselect(...args){super.unselect(...args);syncPanel();}
                 static behavior={parent:true,child_types:sceneChildTypes,select_children:'self_first',unique_name:true,movable:true,rotatable:true,scalable:true,use_absolute_position:true,marker_color:true,parent_types:['root','group','armature_bone']};
             }
             Object.assign(SceneInstanceElement.prototype,{type:'lightflow_scene_instance',title:'Scene instance',icon:'kid_star',movable:true,rotatable:true,scalable:true,needsUniqueName:true});
             SceneInstanceElement.prototype.buttons=[Outliner.buttons.locked,Outliner.buttons.visibility];
+            owned.push(new Property(SceneInstanceElement,'string','scene_parameters',{default:''}));
             owned.push(new Property(SceneInstanceElement,'string','texture_override',{default:''}));
             owned.push(new Property(SceneInstanceElement,'string','terrain_layer_overrides',{default:''}));
             owned.push(new Property(SceneInstanceElement,'string','scene_text_overrides',{default:''}));
             owned.push(new Property(SceneInstanceElement,'boolean','include_scene_text',{default:true}));
             owned.push(new Property(SceneInstanceElement,'boolean','secondary_skin_layer',{default:false}));
             owned.push(new Property(SceneInstanceElement,'boolean','animate_flipbooks',{default:true}));
+            owned.push(new Property(SceneInstanceElement,'string','source_revision_pin',{default:''}));
+            owned.push(new Property(SceneInstanceElement,'string','source_revision_snapshot',{default:''}));
             for(const[key,type,value]of[['name','string','Scene instance'],['source_link','string',''],['source_revision','string',''],['include_geometry','boolean',true],['include_billboards','boolean',true],['animation_id','string',''],['animation_ids','array',[]],['animation_layers','array',[]],['animation_locked','boolean',false],['animation_offset','number',0],['animation_time','number',0],['animation_loop','boolean',true],['animation_loop_override','boolean',false],['position','vector',[0,0,0]],['rotation','vector',[0,0,0]],['scale','vector',[1,1,1]],['color','number',-1],['visibility','boolean',true],['locked','boolean',false]])owned.push(new Property(SceneInstanceElement,type,key,{default:value}));
             owned.push(new Property(SceneInstanceElement,'string','source_model_format',{default:''}));
             const migratedRoots=[];
@@ -1831,7 +2394,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                 getSaveCopy(){const copy={type:'lightflow_pose_group',uuid:this.uuid};for(const prop of sceneProperties(ScenePoseElement))prop.copy(this,copy);return copy;}
                 forEachChild(callback,type,includeSelf=false){if(includeSelf)callback(this);const visit=child=>{if(!type||(Array.isArray(type)?type.some(nodeType=>child instanceof nodeType):child instanceof type))callback(child);for(const nested of child.children||[])visit(nested);};this.children.forEach(visit);}
                 openUp(){this.isOpen=true;this.parent?.openUp?.();return this;}
-                select(...args){const changed=Outliner.selected[0]!==this;super.select(...args);arrangeInspector();syncPanel();if(Modes.animate){ensureTimeline();Animation.selected?.getBoneAnimator(this)?.select(true);}else if(changed&&Modes.edit)Panels.transform?.getHostPanel?.()?.selectTab?.(Panels.transform);return this;}
+                select(...args){super.select(...args);syncPanel();if(Modes.animate){ensureTimeline();Animation.selected?.getBoneAnimator(this)?.select(true);}return this;}
                 unselect(...args){super.unselect(...args);syncPanel();}
                 static behavior={parent:true,child_types:sceneChildTypes,select_children:'self_first',unique_name:true,movable:true,rotatable:true,scalable:true,use_absolute_position:true,parent_types:['lightflow_scene_instance','lightflow_pose_group']};
             }
@@ -1875,12 +2438,63 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
             }
             LinkedNodeAnimator.prototype.type='lightflow_scene_pose_animation';
             const poseChannel='lightflow_pose';
+            const controlChannelPrefix='lightflow_control:';
+            const controlId=channel=>typeof channel==='string'&&/^lightflow_control:[a-zA-Z_]\w*$/.test(channel)?channel.slice(controlChannelPrefix.length):null;
+            const controlNumeric=p=>p.type==='slider'||p.type==='number';
+            const controlDefinition=(root,id)=>designs.get(root)?.def.properties.find(p=>p.id===id);
+            function controlKeyData(p,value){
+                const normalized=core.normalizeSceneControlValue(p,value);
+                return controlNumeric(p)?{data_points:[{x:normalized}]}:{
+                    data_points:[{x:0}],interpolation:'step',lightflow_control_value:JSON.stringify(normalized)
+                };
+            }
+            function discreteControlKeyValue(p,key){
+                try{return core.normalizeSceneControlValue(p,JSON.parse(key.lightflow_control_value));}
+                catch{return core.normalizeSceneControlValue(p,p.value);}
+            }
             const poseChannels={...BoneAnimator.prototype.channels,[poseChannel]:{name:t('pose_channel'),mutable:true,transform:true,max_data_points:1}};
             class LinkedInstanceAnimator extends LinkedNodeAnimator {
                 constructor(...args){super(...args);this[poseChannel]||=[];this.muted[poseChannel]??=false;}
-                get channels(){return hasPoseRig(OutlinerNode.uuids[this.uuid])?poseChannels:BoneAnimator.prototype.channels;}
+                get channels(){
+                    if(this._scenePropertyChannels)return this._scenePropertyChannels;
+                    return hasPoseRig(OutlinerNode.uuids[this.uuid])?poseChannels:BoneAnimator.prototype.channels;
+                }
+                prepareKeyframeChannel(channel){
+                    const id=controlId(channel);
+                    if(!id)return Object.hasOwn(this.channels,channel);
+                    const p=controlDefinition(this.getGroup(),id);
+                    if(!this._scenePropertyChannels)Vue.set(this,'_scenePropertyChannels',{...this.channels});
+                    if(hasPoseRig(this.getGroup())&&!this._scenePropertyChannels[poseChannel])Vue.set(this._scenePropertyChannels,poseChannel,poseChannels[poseChannel]);
+                    if(this.channels[channel]){
+                        if(p&&this.channels[channel].name!==p.name)this.channels[channel].name=p.name;
+                        return true;
+                    }
+                    Vue.set(this,channel,[]);
+                    Vue.set(this.muted,channel,false);
+                    Vue.set(this._scenePropertyChannels,channel,{
+                        name:p?.name||id,mutable:true,transform:true,max_data_points:2,lightflowScalar:true,
+                        defaultValue:()=>{const prop=controlDefinition(this.getGroup(),id);return prop&&controlNumeric(prop)?core.normalizeSceneControlValue(prop,prop.value):0;}
+                    });
+                    return true;
+                }
+                select(...args){
+                    for(const channel of Object.keys(this._scenePropertyChannels||{}))if(controlId(channel))this.prepareKeyframeChannel(channel);
+                    return super.select(...args);
+                }
+                addKeyframe(data,uuid){
+                    if(controlId(data.channel))this.prepareKeyframeChannel(data.channel);
+                    if(data.channel===poseChannel&&this._scenePropertyChannels&&!this._scenePropertyChannels[poseChannel])
+                        Vue.set(this._scenePropertyChannels,poseChannel,poseChannels[poseChannel]);
+                    return super.addKeyframe(data,uuid);
+                }
                 displayFrame(multiplier=1){if(disposed)return;this._lightflowPoseWeight=multiplier;return super.displayFrame(multiplier);}
                 createKeyframe(value,time,channel,undo,select){
+                    const id=controlId(channel);
+                    if(id){
+                        const p=controlDefinition(this.getGroup(),id);
+                        if(!this.prepareKeyframeChannel(channel)||(!p&&!value))return;
+                        if(!value&&p)value=controlKeyData(p,designs.get(this.getGroup())?.values[id]??p.value);
+                    }
                     if(channel===poseChannel){
                         if(!hasPoseRig(this.getGroup()))return;
                         if(!value?.lightflow_pose_snapshot){
@@ -1896,11 +2510,16 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                     copy.keyframes||=[];
                     for(const key of keys){let saved=copy.keyframes.find(item=>item.uuid===key.uuid);if(!saved){saved=key.getUndoCopy(true);copy.keyframes.push(saved);}
                         for(const field of ['lightflow_pose_snapshot','lightflow_pose_label'])if(key[field]!==undefined)saved[field]=JSON.parse(JSON.stringify(key[field]));}
+                    for(const key of this.keyframes)if(controlId(key.channel)&&key.lightflow_control_value!==undefined){
+                        const saved=copy.keyframes.find(item=>item.uuid===key.uuid);
+                        if(saved)saved.lightflow_control_value=key.lightflow_control_value;
+                    }
                     return copy;
                 }
             }
             LinkedInstanceAnimator.prototype.type='lightflow_scene_instance_animation';
             for(const [type,key,value]of [['object','lightflow_pose_snapshot',{}],['string','lightflow_pose_label','']])owned.push(new Property(Keyframe,type,key,{default:value,exposed:false,condition:key=>key.channel===poseChannel}));
+            owned.push(new Property(Keyframe,'string','lightflow_control_value',{default:'',exposed:false,condition:key=>!!controlId(key.channel)}));
             SceneInstanceElement.animator=LinkedInstanceAnimator;
             ScenePoseElement.animator=LinkedNodeAnimator;
             const upgradeLinkedAnimators=()=>{
@@ -1978,6 +2597,8 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                     element.mesh.userData.lightflowPoseBase={position:element.mesh.position.toArray(),rotation:[element.mesh.rotation.x,element.mesh.rotation.y,element.mesh.rotation.z].map(Math.radToDeg),scale:element.mesh.scale.toArray()};
                     element.mesh.visible=element.visibility!==false&&source?.visible!==false;
                     applyPoseAnimation(element);
+                    applyDesignTransform(element.mesh,designs.get(owner)?.targets.get(element.source_group_id),source);
+                    if(element.visibility===false)element.mesh.visible=false;
                     element.mesh.fix_position=element.mesh.position.clone();element.mesh.fix_rotation=element.mesh.rotation.clone();
                     element.mesh.fix_scale=element.mesh.scale.clone();
                     this.dispatchEvent('update_transform',{element});
@@ -2095,11 +2716,48 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                 return new Type(bytes.buffer);
             };
             const terrainMaterialPrograms=new WeakMap();
+            // Only the loader can certify the entire RGBA image (including
+            // every flipbook frame). Never inherit this proof via userData.
+            const terrainBlendImages=new WeakMap();
+            const rememberTerrainBlendImage=texture=>{
+                terrainBlendImages.set(texture,{image:texture.image,version:texture.version});
+            };
+            const terrainCoverageIsEmpty=material=>{
+                const map=material?.map,proof=terrainBlendImages.get(map);
+                if(!proof||proof.image!==map.image||proof.version!==map.version||
+                    map.format!==THREE.RGBAFormat||map.type!==THREE.UnsignedByteType||
+                    map.generateMipmaps||map.mipmaps?.length||!material.is_sa_cloned||
+                    material.sa_material_instance_id||material.sa_source_render_mode!=='default'||
+                    material.sa_alpha_mode!=='blend'||material.sa_source_alpha_class!=='translucent')return false;
+                const u=material.uniforms;
+                if(u?.map?.value!==map||u.EMISSIVE?.value!==false||u.uSAAlphaMode?.value!==0||
+                    u.saLayeredTextureEnabled?.value||u.lfRcSolid?.value||
+                    material.defines?.SA_RENDERCRAFT_RIM_GLOW!=null||
+                    material.defines?.SA_RENDERCRAFT_GLOW_BLOOM!=null||
+                    material.defines?.SA_RENDERCRAFT_STUDIO_BLOOM!=null)return false;
+                // Classic and RenderCraft beauty use sampled alpha times
+                // clamped opacity. Optical density changes RGB only.
+                const program=terrainMaterialPrograms.get(material);
+                return !!program&&program.blendFragment===material.fragmentShader&&
+                    program.blendShader===material.sa_shader_id&&canShareTerrainCoverageProgram(material,true);
+            };
+            // Three r129 decodes an sRGB albedo even when Blockbench's ordinary
+            // canvas uses LinearEncoding (display bytes). Convert it back only
+            // on the unmanaged native terrain path, never into a render target.
+            const terrainDisplayTransfer={value:0};
+            const isLegacyTerrainAlbedo=material=>!!material?.isMeshBasicMaterial&&!material.is_sa_cloned&&
+                THREE.sRGBEncoding!=null&&material.map?.encoding===THREE.sRGBEncoding&&
+                THREE.ShaderChunk?.encodings_pars_fragment?.includes('LinearTosRGB');
+            const setTerrainDisplayTransfer=(renderer,material)=>{
+                if(!material?.isMeshBasicMaterial)return;
+                terrainDisplayTransfer.value=renderer.outputEncoding===THREE.LinearEncoding&&!renderer.getRenderTarget()&&
+                    window.Preview?.all?.some(preview=>preview.renderer===renderer)?1:0;
+            };
             // Only certify the actual closures installed here, not public
             // signature strings (which other plugins can copy or mutate).
             // The camera manager has its own identity registry; allow one
             // registered camera decorator on either side of the terrain hook.
-            const canShareTerrainCoverageProgram=material=>{
+            const canShareTerrainCoverageProgram=(material,allowSkin=false)=>{
                 const terrain=terrainMaterialPrograms.get(material);
                 const native=THREE.Material.prototype;
                 // null means this material was never registered; false means
@@ -2117,7 +2775,9 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                         origin.original===previous&&origin.originalKey===previousKey&&origin.key===key&&
                         hook.lightflowPreviousOnBeforeCompile===previous;
                 };
-                const defaultPair=terrain.previous===native.onBeforeCompile&&terrain.previousKey===native.customProgramCacheKey;
+                const skin=allowSkin&&window.ShaderEngine?.rcSkinHooks?.get(terrain.previous)===native.onBeforeCompile&&
+                    terrain.previous.lightflowPreviousOnBeforeCompile===native.onBeforeCompile;
+                const defaultPair=(terrain.previous===native.onBeforeCompile||skin)&&terrain.previousKey===native.customProgramCacheKey;
                 if(material.onBeforeCompile===terrain.hook&&material.customProgramCacheKey===terrain.key){
                     return defaultPair||knownCamera(terrain.previous,terrain.previousKey,native.onBeforeCompile,native.customProgramCacheKey);
                 }
@@ -2126,7 +2786,21 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
             const installTerrainMaterialSupport=(material,geometry)=>{
                 if(!material)return;
                 const atlas=!!geometry.getAttribute('bedrockGreedyRepeat'),ao=!!geometry.getAttribute('bedrockBlockAo');
-                if(!atlas&&!ao)return;
+                const legacyAlbedo=isLegacyTerrainAlbedo(material);
+                if(!atlas&&!ao&&!legacyAlbedo)return;
+                const native=THREE.Material.prototype;
+                const camera=window.LightManagerCameraShadows?.materials?.get(material);
+                const knownSurfaceHook=material.onBeforeCompile===native.onBeforeCompile&&
+                    material.customProgramCacheKey===native.customProgramCacheKey||camera&&
+                    material.onBeforeCompile===camera.hook&&material.customProgramCacheKey===camera.key&&
+                    camera.original===native.onBeforeCompile&&camera.originalKey===native.customProgramCacheKey;
+                // An installed managed surface already owns its atlas lookup and
+                // AO. Leave auxiliary and unfamiliar material chains untouched.
+                if(!terrainMaterialPrograms.has(material)&&material.is_sa_cloned&&
+                    material.sa_shader_id==='cinematic_craft'&&material.onBuild===native.onBuild&&knownSurfaceHook&&
+                    geometry.getAttribute('lightflowSurfaceAo')&&material.vertexShader?.includes('vLightflowTerrainAo=lightflowSurfaceAo;')&&
+                    material.fragmentShader?.includes('lfResolveMaterialUvWithJacobian')&&
+                    !material.fragmentShader.includes('#include <color_fragment>'))return;
                 const installed=terrainMaterialPrograms.get(material);
                 if(installed?.hook===material.onBeforeCompile&&installed.signature===`${atlas}:${ao}`)return;
                 // Camera shadows and cloned coverage materials can retain this
@@ -2153,6 +2827,12 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                     }
                     if(needsAo){vertex+='attribute float bedrockBlockAo;\nvarying float vLinkAo;\n';fragment+='varying float vLinkAo;\n';assign+='vLinkAo=bedrockBlockAo;';}
                     shader.vertexShader=inject(shader.vertexShader,vertex).replace(/void\s+main\s*\(\s*\)\s*\{/,match=>match+assign);
+                    if(legacyAlbedo&&this.isMeshBasicMaterial&&shader.fragmentShader.includes('#include <encodings_fragment>')){
+                        fragment+='uniform float lfTerrainDisplayTransfer;\n';
+                        shader.uniforms.lfTerrainDisplayTransfer=terrainDisplayTransfer;
+                        shader.fragmentShader=shader.fragmentShader.replace('#include <encodings_fragment>',
+                            '#include <encodings_fragment>\nif(lfTerrainDisplayTransfer>0.5) gl_FragColor.rgb=LinearTosRGB(gl_FragColor).rgb;');
+                    }
                     shader.fragmentShader=inject(shader.fragmentShader,fragment);
                     // Shader Architect resolves material UVs and neighbor offsets
                     // itself. Replacing those samples with the interpolated tile
@@ -2166,7 +2846,13 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                 material.onBeforeCompile.lightflowPreviousOnBeforeCompile=previous;
                 material.onBeforeCompile.lightflowTerrainSignature=`${atlas}:${ao}`;
                 material.customProgramCacheKey=()=>`${key?.()||''}|lightflow-terrain-${atlas}-${ao}`;
-                terrainMaterialPrograms.set(material,{hook:material.onBeforeCompile,key:material.customProgramCacheKey,previous,previousKey,signature:`${atlas}:${ao}`});
+                const program={hook:material.onBeforeCompile,key:material.customProgramCacheKey,previous,previousKey,signature:`${atlas}:${ao}`};
+                if(material.is_sa_cloned&&(material.sa_shader_id==='classic'||material.sa_shader_id==='cinematic_craft')&&
+                    material.fragmentShader?.includes('#define SA_TEXTURE_ALPHA_OPAQUE 0')){
+                    program.blendFragment=material.fragmentShader;
+                    program.blendShader=material.sa_shader_id;
+                }
+                terrainMaterialPrograms.set(material,program);
                 material.needsUpdate=true;
             };
 
@@ -2294,8 +2980,18 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                                 const contours=layout?context.getImageData(0,0,layout.width,layout.height):imageData;
                                 core.updateTextureMeshGeometry(entry.geometry,entry.record,result.model,record,contours,THREE);
                             }
-                            let opaque=true,cutout=true;for(let i=3;i<pixels.length;i+=4){if(pixels[i]!==255)opaque=false;if(pixels[i]>1&&pixels[i]<254)cutout=false;}
+                            let opaque=true,cutout=true,maxAlpha=0;
+                            for(let i=3;i<pixels.length;i+=4){
+                                const alpha=pixels[i];
+                                if(alpha!==255)opaque=false;
+                                if(alpha>1&&alpha<254)cutout=false;
+                                if(alpha>maxAlpha)maxAlpha=alpha;
+                            }
                             texture.userData.lightflowOpaque=opaque;texture.userData.lightflowCutout=cutout;
+                            // Keep a byte of margin below the 0.999 coverage
+                            // threshold. Canvas failures retain the full pass.
+                            const blendOnly=index>=(result.model.textures?.length||0)&&!cutout&&maxAlpha<254;
+                            if(blendOnly&&!layout)rememberTerrainBlendImage(texture);
                             if(layout){
                                 if(!resources.stillFrames.has(texture))resources.stillFrames.set(texture,{});
                                 const frameCanvas=document.createElement('canvas');
@@ -2319,6 +3015,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                                         if(previous===frame.index)return false;
                                         ctx.drawImage(image,frame.x,frame.y,layout.width,layout.height,0,0,layout.width,layout.height);
                                         texture.needsUpdate=true;previous=frame.index;
+                                        if(blendOnly)rememberTerrainBlendImage(texture);
                                         return true;
                                     });
                                 }
@@ -2454,6 +3151,20 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                         const indices=[];for(const group of visibleGroups)for(let i=group.start;i<group.start+group.count;i++)indices.push(geometry.index.getX(i));
                         geometry.setIndex(indices);geometry.clearGroups();drawMaterial=uniqueMaterials[0];
                         let faceStart=0;for(const range of faceRanges){range.start=faceStart;faceStart+=range.count;}
+                    }else if(uniqueMaterials.length>1&&uniqueMaterials.length<visibleGroups.length){
+                        // Adjacent faces can share a draw without reordering
+                        // transparent triangles or changing the six source slots.
+                        // Logical UV/auto-tile domains stay separate above.
+                        const groups=geometry.groups;
+                        let write=0;
+                        for(const group of groups){
+                            const last=groups[write-1];
+                            if(last&&last.start+last.count===group.start&&
+                                materials[last.materialIndex]===materials[group.materialIndex]){
+                                last.count+=group.count;
+                            }else groups[write++]=group;
+                        }
+                        groups.length=write;
                     }
                     geometry.userData.saLogicalFaceRanges=faceRanges;
                     const holder=new THREE.Group();holder.rotation.order=window.Formats?.[result.manifest.format]?.euler_order||'ZYX';
@@ -2601,13 +3312,16 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                 }
                 if(terrain.length){
                     resources.terrainNativeBytes=0;resources.terrainVertexCount=0;
+                    resources.terrainLayerVertices=new Map();
                     const geometries=[];
                     for(const section of terrain){
                         const mesh=resources.cubes.get(section.uuid).children[0],geometry=mesh.geometry;
                         geometries.push(geometry);
                         for(const buffer of new Set(Object.values(geometry.attributes).map(attribute=>attribute.data||attribute)))resources.terrainNativeBytes+=buffer.array.byteLength;
                         resources.terrainNativeBytes+=geometry.index?.array.byteLength||0;
-                        resources.terrainVertexCount+=geometry.getAttribute('position').count;
+                        const count=geometry.getAttribute('position').count,layer=mesh.userData.lightflowTerrainLayer;
+                        resources.terrainVertexCount+=count;
+                        resources.terrainLayerVertices.set(layer,(resources.terrainLayerVertices.get(layer)||0)+count);
                     }
                     const limit=Number(result.model.lightflow_terrain?.performance?.maxGeometryBytes);
                     resources.terrainGeometryLimit=Number.isFinite(limit)&&limit>0?limit:384*1048576;
@@ -2750,7 +3464,9 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                         record.renderable=null;
                         record.bridge=bridge;
                     }
-                    const patch=overrides.get(id);
+                    const rules=designs.get(root)?.targets;
+                    const text=rules?.get(id)?.text??rules?.get(record.pose?.source_group_id)?.text;
+                    const patch=text===undefined?overrides.get(id):{...overrides.get(id),text:String(text)};
                     node.visible=typeof patch?.visible==='boolean'?patch.visible:source.visibility!==false;
                     if(!bridge)continue;
                     const entry=bridge.normalize({...source.scene_text,worldPosition:source.position,rotation:source.rotation,id:record.rasterId});
@@ -2869,13 +3585,15 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
             const appliedTerrainLayerMaterials=new WeakMap();
             const linkedSourceResources=new WeakMap();
             const linkedSourceSlotCache=new WeakMap();
+            const linkedDesignSlots=new WeakMap();
             const resolveSourceMaterialSlots=mesh=>{
                 const manager=window.MaterialManager,resources=linkedSourceResources.get(mesh);
                 if(!manager||!resources||mesh.userData.lightflowReceiverMaterialOverride)return null;
                 if(resources.sourceMaterialManager!==manager){resources.sourceMaterialManager=manager;resources.sourceMaterialInstances=new Map();}
                 const slots=(mesh.userData.lightflowSourceMaterialDefinitions||[]).map(definition=>{
                     if(!definition)return null;
-                    let instance=resources.sourceMaterialInstances.get(definition.id);
+                    const cache=linkedDesignSlots.get(mesh)||resources.sourceMaterialInstances;
+                    let instance=cache.get(definition.id);
                     if(!instance){
                         const uniforms=manager.deserializeUniformMap(definition.uniforms||definition.uniformOverrides||{});
                         const bindings=core.linkedTextureBindings(resources.result.model,resources.textures);
@@ -2883,8 +3601,8 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                             const id=def.texture_uuid||def.textureUuid,info=resources.textures.get(String(id));
                             if(def.type==='sampler2D'&&info)def.saLinkedTexture={map:info.texture,blockbenchTexture:bindings.get(String(id))||null};
                         }
-                        instance={...definition,id:resources.result.cacheKey+':'+definition.id,isMaterialInstance:true,baseMaterialId:definition.baseMaterialId||definition.materialId||'classic',uniforms};
-                        resources.sourceMaterialInstances.set(definition.id,instance);
+                        instance={...definition,id:(linkedDesignSlots.has(mesh)?mesh.uuid:resources.result.cacheKey)+':'+definition.id,isMaterialInstance:true,baseMaterialId:definition.baseMaterialId||definition.materialId||'classic',uniforms};
+                        cache.set(definition.id,instance);
                     }
                     return manager.getRenderMaterial(instance);
                 });
@@ -2918,6 +3636,32 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                 return {nativeGeometryBytes:nativeBytes,bakedClipBytes:clipBytes,
                     estimatedDecoratedBytes:nativeBytes+clipBytes+vertices*256,maxGeometryBytes:limit};
             };
+            // A large landscape needn't disable lighting on every small authored
+            // building laid over it. Allocate whole secondary layers, per receiver,
+            // from the remaining scene budget; never decorate the dominant terrain
+            // piecemeal. Keep the partial bridge small even when the cap is large.
+            const partialTerrainLayers=budget=>{
+                const selected=new Map(),entries=[];
+                let remaining=Math.min(budget.maxGeometryBytes-budget.nativeGeometryBytes-budget.bakedClipBytes,
+                    budget.maxGeometryBytes/8,32*1048576);
+                if(!(remaining>0))return selected;
+                for(const root of SceneInstanceElement.all){
+                    if(root._lightflowProject!==Project||root.include_geometry===false)continue;
+                    const r=activeMounts.get(root);
+                    if(!r?.terrainLayerVertices||r.terrainLayerVertices.size<2)continue;
+                    for(const [layer,count] of r.terrainLayerVertices){
+                        if(!String(layer).startsWith('stack:')||count*2>=r.terrainVertexCount)continue;
+                        entries.push({root,layer,bytes:count*256});
+                    }
+                }
+                entries.sort((a,b)=>a.bytes-b.bytes);
+                for(const {root,layer,bytes} of entries){
+                    if(bytes>remaining)break;
+                    if(!selected.has(root))selected.set(root,new Set());
+                    selected.get(root).add(layer);remaining-=bytes;
+                }
+                return selected;
+            };
             const terrainNativePreviewMaterial=mode=>{
                 const canvas=window.Canvas;
                 switch(mode){
@@ -2948,6 +3692,8 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                 const textured=mode==='textured';
                 const terrainBridge=engine&&manager&&(textured||mode==='lightflow');
                 const budget=terrainBudget(),nativePreview=terrainNativePreviewMaterial(mode);
+                const complete=budget.estimatedDecoratedBytes<=budget.maxGeometryBytes;
+                const partial=!complete&&terrainBridge?partialTerrainLayers(budget).get(root):null;
                 let restored=false;
                 const layerSettings=readTerrainLayerOverrides(root);
                 const holders=layerId?mountedTerrainLayers.get(root)?.get(layerId):mountedCubes.get(root);
@@ -2956,8 +3702,8 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                     if(!mesh.isMesh||mesh.userData.saOpaqueCoveragePass||mesh.userData.saToonOutlinePass||mesh.userData.lightflowTerrainBufferOwner)return;
                     const terrain=terrainInstanceStates.get(mesh);
                     if(terrain){
-                        const allowed=budget.estimatedDecoratedBytes<=budget.maxGeometryBytes;
-                        root._lightflowTerrainStats={...budget,staticBatch:root._lightflowTerrainBatchStats||null,bridgeState:!terrainBridge?'native':!allowed?'native_geometry_budget':textured?'classic':'lightflow'};
+                        const allowed=complete||partial?.has(mesh.userData.lightflowTerrainLayer);
+                        root._lightflowTerrainStats={...budget,staticBatch:root._lightflowTerrainBatchStats||null,bridgeState:!terrainBridge?'native':complete?(textured?'classic':'lightflow'):partial?.size?(textured?'partial_classic':'partial_lightflow'):'native_geometry_budget',decoratedLayers:partial?[...partial]:null};
                         if(!terrainBridge||!allowed){restored=restoreTerrainInstance(mesh,engine,nativePreview)||restored;return;}
                         if(terrain.integrated&&terrain.viewMode!==mode)restored=restoreTerrainInstance(mesh,engine)||restored;
                         if(!terrain.integrated)mesh.material=terrain.nativeMaterial;
@@ -3172,6 +3918,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                     const groups=poses||treeFor(root);
                     for(const id of resources.textureOverrideGroups.keys())if(textureOverrideAvailable(resources,root,id))add(id,groups.get(id));
                 }
+                for(const [id,rules] of designs.get(root)?.targets||[])if(typeof rules.texture==='string'&&rules.texture)add(id,{texture_override:rules.texture});
                 return textures;
             };
             const hasSameMountedTexture=(element,resources,state,poses)=>{
@@ -3226,26 +3973,36 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                 }
                 for(const members of buckets.values()){
                     if(members.length<2)continue;
-                    const positions=[],normals=[],uvs=[],ranges=[],faceRanges=[];
-                    let compatible=true;
+                    const ranges=[],faceRanges=[],inputs=[];
+                    let vertexCount=0;
                     for(const {id,mesh} of members){
                         const geometry=mesh.geometry,p=geometry.getAttribute('position'),n=geometry.getAttribute('normal'),uv=geometry.getAttribute('uv');
-                        if(!p||!n||!uv||Object.keys(geometry.attributes).some(name=>!['position','normal','uv'].includes(name)&&!generatedSurfaceAttributes.has(name))){compatible=false;break;}
-                        const normalMatrix=new THREE.Matrix3().getNormalMatrix(mesh.matrixWorld),point=new THREE.Vector3(),normal=new THREE.Vector3(),start=positions.length/9;
-                        const vertexStart=positions.length/3;
+                        if(!p||!n||!uv||Object.keys(geometry.attributes).some(name=>!['position','normal','uv'].includes(name)&&!generatedSurfaceAttributes.has(name)))break;
                         const sourceFaces=geometry.userData.saLogicalFaceRanges;
-                        if(!Array.isArray(sourceFaces)||!sourceFaces.length){compatible=false;break;}
-                        for(const face of sourceFaces)faceRanges.push({...face,start:vertexStart+face.start,textureSize:face.textureSize?.slice()});
-                        const count=geometry.index?.count??p.count;
-                        for(let i=0;i<count;i++){
-                            const index=geometry.index?geometry.index.getX(i):i;
-                            point.fromBufferAttribute(p,index).applyMatrix4(mesh.matrixWorld);normal.fromBufferAttribute(n,index).applyNormalMatrix(normalMatrix);
-                            positions.push(point.x,point.y,point.z);normals.push(normal.x,normal.y,normal.z);uvs.push(uv.getX(index),uv.getY(index));
-                        }
-                        ranges.push({source:id,start,count:count/3});
+                        if(!Array.isArray(sourceFaces)||!sourceFaces.length)break;
+                        const index=geometry.index,count=index?.count??p.count;
+                        for(const face of sourceFaces)faceRanges.push({...face,start:vertexCount+face.start,textureSize:face.textureSize?.slice()});
+                        ranges.push({source:id,start:vertexCount/3,count:count/3});
+                        inputs.push({matrix:mesh.matrixWorld,p,n,uv,index,count,start:vertexCount});
+                        vertexCount+=count;
                     }
-                    if(!compatible)continue;
-                    const geometry=new THREE.BufferGeometry();geometry.setAttribute('position',new THREE.Float32BufferAttribute(positions,3));geometry.setAttribute('normal',new THREE.Float32BufferAttribute(normals,3));geometry.setAttribute('uv',new THREE.Float32BufferAttribute(uvs,2));geometry.computeBoundingBox();geometry.computeBoundingSphere();resources.owned.add(geometry);
+                    if(inputs.length!==members.length)continue;
+                    // Allocate once at the final deindexed size. BufferAttribute takes ownership
+                    // of the freshly allocated arrays without copying them again.
+                    const positions=new Float32Array(vertexCount*3),normals=new Float32Array(vertexCount*3),uvs=new Float32Array(vertexCount*2);
+                    const normalMatrix=new THREE.Matrix3(),point=new THREE.Vector3(),normal=new THREE.Vector3();
+                    for(const {matrix,p,n,uv,index,count,start} of inputs){
+                        normalMatrix.getNormalMatrix(matrix);
+                        for(let i=0,j=start*3,k=start*2;i<count;i++){
+                            const source=index?index.getX(i):i;
+                            point.fromBufferAttribute(p,source).applyMatrix4(matrix);normal.fromBufferAttribute(n,source).applyNormalMatrix(normalMatrix);
+                            positions[j]=point.x;normals[j++]=normal.x;
+                            positions[j]=point.y;normals[j++]=normal.y;
+                            positions[j]=point.z;normals[j++]=normal.z;
+                            uvs[k++]=uv.getX(source);uvs[k++]=uv.getY(source);
+                        }
+                    }
+                    const geometry=new THREE.BufferGeometry();geometry.setAttribute('position',new THREE.BufferAttribute(positions,3));geometry.setAttribute('normal',new THREE.BufferAttribute(normals,3));geometry.setAttribute('uv',new THREE.BufferAttribute(uvs,2));geometry.computeBoundingBox();geometry.computeBoundingSphere();resources.owned.add(geometry);
                     geometry.userData.saLogicalFaceRanges=faceRanges;
                     const first=members[0].mesh,mesh=new THREE.Mesh(geometry,first.material);mesh.castShadow=first.castShadow;mesh.receiveShadow=first.receiveShadow;mesh.renderOrder=first.renderOrder;mesh.userData.lightflowSourceRanges=ranges;mesh.userData.lightflowSourceMaterialDefinitions=first.userData.lightflowSourceMaterialDefinitions;mesh.userData.lightflowSourceElement=first.userData.lightflowSourceElement;
                     const holder=new THREE.Group();holder.userData.lightflowKind='geometry';holder.add(mesh);
@@ -3257,10 +4014,151 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                 }
                 resources.batchCache={version:resources.batchVersion,templates};return templates;
             };
+            function instanceData(root){
+                try{const data=JSON.parse(root.scene_parameters||'{}');if(data&&typeof data==='object'&&!Array.isArray(data))return data;}catch{}
+                return {};
+            }
+            const designSourceTargets=new WeakMap();
+            function animatedSceneProperties(root,def){
+                if(!Modes.animate)return null;
+                const values=Object.create(null);
+                for(const animation of Animator.animations){
+                    if(!animation.playing&&animation!==Animation.selected)continue;
+                    const animator=animation.animators?.[root.uuid];
+                    if(!animator?._scenePropertyChannels)continue;
+                    for(const p of def.properties){
+                        const channel=controlChannelPrefix+p.id,keys=animator[channel];
+                        if(!keys?.length||animator.muted[channel])continue;
+                        const cfg=animator.channels[channel];
+                        if(cfg&&cfg.name!==p.name)cfg.name=p.name;
+                        if(controlNumeric(p)){
+                            const parser=Animator.MolangParser,prior=parser.context.animation,last=Animator._last_values;
+                            try{
+                                parser.context.animation=animation;Animator._last_values={};
+                                const value=animator.interpolate(channel,false,'x');
+                                if(Number.isFinite(value))values[p.id]=value;
+                            }catch{/* A native MoLang error leaves the instance value intact. */}finally{parser.context.animation=prior;Animator._last_values=last;}
+                        }else{
+                            const time=animation.time;
+                            let first,previous;
+                            for(const key of keys){
+                                if(!first||key.time<first.time)first=key;
+                                if(key.time<=time+1e-7&&(!previous||key.time>previous.time))previous=key;
+                            }
+                            if(previous||first)values[p.id]=discreteControlKeyValue(p,previous||first);
+                        }
+                    }
+                }
+                return Object.keys(values).length?values:null;
+            }
+            const linkedTextureCatalogs=new WeakMap();
+            function sourceTextureCatalog(model){
+                if(!model)return core.sceneTextureCatalog();
+                if(model===Project)return core.sceneTextureCatalog(model.textures);
+                let catalog=linkedTextureCatalogs.get(model);
+                if(!catalog){catalog=core.sceneTextureCatalog(model.textures);linkedTextureCatalogs.set(model,catalog);}
+                return catalog;
+            }
+            function evaluateDesign(root,result,force=false){
+                const old=designs.get(root);
+                const def=old?.result===result&&!force?old.def:core.sceneDefinition(result.model);
+                if(!def){designs.delete(root);return;}
+                const animated=animatedSceneProperties(root,def),animatedKey=animated?JSON.stringify(animated):'';
+                const time=timelineClock(root);
+                if(!force&&old?.result===result&&old.raw===root.scene_parameters&&old.animatedKey===animatedKey&&(!old.dynamic||old.time===time))return old;
+                const data=instanceData(root);
+                let targets=designSourceTargets.get(result);
+                if(!targets){
+                    targets=new Set([
+                        ...(result.model.elements||[]).map(node=>node.uuid),
+                        ...(result.manifest.groups||[]).map(group=>group.id)
+                    ]);
+                    designSourceTargets.set(result,targets);
+                }
+                const state=core.sceneValues(def,data.values||{},time,data.tracks,id=>targets.has(id),animated,sourceTextureCatalog(result.model));
+                Object.assign(state,{result,def,raw:root.scene_parameters,time,animatedKey,dynamic:!!data.tracks||(old?.def===def?old.dynamic:JSON.stringify(def).includes('q.time'))});
+                applyPoseRules(state,result.manifest.groups,result.model,root._lightflowEulerOrder||'ZYX');
+                const look=[],text=[];
+                for(const [id,rules] of state.targets){
+                    for(const [key,value] of Object.entries(rules)){
+                        if(typeof value==='function'&&!/^(position|rotation|scale)_/.test(key)){delete rules[key];continue;}
+                        if(key==='texture'||key==='color'||key.startsWith('uniform.'))look.push([id,key,value]);
+                        if(key==='text')text.push([id,value]);
+                    }
+                }
+                state.look=JSON.stringify(look);state.text=JSON.stringify(text);
+                designs.set(root,state);
+                return state;
+            }
+            const bindingPoseFrame=Symbol("scene-link-pose-frame");
+            function applyDesignTransform(mesh,rules,source){
+                if(!rules)return;
+                if('visible' in rules)mesh.visible=!!rules.visible;
+                const local={};
+                for(const kind of ['position','rotation','scale'])for(const [i,axis] of [...'xyz'].entries()){
+                    const key=kind+'_'+axis;
+                    local['pose.'+key]=rules[bindingPoseFrame]?.[kind]?.[i]??mesh[kind][axis]*(kind==='rotation'?180/Math.PI:1);
+                    local['this.'+key]=source?.[kind]?.[i]??local['pose.'+key];
+                }
+                for(const kind of ['position','rotation','scale'])for(const axis of 'xyz'){
+                    const value=rules[kind+'_'+axis];
+                    if(value===undefined)continue;
+                    try{
+                        const n=Number(typeof value==='function'?value(local):value);
+                        if(Number.isFinite(n))mesh[kind][axis]=kind==='rotation'?Math.degToRad(n):n;
+                    }catch{/* An invalid axis leaves the sampled pose intact. */}
+                }
+            }
+            function decorateDesignMesh(object,rules,materials){
+                if(!rules)return;
+                const tint=typeof rules.color==='string'&&/^#[0-9a-f]{6}$/i.test(rules.color);
+                if(tint){
+                    const colorize=m=>{
+                        const copy=m.clone();
+                        for(const key of Object.keys(m))if(key.startsWith('sa_'))copy[key]=m[key];
+                        copy.color?.set(rules.color);materials.add(copy);return copy;
+                    };
+                    object.material=Array.isArray(object.material)?object.material.map(colorize):colorize(object.material);
+                }
+                const entries=Object.entries(rules).filter(([k])=>k.startsWith('uniform.'));
+                if(!entries.length)return;
+                object.userData.lightflowSourceMaterialDefinitions=(object.userData.lightflowSourceMaterialDefinitions||[]).map(def=>{
+                    if(!def)return null;
+                    const uniforms={...(def.uniforms||def.uniformOverrides)};
+                    for(const [key,value] of entries){
+                        const name=key.slice(8);
+                        if(!Object.hasOwn(uniforms,name)||!uniforms[name])continue;
+                        const original=uniforms[name];
+                        const color=typeof value==='string'&&/^#[0-9a-f]{6}$/i.test(value);
+                        uniforms[name]={...original,value,...(color?{hexValue:value}:{})};
+                    }
+                    return {...def,uniforms};
+                });
+                linkedDesignSlots.set(object,new Map());
+            }
+            function refreshDesign(root){
+                const resources=activeMounts.get(root);
+                if(!resources)return;
+                const old=designs.get(root),state=evaluateDesign(root,resources.result);
+                if(!state||state===old)return;
+                if(old?.look!==state.look)mountResult(root,resources.result);
+                else{
+                    if(old.text!==state.text)syncSceneText(root);
+                    for(const holder of mountedCubes.get(root)||[]){
+                        const id=holder.userData.lfDesignId;
+                        const base=holder.userData.lfDesignBase;
+                        if(base){
+                            holder.position.fromArray(base.position);holder.rotation.fromArray(base.rotation);holder.scale.fromArray(base.scale);
+                            applyDesignTransform(holder,state.targets.get(id));
+                        }
+                    }
+                }
+            }
             const mountResult=(element,result)=>{
                 if(!element?.mesh||result.status!=='ready')return;
                 element._lightflowEulerOrder=window.Formats?.[result.manifest.format]?.euler_order||'ZYX';
                 clearMounted(element,true);
+                const design=evaluateDesign(element,result,true);
                 const poses=synchronizeTree(element,result);
                 const resources=createRenderResources(result);
                 const unbatchedReceiver=receiverRequiresUnbatchedTerrain(element,resources);
@@ -3296,11 +4194,26 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                 const parentForCube=new Map();
                 for(const group of result.manifest.groups)for(const uuid of group.elementIds)parentForCube.set(uuid,group);
                 if(result.manifest.sceneTextIds?.length)mountSceneText(element,result,poses,parentForCube);
+                // The inspector's "Inherit Scene Link texture" is instance-wide. Only
+                // an authored Designer binding paints descendants (e.g. a helmet shell).
+                const parentForGroup=design?.targets.size?new Map(result.manifest.groups.map(group=>[group.id,group.parentId])):null;
+                const inheritedTextures=new Map();
                 const textureForGroup=id=>{
-                    const local=textures.get(id);
-                    return local?.map?local:textures.get('');
+                    if(inheritedTextures.has(id))return inheritedTextures.get(id);
+                    let choice=textures.get(id);
+                    if(!choice?.map){
+                        choice=textures.get('');
+                        let scope=parentForGroup?.get(id),depth=0;
+                        while(scope&&depth++<parentForGroup.size){
+                            const inherited=textures.get(scope);
+                            if(inherited?.map&&design.targets.get(scope)?.texture){choice=inherited;break;}
+                            scope=parentForGroup.get(scope);
+                        }
+                    }
+                    inheritedTextures.set(id,choice);
+                    return choice;
                 };
-                const templates=rigidTemplates(resources,result.manifest,unbatchedReceiver);
+                const templates=design?.targets.size?resources.cubes:rigidTemplates(resources,result.manifest,unbatchedReceiver);
                 // A replacement can have a different alpha/render mode than
                 // the source material. Keep per-object sorting for affected
                 // rigid batches without changing shared templates or terrain.
@@ -3326,9 +4239,12 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                     const sourceGroup=parentForCube.get(id)||
                         result.manifest.groups.find(group=>group.id===template.userData.lightflowTerrainSourceGroupId);
                     const pose=sourceGroup?poses.get(sourceGroup.id):null;
-                    const texture=textureForGroup(sourceGroup?.id);
+                    const texture=textures.get(id)||textureForGroup(sourceGroup?.id);
                     const replace=material=>replaceTexture(material,texture);
                     const mesh=template.clone(true);
+                    const direct=design?.targets.get(id),inherited=design?.targets.get(sourceGroup?.id);
+                    if(design)mesh.userData.lfDesignId=id;
+
                     const layerId=mesh.userData.lightflowTerrainLayer;
                     if(layerId){
                         if(!terrainLayers.has(layerId))terrainLayers.set(layerId,[]);
@@ -3337,11 +4253,16 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                         mesh.visible=template.visible&&layerSettings.get(layerId)?.hidden!==true;
                     }
                     mesh.position.sub(new THREE.Vector3().fromArray(sourceGroup?.origin||[0,0,0]));
+                    if(direct){
+                        mesh.userData.lfDesignBase={position:mesh.position.toArray(),rotation:mesh.rotation.toArray(),scale:mesh.scale.toArray()};
+                        applyDesignTransform(mesh,direct);
+                    }
                     if(mesh.userData.lightflowTerrainCoordinates){const offset=core.terrainGridOffset(result.model,Format.centered_grid);mesh.position.x+=offset;mesh.position.z+=offset;}
                     mesh.traverse(object=>{if(object.isMesh){object.name=pose?.uuid||element.uuid;object.userData.lightflowSceneInstance=element.uuid;object.userData.lightflowPose=pose?.uuid||'';
                         linkedSourceResources.set(object,resources);
                         const originalMaterial=object.material;
                         if(texture?.map)object.material=Array.isArray(originalMaterial)?originalMaterial.map(replace):replace(originalMaterial);
+                        if(inherited||direct)decorateDesignMesh(object,{...inherited,...direct},textureMaterials);
                         if(element.animate_flipbooks===false){
                             const still=material=>stillLinkedMaterial(material,object.geometry,resources,!!object.userData.lightflowTerrainSection,textureMaterials);
                             object.material=Array.isArray(object.material)?object.material.map(still):still(object.material);
@@ -3353,6 +4274,11 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                             if(object.userData.lightflowTerrainSection){
                                 object.geometry=core.createTerrainInstanceGeometry(source,THREE);
                                 terrainInstanceStates.set(object,{source,nativeMaterial:object.material,integrated:false});
+                                const beforeTerrainDraw=object.onBeforeRender;
+                                object.onBeforeRender=function(renderer,scene,camera,geometry,material,group){
+                                    if(beforeTerrainDraw!==THREE.Object3D.prototype.onBeforeRender)beforeTerrainDraw?.call(this,renderer,scene,camera,geometry,material,group);
+                                    if(material?.isMeshBasicMaterial)setTerrainDisplayTransfer(renderer,material);
+                                };
                             }else {
                                 const textureMeshRecord=object.userData.lightflowTextureMeshRecord;
                                 let rebuiltTextureMesh=false;
@@ -3526,6 +4452,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                 sourceRecoveryTimer=null;sourceRecoveryQueue.length=0;
                 sourceRecoveryDialog?.delete();sourceRecoveryDialog=null;
             }});
+            const revisedMounts=new WeakMap();
             const refreshInstance=async(element,force=false)=>{
                 if(disposed||!element||element.type!=='lightflow_scene_instance')return;
                 const project=element._lightflowProject||window.Project;
@@ -3534,6 +4461,13 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                 element._lightflowStatus='updating';syncPanel();
                 const result=await readSource(element,force);
                 if(disposed||element._lightflowRequest!==current||element.source_link!==reference||!element.mesh?.parent||project!==window.Project)return;
+                if(result.status==='ready'&&element.source_revision_pin&&result.revision!==element.source_revision_pin){
+                    element._lightflowStatus='pinned_revision_missing';syncPanel();return;
+                }
+                const mounted=activeMounts.get(element)?.result;
+                if(!force&&result.status==='ready'&&mounted&&result.revision!==mounted.revision){
+                    element._lightflowStatus='changed';syncPanel();return;
+                }
                 element._lightflowStatus=result.status;
                 if(result.status==='ready'){
                     confirmedSources.set(element,{reference,path:result.path});
@@ -3615,6 +4549,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
             owned.push({delete(){clearSelectionEdges();selectionEdges.parent?.remove(selectionEdges);selectionOutline.parent?.remove(selectionOutline);selectionOutline.geometry.dispose();selectionOutline.material.dispose();}});
             const statusText=element=>{
                 const status=element?._lightflowStatus||'ready';
+                if(status==='pinned_revision_missing')return String(window.Language?.code||'').startsWith('es')?'Revisión fijada no disponible':'Pinned revision unavailable';
                 return ({ready:t("connected"),changed:t("changes_available"),updating:t("updating"),missing:t("source_missing"),empty:t('empty_source'),incompatible:t("incompatible_source"),read_error:t("could_not_read_source")})[status]||status;
             };
             const sourcePath=element=>{
@@ -3724,6 +4659,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                 if(transformer&&!transformer.dragging&&rootOf(Group.first_selected||Outliner.selected[0]))transformer.updateSelection();
             };
             const updateAnimatedTree=(element,updateGizmo=true)=>{
+                if(designs.has(element))refreshDesign(element);
                 updatingAnimatedTree=true;
                 try{
                     const frames=[];
@@ -3792,7 +4728,12 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                 const current=Animation.selected;
                 if(current&&!current._lightflowSceneLinkClock)return;
                 const roots=(Project.elements||[]).filter(e=>e.type==='lightflow_scene_instance');
-                const length=Math.max(.001,...roots.flatMap(root=>animationsFor(root).map(a=>(Number(a.length)||0)+Math.max(0,-((Number(root.animation_offset)||0)+(Number(layerFor(root,String(a.uuid||a.name))?.offset)||0))))));
+                const propertyLength=roots.reduce((end,root)=>{
+                    if(!root.scene_parameters)return end;
+                    for(const keys of Object.values(instanceData(root).tracks||{}))if(Array.isArray(keys))for(const k of keys)if(Number.isFinite(k?.time))end=Math.max(end,k.time);
+                    return end;
+                },0);
+                const length=Math.max(.001,propertyLength,...roots.flatMap(root=>animationsFor(root).map(a=>(Number(a.length)||0)+Math.max(0,-((Number(root.animation_offset)||0)+(Number(layerFor(root,String(a.uuid||a.name))?.offset)||0))))));
                 let carrier=timelineCarriers.get(Project);
                 if(!carrier){carrier=new Animation({name:t("linked_scene_timeline"),length,loop:'hold'});carrier._lightflowSceneLinkClock=true;timelineCarriers.set(Project,carrier);}
                 carrier.length=length;
@@ -3992,21 +4933,42 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
             const chooseSource=(element=null)=>{
                 const targetProject=window.Project,targets=Array.isArray(element)?element:element?[element]:[];
                 const references=new Map(targets.map(target=>[target,target.source_link]));
-                return Blockbench.import({extensions:['bbmodel','json'],type:t("linked_model_file"),resource_id:'lightflow_scene_link'},files=>{
+                const stillCurrent=target=>!disposed&&window.Project===targetProject&&target.mesh?.parent&&target.source_link===references.get(target);
+                return Blockbench.import({extensions:['bbmodel','json'],type:t("linked_model_file"),resource_id:'lightflow_scene_link'},async files=>{
                     const path=files?.[0]?.path;
                     if(!path||disposed||window.Project!==targetProject)return;
                     if(targets.length){
-                        const current=targets.filter(target=>target.mesh?.parent&&target.source_link===references.get(target));
-                        if(!current.length)return;
+                        if(!targets.some(stillCurrent))return;
                         if(core.canonicalPathKey(targetProject?.save_path,paths)===core.canonicalPathKey(path,paths)){
                             Blockbench.showMessageBox({title:t("choose_another_project"),message:t("a_project_cannot_contain_a_linked_instance_of_itself")});
                             return;
                         }
-                        const link=core.makeLinkReference(path,receiverBase(targetProject),paths);
-                        Undo.initEdit({elements:current});
-                        for(const target of current)target.extend({source_link:JSON.stringify(link)});
-                        Undo.finishEdit(t('relink_scene'));
-                        for(const target of current)refreshInstance(target,true);
+                        const base=receiverBase(targetProject);
+                        const link=core.makeLinkReference(path,base,paths);
+                        const result=await core.readLinkedSource(link,base,paths,{readFile,readAsset:path=>readFile(path,'buffer'),prepareModel:prepareSourceModel},hash);
+                        const current=targets.filter(stillCurrent);
+                        if(!current.length)return;
+                        if(result.status!=='ready'){
+                            Blockbench.showMessageBox({title:t('cannot_link_this_scene'),message:result.message||statusText({_lightflowStatus:result.status})});
+                            return;
+                        }
+                        const apply=()=>{
+                            const valid=current.filter(stillCurrent);
+                            if(!valid.length)return;
+                            Undo.initEdit({elements:valid});
+                            for(const target of valid)target.extend({source_link:JSON.stringify(link),
+                                ...(target.source_revision_pin&&target.source_revision_pin!==result.revision?{source_revision_pin:'',source_revision_snapshot:''}:{})});
+                            Undo.finishEdit(t('relink_scene'));
+                            for(const target of valid)refreshInstance(target,true);
+                        };
+                        if(current.some(target=>target.source_revision&&target.source_revision!==result.revision)){
+                            const es=String(window.Language?.code||window.settings?.language?.value||'en').startsWith('es');
+                            Blockbench.showMessageBox({
+                                title:es?'La revisión es distinta':'Source revision differs',
+                                message:es?'El SHA-256 del archivo elegido no coincide con la revisión guardada. Puedes sustituir el origen con esta revisión.':'The selected file’s SHA-256 differs from the saved revision. You can replace the source with this revision.',
+                                buttons:[es?'Sustituir origen':'Replace source',es?'Cancelar':'Cancel'],confirm:0,cancel:1
+                            },index=>{if(index===0)apply();});
+                        }else apply();
                     }else importPath(path);
                 });
             };
@@ -4054,7 +5016,16 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                 };
                 native.show();
             };
-            const showSourcePicker=()=>{
+            const showSourcePicker=event=>{
+                const receiver=Project;
+                const active=document.activeElement;
+                const trigger=event?.currentTarget instanceof HTMLElement && event.currentTarget.matches('button,[role="button"]')
+                    ? event.currentTarget : active;
+                const restoreFocus=()=>requestAnimationFrame(()=>{
+                    if(!disposed && Project===receiver && !Dialog.open && trigger?.isConnected && trigger!==document.body) {
+                        trigger.focus?.({preventScroll:true});
+                    }
+                });
                 const current=Project?.save_path||'';
                 // Native Recent keeps thumbnails in StartScreen's path-keyed map,
                 // not on the recent-project records themselves.
@@ -4070,25 +5041,30 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                     const path=String(recent.path||'');
                     if(/\.bbmodel$/i.test(path)&&!candidates.has(paths.normalize(path).toLowerCase()))candidates.set(paths.normalize(path).toLowerCase(),{path,name:recent.name||path.split(/[\\/]/).pop(),open:false,self:paths.normalize(path).toLowerCase()===paths.normalize(current).toLowerCase(),thumbnail:thumbnailFor(recent)});
                 }
-                const projects=[...candidates.values()];
+                const projects=[...candidates.values()].filter(project=>!project.self);
                 pickerDialog?.delete?.();
-                const picker=new Dialog('lightflow_scene_link_picker',{title:t("linked_scene"),width:740,buttons:[],component:{
+                const picker=new Dialog('lightflow_scene_link_picker',{title:t("link_a_scene"),width:740,buttons:[],onCancel:restoreFocus,component:{
                     data(){return {query:'',projects};},
                     computed:{visible(){const q=this.query.trim().toLowerCase();return this.projects.filter(project=>!q||`${project.name} ${project.path}`.toLowerCase().includes(q));}},
                     methods:{
                         choose(project){if(project.self)return;picker.hide();importPath(project.path);},
                         browse(){picker.hide();chooseSource();},
                         skin(){picker.hide();createSkinLink();},
-                        close(){picker.hide();}
+                        close(){picker.hide();restoreFocus();}
                     },
                     template:`<div class="lf-links-picker">
                         <header class="lf-links-picker-head"><div class="lf-links-picker-intro"><h2>${t("compose_with_a_linked_project")}</h2><p>${t("choose_a_blockbench_project_each_instance_has_its_own_position_a")}</p></div><button type="button" class="lf-links-browse" @click="browse"><i class="material-icons" aria-hidden="true">folder_open</i>${t("choose_linked_model")}</button></header>
-                        <div class="lf-links-picker-tools"><label class="lf-links-search"><i class="material-icons" aria-hidden="true">search</i><input v-model="query" type="search" :placeholder="'${t("find_a_project")}'" :aria-label="'${t("find_a_project")}'"></label><span class="lf-links-count" aria-live="polite">{{ visible.length }} {{ visible.length === 1 ? '${t("project")}' : '${t("projects")}' }}</span><button type="button" class="lf-links-skin" @click="skin"><i class="material-icons" aria-hidden="true">person_add</i>${t("create_skin")}</button></div>
-                        <main class="lf-links-picker-scroll"><div v-if="visible.length" class="lf-links-grid"><button v-for="project in visible" :key="project.path" type="button" class="lf-links-card" :disabled="project.self" :title="project.path" @click="choose(project)"><div class="lf-links-cover"><img v-if="project.thumbnail" :src="project.thumbnail" @error="project.thumbnail=''" alt=""><div v-else class="lf-links-cover-fallback"><i class="material-icons" aria-hidden="true">view_in_ar</i></div></div><div class="lf-links-card-info"><div class="lf-links-card-heading"><strong>{{ project.name }}</strong><span class="lf-links-origin">{{ project.self ? '${t("current_scene")}' : project.open ? '${t("open")}' : '${t("recent")}' }}</span></div><small>{{ project.path }}</small></div><i v-if="!project.self" class="material-icons lf-links-card-arrow" aria-hidden="true">chevron_right</i></button></div><div v-else class="lf-links-empty"><i class="material-icons" aria-hidden="true">search_off</i><p>${t("no_matching_projects_choose_a_bbmodel_file_to_continue")}</p><button type="button" @click="browse">${t("choose_file")}</button></div></main>
+                        <div class="lf-links-picker-tools"><label v-if="projects.length" class="lf-links-search"><i class="material-icons" aria-hidden="true">search</i><input v-model="query" type="search" :placeholder="'${t("find_a_project")}'" :aria-label="'${t("find_a_project")}'"></label><span v-if="projects.length" class="lf-links-count" aria-live="polite">{{ visible.length }} {{ visible.length === 1 ? '${t("project")}' : '${t("projects")}' }}</span><button type="button" class="lf-links-skin" @click="skin"><i class="material-icons" aria-hidden="true">person_add</i>${t("create_skin")}</button></div>
+                        <main class="lf-links-picker-scroll"><div v-if="visible.length" class="lf-links-grid"><button v-for="project in visible" :key="project.path" type="button" class="lf-links-card" :disabled="project.self" :title="project.path" @click="choose(project)"><div class="lf-links-cover"><img v-if="project.thumbnail" :src="project.thumbnail" @error="project.thumbnail=''" alt=""><div v-else class="lf-links-cover-fallback"><i class="material-icons" aria-hidden="true">view_in_ar</i></div></div><div class="lf-links-card-info"><div class="lf-links-card-heading"><strong>{{ project.name }}</strong><span class="lf-links-origin">{{ project.self ? '${t("current_scene")}' : project.open ? '${t("open")}' : '${t("recent")}' }}</span></div><small>{{ project.path }}</small></div><i v-if="!project.self" class="material-icons lf-links-card-arrow" aria-hidden="true">chevron_right</i></button></div><div v-else class="lf-links-empty"><i class="material-icons" aria-hidden="true">search_off</i><p v-if="projects.length">${t("no_matching_projects_choose_a_bbmodel_file_to_continue")}</p><p v-else>${t("no_linkable_projects")}</p></div></main>
                         <footer class="lf-links-picker-foot"><span>${t("the_source_remains_editable_in_its_own_tab")}</span><button type="button" @click="close">${t("close")}</button></footer>
                     </div>`
                 }});
                 pickerDialog=picker;picker.show();
+                requestAnimationFrame(()=>{
+                    if(Dialog.open!==picker) return;
+                    const initial=picker.object?.querySelector(projects.length ? '.lf-links-search input' : '.lf-links-browse');
+                    initial?.focus({preventScroll:true});
+                });
             };
             const addAction=new Action('lightflow_scene_link_add',{name:'lightflow_links.add',icon:'kid_star',category:'edit',condition:()=>!!Project,click:showSourcePicker});
             const skinLibraryMenus=new Set();
@@ -4261,14 +5237,41 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                     ])
                 ]);}
             };
+            const ScenePropertyKeyControl={
+                name:'lightflow-scene-property-key-control',props:['keyframes','root','property','signature'],
+                mounted(){this.draw();},watch:{signature(){this.draw();}},
+                methods:{draw(){
+                    const {keyframes,root,property:p}=this,state=designs.get(root);
+                    if(!state||!keyframes.length)return;
+                    const value=discreteControlKeyValue(p,keyframes[0]);
+                    drawControls(this.$el,state.result.model,{controls:[{p,show:true,enabled:true}],values:{[p.id]:value},errors:[]},(_p,next)=>{
+                        if(Undo.current_save||!scenePropertyAnimation(root)||!keyframes.every(key=>key.animator.animation===Animation.selected&&key.animator[key.channel]?.includes(key)))return;
+                        Undo.initEdit({keyframes});
+                        for(const key of keyframes)key.extend(controlKeyData(p,next));
+                        Undo.finishEdit(trD('Edit property keyframe','Editar fotograma de propiedad'));
+                        Animator.preview();
+                    });
+                    const section=this.$el.querySelector('details'),row=section?.querySelector('.lfd-row');
+                    if(row)section.replaceWith(row);
+                }},
+                render(h){return h('div',{class:'lfd-ui lf-links-pose-key-properties lf-scene-property-key-value'});}
+            };
             if(typeof originalKeyframeRender==='function'){
                 const render=function(...args){
                     const tree=originalKeyframeRender.apply(this,args);
-                    if(disposed||!Modes.animate||this.channel!==poseChannel||!this.keyframes.length||!this.keyframes.every(key=>key.channel===poseChannel&&hasPoseRig(key.animator?.getGroup?.())))return tree;
-                    // Pose values are names/snapshots; retain Blockbench's interpolation toolbar.
+                    if(disposed||!Modes.animate||!this.keyframes.length)return tree;
+                    const id=controlId(this.channel),first=this.keyframes[0],root=first.animator?.getGroup?.();
+                    const property=id&&controlDefinition(root,id);
+                    const isDiscrete=property&&!controlNumeric(property)&&this.keyframes.every(key=>key.channel===first.channel&&key.animator===first.animator);
+                    const isPose=this.channel===poseChannel&&this.keyframes.every(key=>key.channel===poseChannel&&hasPoseRig(key.animator?.getGroup?.()));
+                    if(!isDiscrete&&!isPose)return tree;
                     const hideValues=node=>{if(node?.data?.staticClass==='keyframe_data_point')node.children=[];else node?.children?.forEach(hideValues);};hideValues(tree);
                     tree.children||=[];
-                    tree.children.push(this.$createElement(PoseKeyControl,{key:'lightflow_pose_properties',props:{keyframes:this.keyframes}}));
+                    if(isPose)tree.children.push(this.$createElement(PoseKeyControl,{key:'lightflow_pose_properties',props:{keyframes:this.keyframes}}));
+                    if(isDiscrete)tree.children.push(this.$createElement(ScenePropertyKeyControl,{
+                        key:'lightflow_scene_property_value',props:{keyframes:this.keyframes.slice(),root,property,
+                        signature:this.keyframes.map(key=>key.uuid+':'+key.lightflow_control_value).join('|')}
+                    }));
                     return tree;
                 };
                 keyframeVue.$options.render=render;keyframeVue.$forceUpdate();
@@ -4339,10 +5342,102 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
             owned.push({delete:closePoseMenus},Blockbench.on('select_project',closePoseMenus));
             owned.push(skinPoseAction);
             const openAction=new Action('lightflow_scene_link_open',{name:'lightflow_links.open',icon:'open_in_new',category:'edit',condition:()=>!!rootOf(selected()),click:()=>openSource(selected())});
-            const refreshAction=new Action('lightflow_scene_link_refresh',{name:'lightflow_links.refresh',icon:'sync',category:'edit',condition:()=>!!rootOf(selected()),click:()=>refreshInstance(rootOf(selected()),true)});
+            const reviewSourceUpdate=async()=>{
+                const root=rootOf(selected()),project=window.Project,reference=root?.source_link;
+                if(!reference||root.locked)return;
+                // Capture selection before reading the file. Never combine an old
+                // click with the next selection if IO finishes out of order.
+                const selectedOnly=new Set(Outliner.selected.map(rootOf).filter(Boolean));
+                selectedOnly.add(root);
+                const result=await readSource(root,true);
+                const valid=()=>!disposed&&window.Project===project&&root.source_link===reference&&root.mesh?.parent;
+                if(!valid())return;
+                if(result.status!=='ready'){refreshInstance(root,true);return;}
+                const current=activeMounts.get(root)?.result;
+                const diff=core.compareSourceRevisions(current,result);
+                const es=String(window.Language?.code||'').startsWith('es');
+                const label=(en,spanish)=>es?spanish:en;
+                const sourceKey=core.sourceCacheKey(JSON.parse(reference),receiverBase(project),paths);
+                const related=project.elements.filter(node=>{
+                    if(node.type!=='lightflow_scene_instance'||!node.source_link)return false;
+                    try{return core.sourceCacheKey(JSON.parse(node.source_link),receiverBase(project),paths)===sourceKey;}catch(_){return false;}
+                });
+                const targets=related.filter(node=>!node.locked&&selectedOnly.has(node));
+                const counts=new Map(),indices=new Map(),displayNames=new Map();
+                for(const node of related)counts.set(node.name,(counts.get(node.name)||0)+1);
+                for(const node of related){
+                    const i=(indices.get(node.name)||0)+1;indices.set(node.name,i);
+                    displayNames.set(node,counts.get(node.name)>1?node.name+' #'+i:node.name);
+                }
+                const names=nodes=>nodes.slice(0,4).map(node=>displayNames.get(node)).join(', ')+(nodes.length>4?' (+'+(nodes.length-4)+')':'');
+                const designNames=new Map([...(current?.manifest.groups||[]),...result.manifest.groups,
+                    ...(current?.model.elements||[]),...(result.model.elements||[])].map(node=>[node.id||node.uuid,node.name]));
+                const bindingName=b=>(designNames.get(b.target)||label('Unknown object','Objeto desconocido'))+' / '+(channelsD[b.channel]||b.channel);
+                const summarize=(title,items,display=item=>item)=>items?.length
+                    ?title+': '+items.slice(0,4).map(display).join(', ')+(items.length>4?' (+'+(items.length-4)+')':''):'';
+                const report=[
+                    label('Instances using this source','Instancias que usan este origen')+` (${related.length}) · ${names(related)}`,
+                    label('Apply to selected','Aplicar a las seleccionadas')+` (${targets.length}) · ${names(targets)}`,
+                    root.source_revision&&current&&label(
+                        'Pin keeps a copy of the current revision in this project for '+displayNames.get(root)+' only.',
+                        'Fijar guarda la revisión actual en este proyecto solo para '+displayNames.get(root)+'.'),
+                    diff.missingGroups.length&&label('Lost bones','Huesos ausentes')+` · ${diff.missingGroups.join(', ')}`,
+                    diff.renamedGroups.length&&diff.renamedGroups.join(', '),
+                    diff.missingSlots.length&&label('Lost slots','Slots ausentes')+` · ${diff.missingSlots.join(', ')}`,
+                    summarize(label('New controls','Controles nuevos'),diff.designer?.controls.added),
+                    summarize(label('Removed controls','Controles eliminados'),diff.designer?.controls.removed),
+                    summarize(label('Updated controls','Controles modificados'),diff.designer?.controls.changed),
+                    summarize(label('New bindings','Vínculos nuevos'),diff.designer?.bindings.added,bindingName),
+                    summarize(label('Removed bindings','Vínculos eliminados'),diff.designer?.bindings.removed,bindingName),
+                    summarize(label('Updated bindings','Vínculos modificados'),diff.designer?.bindings.changed,bindingName),
+                    diff.materialsChanged&&label('Material assignments changed','Cambió la asignación de materiales'),
+                    diff.texturesChanged&&label('Textures or flipbooks changed','Cambiaron texturas o flipbooks'),
+                    !current&&label('The previous revision is not mounted.','La revisión anterior no está montada.')
+                ].filter(Boolean).join('\n\n').replace(/[`<>]/g,'');
+                const applyLabel=label('Apply revision','Aplicar revisión'),pinLabel=label('Pin current revision','Fijar revisión actual');
+                const buttons=[applyLabel,...(root.source_revision?[pinLabel]:[]),'dialog.cancel'];
+                const expected=new Map(targets.map(node=>[node,node.source_link]));
+                Blockbench.showMessageBox({title:tl('lightflow_links.refresh'),message:report,buttons,confirm:0,cancel:buttons.length-1},choice=>{
+                    if(!valid()||Undo.current_save)return;
+                    if(choice===0||choice===applyLabel){
+                        const live=targets.filter(node=>!node.locked&&node.mesh?.parent&&node.source_link===expected.get(node));
+                        if(!live.length)return;
+                        Undo.initEdit({elements:live,outliner:true});
+                        for(const node of live){
+                            const old=activeMounts.get(node)?.result;
+                            const revisions=revisedMounts.get(node)||new Map();
+                            if(old)revisions.set(old.revision,old);
+                            revisions.set(result.revision,result);
+                            if(revisions.size>8)revisions.delete(revisions.keys().next().value);
+                            revisedMounts.set(node,revisions);
+                            node.extend({source_revision_pin:'',source_revision_snapshot:''});mountResult(node,result);
+                        }
+                        Undo.finishEdit(applyLabel);
+                    }else if(root.source_revision&&(choice===1||choice===pinLabel)){
+                        if(!current){edit(root,{source_revision_pin:root.source_revision},pinLabel);return;}
+                        core.snapshotPinnedScene(current,paths,path=>readFile(path,'buffer'),(data,file)=>new Promise((resolve,reject)=>{
+                            const reader=new FileReader();
+                            const ext=file.split('.').at(-1).toLowerCase();
+                            reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(reader.error);
+                            reader.readAsDataURL(new Blob([data],{type:'image/'+(ext==='jpg'?'jpeg':ext)}));
+                        })).then(snapshot=>{
+                            if(valid()&&!Undo.current_save&&root.source_revision===current.revision){
+                                edit(root,{source_revision_pin:current.revision,source_revision_snapshot:snapshot},pinLabel);
+                            }
+                        }).catch(error=>{if(valid())Blockbench.showQuickMessage(error.message);});
+                    }
+                });
+            };
+            const refreshAction=new Action('lightflow_scene_link_refresh',{name:'lightflow_links.refresh',icon:'sync',category:'edit',condition:()=>!!rootOf(selected()),
+                click:()=>reviewSourceUpdate().catch(error=>{if(!disposed)Blockbench.showQuickMessage(error.message);})});
             const relocateAction=new Action('lightflow_scene_link_relocate',{name:'lightflow_links.relocate',icon:'folder_open',category:'edit',condition:()=>!!rootOf(selected()),click:()=>chooseSource(rootOf(selected()))});
             const resetAction=new Action('lightflow_scene_link_reset_pose',{name:'lightflow_links.reset',icon:'restart_alt',category:'edit',condition:()=>selected()?.type==='lightflow_pose_group',click:()=>edit(selected(),{position:[0,0,0],rotation:[0,0,0],scale:[1,1,1]},t("reset_local_pose"))});
-            const inspectAction=new Action('lightflow_scene_link_inspect',{name:t("instance_settings"),icon:'kid_star',category:'edit',condition:()=>!!rootOf(selected()),click:()=>{arrangeInspector();syncPanel();inspector?.getHostPanel?.()?.selectTab?.(inspector);}});
+            const inspectAction=new Action('lightflow_scene_link_inspect',{name:t("instance_settings"),icon:'kid_star',category:'edit',condition:()=>!!rootOf(selected()),click:()=>{
+                if(Modes.edit)editTabChoice='links';
+                syncPanel();
+                const host=inspector?.getHostPanel?.();
+                if(host!==Panels.uv||window.LightManagerUI?.workspace?.isEditInspector?.(inspector.id))host?.selectTab?.(inspector);
+            }});
             const changeSceneTextOverride=(root,id,record,update,label)=>{
                 if(disposed||Project!==root._lightflowProject||!Project?.elements.includes(root)||root.locked||Undo.current_save||
                     mountedSceneTexts.get(root)?.get(id)!==record)return false;
@@ -4549,9 +5644,85 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                 terrainOutlinerRows.clear();
             }});
             owned.push(materialAction);
+            let costDialog=null,costIsolation=null;
+            const resetCostIsolation=()=>{
+                if(!costIsolation)return;
+                for(const [mesh,visible] of costIsolation)if(mesh.visible===false)mesh.visible=visible;
+                costIsolation=null;
+                window.LightManagerMarkShadowsDirty?.({scene:true});
+                window.ShaderEngine?.requestPreviewRender?.({cause:'scene_cost_restore'});
+            };
+            const openSceneCost=()=>{
+                const project=window.Project;
+                if(!project || !window.Canvas?.scene)return;
+                resetCostIsolation();costDialog?.delete?.();
+                const es=String(window.Language?.code||'').startsWith('es'),tx=(en,spanish)=>es?spanish:en;
+                const roots=project.elements.filter(node=>node.type==='lightflow_scene_instance'&&node.mesh)
+                    .map(node=>({id:node.uuid,name:node.name,mesh:node.mesh,node}));
+                const terrain=Canvas.scene.getObjectByName('Terrain World Preview')||Canvas.scene.getObjectByName('Bedrock Structure Baked Chunks');
+                if(terrain)roots.push({id:'terrain',name:'Terrain',mesh:terrain});
+                if(!roots.length){Blockbench.showQuickMessage(tx('No Terrain or Scene Links in this scene.','Esta escena no contiene Terrain ni Scene Links.'));return;}
+                const shadowFaces=Object.values(window.three_lights||{}).reduce((count,light)=>count+
+                    (light.visible&&light.castShadow?(light.isPointLight?6:1):0),0);
+                for(const entry of roots){
+                    let draws=0,triangles=0,shadowDraws=0;
+                    const textures=new Set(),materials=new Set();
+                    entry.mesh.traverseVisible(mesh=>{
+                        if(!mesh.isMesh||!mesh.geometry||mesh.userData.lightflowTerrainBufferOwner)return;
+                        const geometry=mesh.geometry,slots=Array.isArray(mesh.material)?mesh.material:[mesh.material];
+                        const groups=Array.isArray(mesh.material)?geometry.groups:[{start:0,count:Infinity,materialIndex:0}];
+                        const end=Math.min(geometry.index?.count||geometry.attributes.position?.count||0,geometry.drawRange.start+geometry.drawRange.count);
+                        for(const group of groups){
+                            const material=slots[group.materialIndex];
+                            const count=Math.min(end,group.start+group.count)-Math.max(group.start,geometry.drawRange.start);
+                            if(!material||material.visible===false||count<=0)continue;
+                            draws++;triangles+=Math.floor(count/3)*(mesh.isInstancedMesh?mesh.count:1);
+                            if(mesh.castShadow)shadowDraws+=shadowFaces;
+                            materials.add(material);
+                        }
+                    });
+                    for(const material of materials){
+                        for(const property of Object.values(material))if(property?.isTexture)textures.add(property);
+                        for(const uniform of Object.values(material.uniforms||{}))if(uniform?.value?.isTexture)textures.add(uniform.value);
+                    }
+                    entry.cost={draws,triangles,textures:textures.size,shadowDraws};
+                }
+                roots.sort((a,b)=>b.cost.draws-a.cost.draws||b.cost.triangles-a.cost.triangles);
+                const selection=()=>roots.find(entry=>entry.id===costDialog?.form?.getResult()?.object);
+                const previewStats=window.ShaderEngine?.getPerformanceStats?.()||{};
+                const studio=window.LightflowStudioRenderDiagnostics;
+                const studioMs=studio?.projectId===project.uuid&&Number.isFinite(studio.tileRenderMs)?Math.round(studio.tileRenderMs):null;
+                costDialog=new Dialog('lightflow_scene_cost',{
+                    title:tx('Scene cost','Coste de escena'),width:560,form:{
+                        object:{type:'select',label:tx('Source','Origen'),value:roots[0].id,options:Object.fromEntries(roots.map(({id,name,cost})=>[id,
+                            `${name} · ${cost.draws} ${tx('draws','llamadas')} · ${cost.triangles.toLocaleString()} tris · ${cost.textures} tex · ${cost.shadowDraws} ${tx('shadow draws','llamadas de sombra')}`]))},
+                        totals:{type:'info',text:`${tx('Last viewport frame','Último fotograma de viewport')} · ${previewStats.rendererCallsLastFrame??'—'} ${tx('draws','llamadas')}\n${tx('Last Studio tiles','Últimos tiles de Studio')} · ${studioMs==null?'—':studioMs+' ms'}`},
+                        isolate:{type:'action_button',semantic_button:true,icon:'visibility',text:tx('Toggle isolation','Alternar aislamiento'),click:()=>{
+                            if(costIsolation){resetCostIsolation();return;}
+                            const picked=selection();if(!picked||Project!==project)return;
+                            costIsolation=new Map();
+                            for(const entry of roots)if(entry!==picked&&entry.mesh.visible){costIsolation.set(entry.mesh,true);entry.mesh.visible=false;}
+                            window.LightManagerMarkShadowsDirty?.({scene:true});window.ShaderEngine?.requestPreviewRender?.({cause:'scene_cost_isolate'});
+                        }},
+                        locate:{type:'action_button',semantic_button:true,icon:'my_location',text:tx('Locate in Outliner','Localizar en Outliner'),click:()=>{
+                            const node=selection()?.node;if(!node||Project!==project)return;
+                            resetCostIsolation();costDialog.hide();node.select();node.showInOutliner?.();
+                        }}
+                    },onCancel:resetCostIsolation,onConfirm:resetCostIsolation
+                });
+                costDialog.show();
+            };
+            const costAction=new Action('lightflow_scene_link_cost',{name:t('scene_cost'),icon:'speed',category:'view',
+                condition:()=>!!window.Project&&(Project.elements.some(node=>node.type==='lightflow_scene_instance'&&node.mesh)||
+                    !!Canvas.scene?.getObjectByName('Terrain World Preview')||!!Canvas.scene?.getObjectByName('Bedrock Structure Baked Chunks')),click:openSceneCost});
+            owned.push(costAction,{delete(){resetCostIsolation();costDialog?.delete?.();}},Blockbench.on('select_project',()=>{
+                resetCostIsolation();costDialog?.hide?.();
+            }));
+            MenuBar.addAction(costAction,'view');
             owned.push(addAction,openAction,refreshAction,relocateAction,resetAction,inspectAction);
             MenuBar.addAction(addAction,'tools');
-            let exportingBundle=false;
+            let exportingBundle=false,bundleConfirmation=null;
+            owned.push({delete(){bundleConfirmation?.(false);}});
             const exportBundleAction=new Action('lightflow_scene_link_export_bundle',{
                 name:'lightflow_links.export_bundle',icon:'folder_zip',category:'file',
                 condition:()=>!exportingBundle&&!!window.Project?.elements?.some(node=>node.type==='lightflow_scene_instance'&&node.source_link),
@@ -4565,10 +5736,22 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                         if(typeof JSZip!=='function')throw new Error(spanish?'Blockbench no tiene disponible la compresión ZIP.':'ZIP compression is unavailable in this Blockbench build.');
                         Blockbench.showQuickMessage(spanish?'Preparando el ZIP de la escena…':'Preparing scene ZIP…');
                         const model=Codecs.project.compile({raw:true,bitmaps:true});
-                        const bundle=await core.buildSceneBundle(model,project.save_path,project.name,paths,{
-                            readProject:readFile,readAsset:path=>readFile(path,'buffer'),prepareModel:prepareSourceModel,checkActive
+                        const bundle=await core.buildSceneBundle(model,receiverBase(project),project.name,paths,{
+                            readProject:readFile,readAsset:path=>readFile(path,'buffer'),prepareModel:prepareSourceModel,digest:hash,checkActive
                         });
-                    checkActive();
+                        checkActive();
+                        const required=core.sceneBundleResources(bundle.external,spanish);
+                        const approved=await new Promise(resolve=>{
+                            bundleConfirmation=accepted=>{bundleConfirmation=null;resolve(accepted);};
+                            Blockbench.showMessageBox({title,icon:'folder_zip',message:[
+                                spanish?'Confirma que tienes permiso para redistribuir los proyectos y texturas incluidos.':'Confirm that you may redistribute the included projects and textures.',
+                                required.length?(spanish?'Instala estos recursos por separado en el equipo de destino:':'Install these resources separately on the destination computer:'):'',
+                                ...required
+                            ].filter(Boolean).join('\n\n').replace(/[`<>]/g,''),
+                            buttons:[spanish?'Exportar ZIP':'Export ZIP',spanish?'Cancelar':'Cancel'],confirm:0,cancel:1},index=>bundleConfirmation?.(index===0));
+                        });
+                        if(!approved)return;
+                        checkActive();
                         const zip=new JSZip();
                         for(const [file,content] of bundle.entries)zip.file(file,content);
                         const content=await zip.generateAsync({type:'blob',compression:'DEFLATE'});
@@ -4579,13 +5762,37 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                         });
                     }catch(error){
                         if(!disposed)Blockbench.showMessageBox({title,icon:'error_outline',message:
-                            (spanish?'No se pudo incluir este archivo o vínculo.':'Could not include this file or link.')
+                            (spanish?'No se pudo exportar el ZIP.':'Could not export the ZIP.')
                             +'\n\n'+String(error.message).replace(/[`<>]/g,'')});
                     }finally{exportingBundle=false;}
                 }
             });
             owned.push(exportBundleAction);
             MenuBar.addAction(exportBundleAction,'file.export');
+            const verifyBundleAction=new Action('lightflow_scene_link_verify_bundle',{
+                name:'lightflow_links.verify_bundle',icon:'fact_check',category:'file',condition:()=>typeof JSZip==='function',
+                click(){
+                    Blockbench.import({type:'Scene Bundle ZIP',extensions:['zip'],readtype:'buffer',resource_id:'lightflow_scene_bundle'},async files=>{
+                        if(disposed||!files?.length)return;
+                        const es=String(window.Language?.code||window.settings?.language?.value||'en').startsWith('es');
+                        const title=tl('lightflow_links.verify_bundle');
+                        try{
+                            const passport=await core.verifySceneBundle(await JSZip.loadAsync(files[0].content),hash);
+                            const required=core.sceneBundleResources(passport.external,es);
+                            if(!disposed)Blockbench.showMessageBox({title,icon:'fact_check',message:[
+                                es?`SHA-256 verificado en ${passport.files.length} archivos.`:`SHA-256 verified for ${passport.files.length} files.`,
+                                required.length?(es?'Recursos no incluidos en el ZIP:':'Resources not included in the ZIP:'):'',
+                                ...required
+                            ].filter(Boolean).join('\n\n')});
+                        }catch(error){
+                            if(!disposed)Blockbench.showMessageBox({title,icon:'error_outline',message:
+                                (es?'No se pudo verificar el ZIP.':'Could not verify the ZIP.')+'\n\n'+String(error.message).replace(/[`<>]/g,'')});
+                        }
+                    });
+                }
+            });
+            owned.push(verifyBundleAction);
+            MenuBar.addAction(verifyBundleAction,'file.import');
             let injectedSceneControl=null;
             const refreshSceneCreate=()=>{
                 if(disposed)return;
@@ -4602,6 +5809,2202 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
             SceneInstanceElement.prototype.menu=new Menu(['lightflow_scene_link_inspect','lightflow_scene_link_skin_pose','lightflow_scene_link_pose_keys','lightflow_scene_link_pose_track','lightflow_scene_link_material','lightflow_scene_link_refresh','lightflow_scene_link_open','lightflow_scene_link_relocate','set_element_marker_color','_',...Outliner.control_menu_group,'_','rename','delete']);
             ScenePoseElement.prototype.menu=new Menu(['lightflow_scene_link_inspect','lightflow_scene_link_skin_pose','lightflow_scene_link_pose_keys','lightflow_scene_link_pose_track','lightflow_scene_link_material','lightflow_scene_link_reset_pose','lightflow_scene_link_open','_',...Outliner.control_menu_group,'_','rename','delete']);
 
+            // Designer and receiver share the same form renderer and expression evaluator.
+            const designKey='lightflow_scene_definition';
+            const designControlFolders=new WeakMap();
+            const designBindingDrafts=new WeakMap();
+            const designBindingViews=new WeakMap(), suspendedBindingDrafts=new WeakMap();
+            const designBindingClipboard=new WeakMap(), designBindingNames=new WeakMap();
+            let syncBindingTargets;
+            const bindingNode=id=>{
+                if(core.unassignedBindingTarget(id))return null;
+                const node=OutlinerNode.uuids[id];
+                return node&&(Group.all.includes(node)||Outliner.elements.includes(node))?node:null;
+            };
+            function rememberBindingNames(project,bindings){
+                let names=designBindingNames.get(project);
+                if(!names)designBindingNames.set(project,names=new Map());
+                for(const {target} of bindings){
+                    const name=bindingNode(target)?.name;
+                    if(name)names.set(target,name);
+                }
+                return names;
+            }
+            const labelBindings=(def,project)=>({...def,bindings:def.bindings.map(binding=>{
+                const label=bindingNode(binding.target)?.name||designBindingNames.get(project)?.get(binding.target)||binding.targetLabel;
+                return label&&label!==binding.targetLabel?{...binding,targetLabel:label}:binding;
+            })});
+            function bindingView(project){
+                let view=designBindingViews.get(project);
+                if(!view)designBindingViews.set(project,view={open:new Set(),selected:new Set()});
+                return view;
+            }
+            let syncDesignBindings, syncBindingIcons, bindingSelectionFrame, closeBindingNavigation;
+            const designerSelectedIds=()=>new Set([
+                ...(Group.multi_selected||[]),...(Outliner.selected||[])
+            ].map(node=>node.uuid));
+            function focusBindingTarget(id){
+                const node=Project&&bindingNode(id);
+                if(!node)return false;
+                if(!designerSelectedIds().has(id))node.select();
+                node.showInOutliner?.();
+                return true;
+            }
+            function queueDesignerBindingSelection(){
+                if(!designMode?.selected||designTab!==1||!syncDesignBindings||bindingSelectionFrame)return;
+                bindingSelectionFrame=requestAnimationFrame(()=>{
+                    bindingSelectionFrame=null;
+                    if(designMode?.selected&&designTab===1)syncDesignBindings?.();
+                });
+            }
+            const trD=(en,es)=>String(window.Language?.code||'').startsWith('es')?es:en;
+            const designTitle=trD('Scene Link Designer','Diseñador de Scene Links');
+            const blankDesign=()=>({version:1,properties:[],bindings:[]});
+            const cloneD=x=>JSON.parse(JSON.stringify(x));
+            const readDesign=()=>cloneD(core.sceneDefinition(Project)||blankDesign());
+            const previewData=new WeakMap(),previewRestore=[];
+            let closeBindingEditor, suspendBindingEditor, activeBindingFolder, cancelBindingDrag;
+            let designPanel,designPosePanel,designMode,designTab=0,designDialog,designQuery='';
+            const elD=(parent,tag,css='',text)=>{
+                const node=document.createElement(tag);node.className=css;
+                if(text!==undefined)node.textContent=text;
+                parent.append(node);return node;
+            };
+            function buttonD(parent,icon,name,click,compact=false){
+                const b=elD(parent,'button',compact?'lfd-icon lf-square-action':'');
+                b.type='button';b.title=name;b.setAttribute('aria-label',name);
+                elD(b,'i','material-icons',icon);
+                if(!compact)elD(b,'span','',name);
+                b.onclick=click;return b;
+            }
+            const saveDesign=(def)=>{
+                if(!core.sceneDefinition({[designKey]:def}))return Blockbench.showQuickMessage(trD('Invalid definition','Definición inválida'));
+                Undo.initEdit({lf_scene_design:true});
+                Project[designKey]=labelBindings(def,Project);
+                Undo.finishEdit(designTitle);
+                previewData.delete(Project);renderDesigner();
+            };
+            owned.push(Blockbench.on('create_undo_save',({save,aspects})=>{
+                if(aspects.lf_scene_design)save[designKey]=readDesign();
+            }),Blockbench.on('load_undo_save',({save})=>{
+                if(save[designKey]){Project[designKey]=cloneD(save[designKey]);previewData.delete(Project);renderDesigner();}
+            }));
+            const designParse=({model})=>{
+                Project[designKey]=model[designKey]?cloneD(model[designKey]):null;
+                const def=core.sceneDefinition(Project);
+                if(!def)return;
+                const wanted=new Set(def.bindings.map(binding=>binding.target));
+                const names=new Map();
+                const collect=nodes=>{
+                    for(const node of nodes||[]){
+                        if(!node||typeof node!=='object')continue;
+                        if(node.name&&wanted.has(node.uuid))names.set(node.uuid,node.name);
+                        if(Array.isArray(node.children))collect(node.children);
+                    }
+                };
+                collect(model.elements);collect(model.groups);collect(model.outliner);
+                designBindingNames.set(Project,names);
+            };
+            const designCompile=({model})=>{
+                if(!Project?.[designKey])return;
+                const def=core.sceneDefinition(Project);
+                model[designKey]=cloneD(def?labelBindings(def,Project):Project[designKey]);
+            };
+            Codecs.project.on('parse',designParse);Codecs.project.on('compile',designCompile);
+            owned.push({delete(){Codecs.project.removeListener('parse',designParse);Codecs.project.removeListener('compile',designCompile);}});
+            function dialogD(title,form,accept,update){
+                const project=Project;
+                let dialog;
+                designDialog=dialog=new Dialog({id:'lf_scene_design_form',title,form,width:480,onFormChange(values){
+                    if(!disposed&&Project===project&&dialog)update?.(dialog,values);
+                },onConfirm(values){
+                    if(disposed||Project!==project)return;
+                    try{return accept(values);}catch(e){Blockbench.showQuickMessage(e.message,3000);return false;}
+                }});
+                designDialog.show();
+            }
+            const typesD={checkbox:trD('Checkbox','Casilla'),slider:trD('Slider','Deslizador'),number:trD('Number','Número'),select:trD('Dropdown','Lista'),texture:trD('Texture','Textura'),color:trD('Color','Color'),text:trD('Text','Texto'),pose:trD('Pose','Pose')};
+            const designSnapValues=(value,min,max,step)=>Array.isArray(value)?[...new Set(value.filter(n=>
+                Number.isFinite(n)&&n>=min&&n<=max&&Math.abs((n-min)/step-Math.round((n-min)/step))<1e-6
+            ))].sort((a,b)=>a-b).slice(0,12):[];
+            const designSnapIcon=/^(?:(?:fas|far|fab)\.fa-[a-z0-9-]+|(?:lightflow:)?[a-z][a-z0-9_-]{0,60})$/i;
+            function designSnapCaption(point){
+                if(typeof point==='number')return {value:point};
+                if(!point||!Number.isFinite(point.value))return null;
+                if(typeof point.icon==='string'&&designSnapIcon.test(point.icon))return {value:point.value,icon:point.icon};
+                return {value:point.value,label:typeof point.label==='string'?point.label.slice(0,40):''};
+            }
+            function parseDesignSnapPoint(entry){
+                const split=entry.indexOf('=');
+                const raw=(split<0?entry:entry.slice(0,split)).trim();
+                const caption=split<0?'':entry.slice(split+1).trim();
+                const value=/^[+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+)$/.test(raw)?Number(raw.replace(',','.')):NaN;
+                if(!caption)return {value};
+                if(caption.startsWith('icon:')){
+                    const icon=caption.slice(5).trim();
+                    if(!designSnapIcon.test(icon))throw Error(trD('Use an icon name, for example icon:star.','Usa el nombre del icono, por ejemplo icon:star.'));
+                    return {value,icon};
+                }
+                return {value,label:caption.slice(0,40)};
+            }
+            function editProperty(def,index,onSave,preferredSection){
+                const p=def.properties[index]||{},numeric=f=>f.type==='slider';
+                const initialNumber=p.type==='slider'||p.type==='number'?String(p.value??''):'';
+                const layout=core.sceneControlSections(def),unsectioned='__lf_none__';
+                const sectionOptions=Object.fromEntries([[unsectioned,trD('No section','Sin sección')],...layout.sections.filter(section=>section.id).map(section=>[section.id,section.name])]);
+                dialogD(p.name||trD('New property','Nueva propiedad'),{
+                    name:{label:trD('Label','Etiqueta'),value:p.name||''},
+                    id:{label:'v.',value:p.id||'',placeholder:core.suggestSceneControlId(p.name,def.properties),condition:()=>!p.id},
+                    type:{label:trD('Control','Control'),type:'select',options:typesD,value:p.type||'checkbox'},
+                    section:{label:trD('Section','Sección'),type:'select',options:sectionOptions,value:preferredSection||layout.byControl.get(p.id)||unsectioned},
+                    options:{label:trD('Options (comma)','Opciones (coma)'),value:p.options?.join(', ')||'',condition:f=>f.type==='select'},
+                    min:{label:'Min',type:'number',value:p.min??0,condition:numeric},
+                    max:{label:'Max',type:'number',value:p.max??1,condition:numeric},
+                    step:{label:trD('Step','Paso'),type:'number',value:p.step??0.01,condition:numeric},
+                    snap_points:{label:trD('Snap points','Puntos de ajuste'),type:'textarea',value:(Array.isArray(p.snap_points)?p.snap_points:[]).map(designSnapCaption).filter(Boolean).map(m=>
+                        m.icon?m.value+' = icon:'+m.icon:m.label?m.value+' = '+m.label:String(m.value)).join('\n'),
+                        placeholder:'-90\n0 = '+trD('Center','Centro')+'\n45 = icon:star',condition:numeric,
+                        description:trD('One per line or separated by semicolons: value, value = text, or value = icon:star.','Uno por línea o separado con punto y coma: valor, valor = texto o valor = icon:star.')},
+                    initialNumber:{label:trD('Default','Valor inicial'),value:initialNumber,placeholder:trD('Optional','Opcional'),condition:f=>numeric(f)||f.type==='number'},
+                    initialText:{label:trD('Default','Valor inicial'),type:'textarea',value:p.type==='text'?String(p.value??''):'',condition:f=>f.type==='text'},
+                    initialChecked:{label:trD('On by default','Activado al inicio'),type:'checkbox',value:p.type==='checkbox'&&!!p.value,condition:f=>f.type==='checkbox'},
+                    show:{label:trD('Show when','Mostrar si'),value:p.show||'',placeholder:'v.enabled'},
+                    enabled:{label:trD('Enable when','Habilitar si'),value:p.enabled||'',placeholder:'!v.shield'},
+                    hint:{label:trD('Hint','Ayuda'),value:p.hint||''}
+                },v=>{
+                    const id=p.id||String(v.id??'').trim()||core.suggestSceneControlId(v.name,def.properties);
+                    if(!v.name.trim()||!/^([a-zA-Z_]\w*)$/.test(id)||Object.hasOwn(Object.prototype,id)||def.properties.some((x,i)=>i!==index&&x.id===id))throw Error(trD('Choose a unique ID','Elige un ID único'));
+                    const options=v.options.split(',').map(s=>s.trim()).filter(Boolean);
+                    if(v.type==='select'&&!options.length||v.type==='slider'&&(!(v.min<v.max)||!(v.step>0)))throw Error(trD('Check options or range','Revisa opciones o rango'));
+                    for(const expr of [v.show,v.enabled])if(expr)verifyExpression({...def,properties:[...def.properties,{id}]},expr);
+                    let value=p.type===v.type?p.value:({slider:v.min,number:0,checkbox:false,select:options[0],color:'#ffffff'})[v.type]??'';
+                    if(v.type==='checkbox')value=!!v.initialChecked;
+                    if(v.type==='text')value=core.normalizeSceneControlValue({type:'text'},v.initialText);
+                    if(v.type==='select'&&!options.includes(value))value=options[0];
+                    if(numeric(v)||v.type==='number'){
+                        const raw=String(v.initialNumber??'').trim().replace(',','.');
+                        value=raw?Number(raw):(numeric(v)?v.min:0);
+                        if((raw&&!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(raw))||!Number.isFinite(value))throw Error(trD('Enter a valid default value.','Introduce un valor inicial válido.'));
+                        if(numeric(v)&&(value<v.min||value>v.max))throw Error(trD('The default must be within the slider range.','El valor inicial debe estar dentro del rango.'));
+                    }
+                    const {snap_points:raw,section,initialNumber:_number,initialText:_text,initialChecked:_checked,...settings}=v;
+                    const entries=v.type==='slider'?String(raw??'').split(/[;\n]/).map(x=>x.trim()).filter(Boolean):[];
+                    const captions=new Map(entries.map(parseDesignSnapPoint).map(mark=>[mark.value,mark]));
+                    const points=[...captions.keys()];
+                    const values=designSnapValues(points,v.min,v.max,v.step);
+                    if(points.length!==values.length)throw Error(trD('Use up to 12 snap points within the range and step.','Usa hasta 12 puntos dentro del rango y el paso.'));
+                    const snap_points=values.map(point=>{const mark=captions.get(point);return mark.label||mark.icon?mark:point;});
+                    const destination=layout.sections.find(item=>item.id===section);
+                    // Materialize legacy sections on an explicit edit, never while reading.
+                    if(destination?.id&&!def.control_sections?.some?.(item=>item.id===destination.id))
+                        def.control_sections=layout.sections.filter(item=>item.id);
+                    def.properties[index]=core.setSceneControlSection({...settings,id,options,value,...(snap_points.length?{snap_points}:{})},destination);
+                    if(!p.id)designControlFolders.get(Project)?.delete(destination?.id||'');
+                    onSave?.(id);saveDesign(def);
+                },(dialog,values)=>{
+                    if(p.id)return;
+                    const input=dialog.form?.form_data?.id?.input||dialog.object?.querySelector('input[id="id"]');
+                    if(input)input.placeholder=core.suggestSceneControlId(values.name,def.properties);
+                });
+            }
+            const channelsD={visible:trD('Visibility','Visibilidad'),texture:trD('Texture','Textura'),text:trD('Scene text','Texto de escena'),color:trD('Tint','Tinte'),uniform:trD('Material uniform','Uniform de material'),pose:'Pose'};
+            for(const [key,name] of [['rotation',trD('Rotation','Rotación')],['position',trD('Position','Posición')],['scale',trD('Scale','Escala')]])
+                for(const axis of 'xyz')channelsD[key+'_'+axis]=name+' '+axis.toUpperCase();
+            const previewValues=(def,values)=>core.sceneValues(def,values,0,{},id=>!!bindingNode(id),undefined,sourceTextureCatalog(Project));
+            const nodeName=(id,remembered)=>bindingNode(id)?.name||designBindingNames.get(Project)?.get(id)||remembered||
+                (core.unassignedBindingTarget(id)?trD('Unassigned binding','Vínculo sin asignar'):trD('Unknown object','Objeto desconocido'));
+            function bindingObjectIcon(target){
+                const node=bindingNode(target), shared=window.LightManagerUI?.createOutlinerNodeIcon;
+                if(shared)return shared(node);
+                const id=typeof node?.icon==='string'?node.icon.replace('fa ','').replace(/ /g,'.'):node?'deployed_code':'link_off';
+                const icon=Blockbench.getIconNode(id),palette=globalThis.markerColors;
+                if(typeof settings!=='undefined'&&settings.outliner_colors?.value&&node?.color>=0&&palette?.length)
+                    icon.style.color=palette[node.color%palette.length]?.pastel||'';
+                icon.setAttribute('aria-hidden','true');return icon;
+            }
+            function verifyExpression(def,expr,axis=false,catalog){
+                const compiled=core.sceneExpression(expr);
+                if(compiled.usesTexture&&!catalog)throw Error(trD('texture() is only available on Texture bindings.','texture() solo se puede usar en vínculos de Textura.'));
+                if(catalog)for(const name of compiled.textureReferences)catalog.resolve(name);
+                const symbols=expr.replace(/'[^']*'|"[^"]*"/g,'').match(/\b(?:v|q|this|pose)\.\w+/g)||[];
+                for(const name of symbols){
+                    if(name==='q.time'||name.startsWith('v.')&&def.properties.some(p=>p.id===name.slice(2)))continue;
+                    if(axis&&/^(this|pose)\.(position|scale|rotation)_[xyz]$/.test(name))continue;
+                    throw Error(trD('Unknown symbol: ','S\u00edmbolo no declarado: ')+name);
+                }
+            }
+            function createControlFromBindings(draft){
+                const project=Project;
+                if(draft)designBindingDrafts.set(project,draft);
+                designTab=0;designQuery='';renderDesigner();
+                const definition=readDesign();
+                editProperty(definition,definition.properties.length,id=>{
+                    if(draft&&!draft.values.variable)draft.values.variable=id;
+                });
+            }
+            function editBinding(def,index,preferred,targetId,draft,folderTarget=draft?.folderTarget){
+                if(designTab!==1){designTab=1;designQuery='';renderDesigner();}
+                const panel=designPanel?.inside_vue?.$el;
+                const body=panel?.querySelector('.lfd-body');
+                if(!body)return;
+                const b=def.bindings[index];
+                const footer=folderTarget?[...body.querySelectorAll('details[data-binding-target]')]
+                    .find(section=>section.dataset.bindingTarget===folderTarget)?.querySelector(':scope > .lfd-binding-folder-add'):null;
+                const row=b?body.querySelector('[data-binding-index="'+index+'"]'):footer;
+                const folder=row?.closest('details');
+                const fixedTarget=b?.target||folderTarget||draft?.fixedTarget;
+                const trigger=footer||row?.firstElementChild;
+                // Read the button position before removing the previous editor above it.
+                const footerTop=footer?.getBoundingClientRect().top;
+                if(row?.nextElementSibling?.dataset.editBinding===String(index)){
+                    closeBindingEditor?.(true);return;
+                }
+                if(suspendBindingEditor)suspendBindingEditor();else closeBindingEditor?.();
+                const project=Project, view=bindingView(project);
+                const pendingKey=b?b.target+'|'+b.channel:null;
+                const saved=pendingKey?suspendedBindingDrafts.get(project)?.get(pendingKey):null;
+                if(saved){
+                    suspendedBindingDrafts.get(project).delete(pendingKey);
+                    if(!draft&&saved.original.expr===b.expr)draft=saved;
+                }
+                const host=row?document.createElement('section'):body.querySelector('.lfd-binding-new');
+                if(!host)return;
+                const anchorTop=footerTop??row?.getBoundingClientRect().top;
+                if(row){
+                    host.className='lfd-binding-draft lfd-binding-inline';host.dataset.editBinding=index;
+                    activeBindingFolder=folder.dataset.bindingTarget;
+                    view.open.add(activeBindingFolder);folder.open=true;row.after(host);
+                    focusBindingTarget(activeBindingFolder);
+                    trigger.setAttribute('aria-expanded','true');
+                }
+                const ui=window.LightManagerUI;
+                const menuStyle={text_only_menu:true,menu_class:ui?.menus?.className};
+                const enumD=options=>ui?.formDesign?.enum({...menuStyle,...options})||
+                    {type:'select',...options,options:Object.fromEntries(Object.entries(options.options).map(([key,v])=>[key,v?.name||v]))};
+                const targets=[],seen=new Set(),eligible=new Set(fixedTarget?[]:[...Group.all,...Outliner.elements]);
+                const visit=node=>{
+                    if(!node||seen.has(node))return;
+                    seen.add(node);if(eligible.has(node))targets.push(node);
+                    for(const child of node.children||[])visit(child);
+                };
+                if(!fixedTarget)for(const node of Outliner.root||[])visit(node);
+                for(const node of eligible)visit(node);
+                const names=new Map();
+                for(const node of targets)names.set(node.name,(names.get(node.name)||0)+1);
+                const choices={'':{name:trD('Choose an object…','Elige un objeto…'),condition:()=>false}};
+                for(const node of targets){
+                    const path=[];
+                    for(let parent=node.parent;parent instanceof Group;parent=parent.parent)path.unshift(parent.name);
+                    const group=node instanceof Group;
+                    const type=group?trD('Group','Grupo'):trD('Element','Elemento');
+                    const detail=[...path,type].join(' / ');
+                    const name=names.get(node.name)>1?node.name+' · '+detail:node.name;
+                    choices[node.uuid]={name,description:detail,icon:group?'folder':'deployed_code'};
+                }
+                const selectedIds=()=>((Group.multi_selected||[]).length?Group.multi_selected:Outliner.selected).map(g=>g.uuid).filter(id=>Object.hasOwn(choices,id));
+                let ids=draft?.ids||selectedIds();
+                if(!fixedTarget&&!targets.length)return Blockbench.showQuickMessage(trD('Add a group first','A\u00f1ade un grupo primero'));
+                choices.selection={name:trD('Outliner selection','Selección del Outliner'),icon:'my_location',condition:()=>ids.length>1};
+                const suggested={checkbox:'visible',texture:'texture',text:'text',color:'color',pose:'pose'};
+                const kind=b?.channel.startsWith('uniform.')?'uniform':b?.channel||suggested[def.properties.find(p=>p.id===preferred)?.type]||'';
+                const uniform=kind==='uniform'?b?.channel.slice(8):'';
+                const variables=Object.fromEntries(def.properties.map(p=>[p.id,p.name]));
+                const direct=def.properties.find(p=>b?.expr==='v.'+p.id);
+                const custom=':expression',declare=':declare';
+                const label=b?(channelsD[kind]||kind)+' / '+nodeName(b.target,b.targetLabel):trD('New binding','Nuevo v\u00ednculo');
+                let form;
+                const codeD=window.LightManagerUI?.formDesign?.code || (options=>({type:'textarea',...options}));
+                const defaults={visible:'checkbox',texture:'texture',text:'text',color:'color',pose:'pose'};
+                const controlTypes=['checkbox','number','text','texture','color','pose'];
+                const controlNames=Object.fromEntries(controlTypes.map(id=>[id,typesD[id]]));
+                const expandedTargets=new Set();let targetTreeOpened=false;
+                const formConfig={
+                    ...(!fixedTarget?{target:enumD({label:trD('Object','Objeto'),options:choices,value:targetId||(ids.length>1?'selection':ids[0])||'',
+                        open_picker:ui?.openOutlinerPicker&&( (anchor,selected,choose,onClose)=>ui.openOutlinerPicker(anchor,{
+                            label:trD('Choose scene object','Elegir objeto de escena'),placeholder:trD('Find an object…','Buscar objeto…'),
+                            nodes:targets,selected,expanded:expandedTargets,initialized:targetTreeOpened,filter:node=>eligible.has(node),
+                            onInitialize:()=>{targetTreeOpened=true;},choose,onClose,
+                            extra:ids.length>1?{label:trD('Use Outliner selection','Usar selección del Outliner'),value:'selection'}:null
+                        }))})}:{}),
+                    kind:enumD({label:trD('What changes','Qué cambia'),options:{'':trD('Choose a property…','Elige una propiedad…'),...channelsD},value:kind}),
+                    uniform:{label:'Uniform',value:uniform||'',condition:f=>f.kind==='uniform'},
+                    variable:enumD({label:trD('Driven by','Lo controla'),options:{'':trD('Choose a control…','Elige un control…'),...variables,[declare]:trD('New control…','Nuevo control…'),[custom]:trD('Expression\u2026','Expresi\u00f3n\u2026')},value:b?(direct?.id||custom):preferred||''}),
+                    controlName:{label:trD('Control name','Nombre del control'),value:'',condition:f=>f.variable===declare},
+                    controlType:enumD({label:trD('Control type','Tipo de control'),options:controlNames,value:defaults[kind]||'number',condition:f=>f.variable===declare}),
+                    expr:codeD({label:trD('MoLang expression','Expresión MoLang'),language:'molang',compact:true,value:b?.expr||'',height:72,
+                        placeholder:'v.show_item && !v.shield',condition:f=>f.variable===custom,
+                        valid_status:'',autocompletePortal:true,expandHorizontally:true,
+                        autocomplete:(text,position)=>{
+                            const channel=form?.form_data.kind.getValue()||kind;
+                            const catalog=channel==='texture'?sourceTextureCatalog(Project):null;
+                            const result=core.sceneExpressionSuggestions(def,text,position,/^(rotation|position|scale)_/.test(channel),catalog);
+                            if(!catalog||!result.some(entry=>entry.textureId))return result;
+                            const byId=new Map(catalog.entries.map(entry=>[entry.id,entry.texture]));
+                            return result.map(entry=>({...entry,thumbnail:byId.get(entry.textureId)?.img?.src}));
+                        },
+                        validate:expr=>{
+                            if(!expr.trim())return trD('Enter an expression.','Escribe una expresión.');
+                            const channel=form?.form_data.kind.getValue()||kind;
+                            verifyExpression(def,expr,/^(rotation|position|scale)_/.test(channel),channel==='texture'?sourceTextureCatalog(Project):null);
+                        }})
+                };
+                if(draft)for(const [key,value] of Object.entries(draft.values)){
+                    if(Object.hasOwn(formConfig,key))formConfig[key].value=value;
+                }
+                const commit=v=>{
+                    const target=fixedTarget||v.target;
+                    if(!target||!v.kind||!v.variable)throw Error(fixedTarget?
+                        trD('Choose a property and a control first.','Primero elige una propiedad y un control.'):
+                        trD('Choose an object, a property and a control first.','Primero elige un objeto, una propiedad y un control.'));
+                    let control;
+                    if(v.variable===declare){
+                        const name=v.controlName.trim(),base=name.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]+/g,'_').replace(/^_+|_+$/g,'');
+                        if(!base||!controlTypes.includes(v.controlType))throw Error(trD('Enter a control name and type.','Elige un nombre y tipo de control.'));
+                        const stem=/^[a-z_]/.test(base)?base:'control_'+base;
+                        let id=stem,n=2;
+                        while(Object.hasOwn(Object.prototype,id)||Object.hasOwn(variables,id))id=stem+'_'+n++;
+                        const value=v.controlType==='number'?(v.kind.startsWith('scale_')?1:0):v.controlType==='checkbox'?true:v.controlType==='color'?'#ffffff':'';
+                        control={id,name,type:v.controlType,value};
+                    }
+                    const expr=v.variable===custom?v.expr.trim():'v.'+(control?.id||v.variable);
+                    if(!expr)throw Error(trD('Enter an expression.','Escribe una expresión.'));
+                    const next=cloneD(def);
+                    if(control)next.properties.push(control);
+                    verifyExpression(next,expr,/^(rotation|position|scale)_/.test(v.kind),v.kind==='texture'?sourceTextureCatalog(Project):null);
+                    if(v.kind==='uniform'&&!/^[a-zA-Z_]\w*$/.test(v.uniform))throw Error('Uniform');
+                    const channel=v.kind==='uniform'?'uniform.'+v.uniform:v.kind;
+                    const targets=!fixedTarget&&target==='selection'?ids:[target];
+                    if(!targets.length||(!fixedTarget&&targets.some(id=>!bindingNode(id))))throw Error(trD('Select an existing object.','Selecciona un objeto que exista.'));
+                    if(targets.some(target=>def.bindings.some((x,i)=>i!==index&&x.target===target&&x.channel===channel)))throw Error(trD('Channel already bound','Canal ya vinculado'));
+                    next.bindings.splice(index,b?1:0,...targets.map(target=>({...(b||{}),target,channel,expr})));
+                    saveDesign(next);
+                };
+                host.hidden=false;
+                if(!b&&!footer)elD(host,'strong','lf-subsection-title',label);
+                if(!fixedTarget){
+                    const selection=elD(host,'div','lfd-actions lfd-target-actions');
+                    const useTargets=next=>{
+                        if(!next.length)return feedback(trD('Select an object in the Outliner first.','Selecciona primero un objeto en el Outliner.'));
+                        ids=next;
+                        form.form_data.target.setValue(ids.length===1?ids[0]:'selection');form.update();
+                        feedback(ids.map(nodeName).join(', '));
+                    };
+                    const pick=buttonD(selection,'my_location',trD('Use Outliner selection','Tomar selección'),()=>useTargets(selectedIds()));
+                    selection.dataset.bindingDrop='target';
+                    selection.applyBindingDrop=node=>{if(Object.hasOwn(choices,node.uuid))useTargets([node.uuid]);};
+                    pick.title=trD('Select in the Outliner, then click here','Selecciona en el Outliner y pulsa aquí');
+                }
+                form=new InputForm((window.LightManagerUI?.prepareForm||(x=>x))(formConfig));
+                form.node.style.setProperty('padding','0','important');host.append(form.node);
+                form.form_data.expr.bar?.removeAttribute('title');
+                const utilities=row?elD(host,'div','lfd-actions lfd-binding-utilities'):host;
+                buttonD(utilities,'add',trD('New control','Nuevo control'),()=>{
+                    createControlFromBindings({index,folderTarget,fixedTarget,original:b,ids:[...ids],values:form.getResult()});
+                }).classList.add('lfd-binding-control');
+                const texturePicker=buttonD(utilities,'texture',trD('Insert texture','Insertar textura'),()=>{
+                    const field=form.form_data.expr,catalog=sourceTextureCatalog(Project);
+                    const selection=field.codeSelection?.()||{start:field.input.selectionStart,end:field.input.selectionEnd};
+                    const source=field.getValue(),argument=selection.start===selection.end?core.sceneTextureArgument(source,selection.start):null;
+                    const insert=entry=>{
+                        if(!field.input?.isConnected||source!==field.getValue())return;
+                        const range=argument?{start:selection.start-argument.overlap,end:selection.end}:selection;
+                        const snippet=argument?argument.insert(entry.id):entry?'texture('+JSON.stringify(entry.id)+')':"''";
+                        if(field.replaceCodeSelection)field.replaceCodeSelection(range,snippet);
+                        else{field.setValue(source.slice(0,range.start)+snippet+source.slice(range.end));field.change();}
+                    };
+                    const rows=catalog.entries.map((entry,index)=>({
+                        id:'lfd_binding_texture_'+index,name:entry.name+(entry.duplicate?' · '+entry.id.slice(0,10):''),
+                        description:entry.id,icon:designTextureThumbnail(entry.texture)||'texture',click:()=>insert(entry)
+                    }));
+                    // Keep the original-texture shortcut outside argument completion.
+                    if(!argument)rows.unshift({id:'lfd_binding_texture_original',name:trD('Use original','Usar original'),icon:'restart_alt',click:()=>insert(null)});
+                    if(!rows.length)return;
+                    const ids=rows.filter(row=>row.id!=='lfd_binding_texture_original').map(row=>row.id);
+                    showDesignMenu(texturePicker,rows,ids.length>8,{dark:true,scrollItems:ids.length>8?ids:[],placeholder:trD('Find a texture','Buscar textura')});
+                });
+                texturePicker.classList.add('lfd-binding-texture-picker');
+                const syncTexturePicker=result=>{texturePicker.hidden=result.kind!=='texture'||result.variable!==custom;};
+                syncTexturePicker(form.getResult());
+                const foot=elD(host,'div','lfd-actions lfd-binding-footer');
+                if(b){
+                    buttonD(foot,'delete_outline',trD('Remove binding','Eliminar vínculo'),()=>{
+                        if(Project!==project)return;
+                        const next=readDesign(),current=next.bindings.findIndex(x=>x.target===b.target&&x.channel===b.channel);
+                        if(current<0)return;
+                        next.bindings.splice(current,1);
+                        saveDesign(next);
+                        const panel=designPanel?.inside_vue?.$el;
+                        const heading=[...panel?.querySelectorAll('details[data-binding-target]')||[]]
+                            .find(node=>!node.hidden&&node.dataset.bindingTarget===b.target)?.firstElementChild;
+                        (heading||panel?.querySelector('.lfd-add-binding'))?.focus({preventScroll:true});
+                    },true).classList.add('lfd-binding-delete');
+                }
+                const cancel=buttonD(foot,'close',trD('Cancel','Cancelar'),()=>{closeBindingEditor?.(true);});
+                cancel.classList.add('lfd-binding-cancel');
+                buttonD(foot,'link',b?trD('Save','Guardar'):trD('Connect','Vincular'),()=>{
+                    if(Project!==project)return;
+                    try{commit(form.getResult());revealBindingRow(index,anchorTop);}catch(e){feedback(e.message,true);}
+                }).classList.add('lfd-create');
+                const status=elD(host,'p','lfd-binding-status');status.setAttribute('role','status');
+                const feedback=(text,error=false)=>{status.textContent=text;status.classList.toggle('lfd-error',error);status.hidden=!text;};
+                feedback(ids.length>1&&form.getResult().target==='selection'?ids.map(nodeName).join(', '):'');
+                let prior=form.getResult().kind;
+                form.on('change',({result})=>{
+                    syncTexturePicker(result);
+                    if(result.kind!==prior){
+                        prior=result.kind;
+                        form.form_data.controlType.setValue(defaults[prior]||'number');
+                        form.form_data.expr.validate?.();
+                    }
+                    feedback(result.target==='selection'?ids.map(nodeName).join(', '):'');
+                });
+                host.onkeydown=event=>{if(event.key==='Escape'&&!event.defaultPrevented&&!designerMenu){event.stopPropagation();cancel.click();}};
+                let stopReveal;
+                suspendBindingEditor=()=>{
+                    if(pendingKey){
+                        const drafts=suspendedBindingDrafts.get(project)||new Map();
+                        suspendedBindingDrafts.set(project,drafts);
+                        drafts.set(pendingKey,{original:b,ids:[...ids],values:form.getResult()});
+                    }
+                    closeBindingEditor?.();
+                };
+                closeBindingEditor=(restore=false)=>{
+                    closeBindingEditor=null;suspendBindingEditor=null;activeBindingFolder=null;stopReveal?.();body.style.removeProperty('--lfd-binding-tail');form.delete();
+                    if(row){
+                        host.remove();trigger.setAttribute('aria-expanded','false');
+                        if(restore){if(footer)restoreBindingAnchor(body,footer,anchorTop);else revealBindingRow(index,anchorTop);}
+                    }else{
+                        host.replaceChildren();host.hidden=true;host.onkeydown=null;
+                    }
+                };
+                if(!row)host.scrollIntoView({block:'nearest'});
+                else {
+                    if(footer)restoreBindingAnchor(body,footer,footerTop,true,false);
+                    let frame,stopScroll;
+                    Vue.nextTick(()=>{
+                        if(host.isConnected)frame=requestAnimationFrame(()=>{
+                            if(host.isConnected)stopScroll=showInlineBindingEditor(body,row,host,!!footer);
+                        });
+                    });
+                    stopReveal=()=>{if(frame)cancelAnimationFrame(frame);stopScroll?.();};
+                }
+            }
+            function showInlineBindingEditor(body,row,editor,fromFooter=false){
+                const view=body.getBoundingClientRect(),anchor=row.getBoundingClientRect(),draft=editor.getBoundingClientRect();
+                const folder=row.closest('details')?.getBoundingClientRect()||anchor;
+                // Prefer the folder heading immediately below search. In long folders, advance only
+                // as far as needed to reveal the draft, without scrolling its own row out of sight.
+                const folderOffset=folder.top-view.top-5, rowOffset=anchor.top-view.top-5;
+                const fit=draft.bottom-view.bottom+8;
+                const distance=Math.min(rowOffset,Math.max(fromFooter?0:folderOffset,fit));
+                const from=body.scrollTop,to=Math.max(0,from+distance);
+                reserveBindingScroll(body,to);
+                if(Math.abs(to-from)<1)return;
+                if(window.matchMedia('(prefers-reduced-motion: reduce)').matches){
+                    body.scrollTop=to;return;
+                }
+                const started=performance.now();
+                let frame;
+                const stop=()=>{
+                    if(frame)cancelAnimationFrame(frame);
+                    body.removeEventListener('wheel',stop);
+                    body.removeEventListener('pointerdown',stop);
+                };
+                const move=now=>{
+                    if(!editor.isConnected)return stop();
+                    const t=Math.min(1,(now-started)/145);
+                    body.scrollTop=from+(to-from)*(1-(1-t)**3);
+                    if(t<1)frame=requestAnimationFrame(move);else stop();
+                };
+                body.addEventListener('wheel',stop,{passive:true});
+                body.addEventListener('pointerdown',stop);
+                frame=requestAnimationFrame(move);
+                return stop;
+            }
+            function revealBindingRow(index,anchorTop){
+                if(!Number.isFinite(anchorTop))return;
+                const body=designPanel?.inside_vue?.$el?.querySelector('.lfd-body');
+                const row=body?.querySelector('[data-binding-index="'+index+'"]');
+                if(!row||row.hidden||row.closest('details')?.hidden)return;
+                row.closest('details').open=true;
+                restoreBindingAnchor(body,row,anchorTop);
+            }
+            function reserveBindingScroll(body,to){
+                const extra=Math.max(0,Math.ceil(to-(body.scrollHeight-body.clientHeight)));
+                if(extra){
+                    const tail=parseFloat(body.style.getPropertyValue('--lfd-binding-tail'))||0;
+                    body.style.setProperty('--lfd-binding-tail',(tail+extra)+'px');
+                }
+            }
+            function restoreBindingAnchor(body,row,anchorTop,reserve=false,focus=true){
+                if(!row.isConnected||!Number.isFinite(anchorTop))return;
+                const bounds=body.getBoundingClientRect();
+                const destination=Math.max(bounds.top+6,Math.min(bounds.bottom-row.offsetHeight-5,anchorTop));
+                const to=Math.max(0,body.scrollTop+row.getBoundingClientRect().top-destination);
+                if(reserve)reserveBindingScroll(body,to);
+                body.scrollTop=to;
+                if(focus)(row.matches('button')?row:row.firstElementChild)?.focus({preventScroll:true});
+            }
+            function textureChoices(model,receiver){
+                const items=[['',trD('Original','Original')]];
+                for(const [i,t] of (model.textures||[]).entries())items.push([sourceTextureId(t,i),t.name||String(i)]);
+                if(receiver)for(const t of Project.textures||[])items.push(['project:'+t.uuid,'↗ '+t.name]);
+                return items;
+            }
+            function importDesignTexture(root,p){
+                const receiver=Project;
+                Blockbench.import({resource_id:'texture',type:trD('Texture','Textura'),readtype:'image',extensions:Texture.getAllExtensions()},files=>{
+                    const f=files?.[0];
+                    if(disposed||!f||receiver!==Project||root._lightflowProject!==receiver||!Project.elements.includes(root))return;
+                    const existing=Project.textures.find(t=>t.path&&t.path===f.path);
+                    const added=[],data=instanceData(root);
+                    Undo.initEdit({elements:[root],textures:added});
+                    try{
+                        const texture=existing||new Texture({name:f.name}).fromFile(f).add(false,true);
+                        if(!existing)added.push(texture);
+                        root.extend({scene_parameters:JSON.stringify({...data,values:{...data.values,[p.id]:'project:'+texture.uuid}})});
+                    }catch(e){Undo.cancelEdit();Blockbench.showQuickMessage(e.message);return;}
+                    Undo.finishEdit(designTitle);
+                    updateAnimatedTree(root);syncPanel();
+                });
+            }
+            let designerMenu, expandedControls, folderBindingPicker;
+            function showDesignMenu(anchor,items,filter=false,style={}){
+                designerMenu?.hide();
+                const project=Project,ui=window.LightManagerUI,section=style.scrollItems?.length&&ui?.SectionedMenu;
+                const search=filter&&!section&&ui?.searchMenu;
+                const create=style.dark&&ui?.menus?.create||((...args)=>new Menu(...args));
+                const menu=create('lf_scene_design_choices',items,{searchable:filter&&!search&&!section,onClose(){
+                    if(style.trackExpanded)anchor.setAttribute('aria-expanded','false');
+                    if(designerMenu===menu)designerMenu=null;
+                }});
+                const guard=rows=>{for(const item of rows){
+                    if(!item||typeof item!=='object')continue;
+                    if(Array.isArray(item.children))guard(item.children);
+                    if(typeof item.click!=='function')continue;
+                    const action=item.click;
+                    item.click=function(...args){if(!disposed&&project===Project&&anchor.isConnected)return action.apply(this,args);};
+                }};
+                guard(items);
+                designerMenu=menu;menu.node.classList.add('lf-links-choice-menu');
+                if(!filter)menu.node.classList.add('lfd-compact-menu');
+                if(filter)menu.node.style.width='min(284px, calc(100vw - 20px))';
+                if(style.keepFieldFocus)menu.node.addEventListener('mousedown',event=>event.preventDefault());
+                menu.open(style.position||anchor);
+                if(style.trackExpanded)anchor.setAttribute('aria-expanded',String(Menu.open===menu));
+                if(style.grid)ui?.GridMenu?.decorate(menu,{...style.grid,anchor});
+                if(section)section.decorate(menu,{anchor,scrollItems:style.scrollItems,height:268,search:filter,placeholder:style.placeholder});
+                else if(search)search(menu,Object.fromEntries(items.filter(x=>x.id).map(x=>[x.id,x])),anchor,{labeledSections:true,descriptions:true});
+                else if(items.some(item=>Array.isArray(item?.children)))ui?.menus?.fitSubmenus?.(menu,style.submenus);
+            }
+            function assignBindingFolder(from,to,{paste=false}={}){
+                if(!designMode?.selected||designTab!==1||Undo.current_save||(!paste&&from===to))return;
+                const node=to&&bindingNode(to);
+                if(to&&!node)return;
+                const definition=readDesign();
+                const clipboard=paste&&designBindingClipboard.get(Project);
+                if(paste&&!clipboard)return;
+                // Rebind preserves the whole folder; paste parks only the rows it would overwrite.
+                const result=core.changeSceneBindingFolder(definition.bindings,{
+                    from,to,label:from&&nodeName(from,definition.bindings.find(b=>b.target===from)?.targetLabel),
+                    destinationLabel:node?.name,copies:clipboard?.bindings
+                });
+                if(!result.count)return;
+                if(result.bindings.length>2048)return Blockbench.showQuickMessage(trD('Binding limit reached','Límite de vínculos alcanzado'));
+                suspendBindingEditor?.();
+                const focus=to||result.parked;
+                bindingView(Project).open.add(focus);
+                if(node)focusBindingTarget(to);
+                saveDesign({...definition,bindings:result.bindings});
+                if(to&&result.parked)Blockbench.showQuickMessage(trD('Previous bindings kept as unassigned','Los vínculos anteriores quedaron sin asignar'),2700);
+                const locate=()=>{
+                    const body=designPanel?.inside_vue?.$el?.querySelector('.lfd-body');
+                    return {body,folder:[...body?.querySelectorAll('details[data-binding-target]')||[]]
+                        .find(item=>item.dataset.bindingTarget===focus)};
+                };
+                let {body,folder}=locate();
+                if(folder?.hidden&&designQuery){
+                    designQuery='';renderDesigner();({body,folder}=locate());
+                }
+                if(folder&&!folder.hidden){
+                    const head=folder.firstElementChild,rect=head.getBoundingClientRect(),bounds=body.getBoundingClientRect();
+                    if(rect.top<bounds.top||rect.bottom>bounds.bottom)body.scrollTop+=rect.top-bounds.top-5;
+                    head.focus({preventScroll:true});
+                }
+            }
+            function copyBindingFolder(from){
+                const bindings=readDesign().bindings.filter(binding=>binding.target===from);
+                if(!bindings.length)return;
+                designBindingClipboard.set(Project,{target:from,bindings:cloneD(bindings)});
+                Blockbench.showQuickMessage(trD('Bindings copied','Vínculos copiados'));
+            }
+            function openBindingFolderPicker(from,anchor,{paste=false}={}){
+                const project=Project,picker=window.LightManagerUI?.openOutlinerPicker;
+                if(typeof picker!=='function')return Blockbench.showQuickMessage(trD('Drag a new object from the Outliner instead.','Arrastra otro objeto desde el Outliner.'));
+                folderBindingPicker?.close();
+                const eligible=new Set([...Group.all,...Outliner.elements]);
+                folderBindingPicker=picker(anchor,{
+                    appearance:'theme',label:paste?trD('Paste bindings to object','Pegar vínculos en un objeto'):trD('Move bindings to object','Mover vínculos a un objeto'),
+                    placeholder:trD('Find an object.','Buscar objeto.'),nodes:[...(Outliner.root||[]),...eligible],
+                    filter:node=>eligible.has(node),selected:from,
+                    choose:to=>{if(Project===project&&anchor.isConnected)assignBindingFolder(from,to,{paste});},
+                    onClose:()=>{folderBindingPicker=null;}
+                });
+            }
+            function removeBindingFolder(target){
+                const definition=readDesign(),bindings=definition.bindings.filter(binding=>binding.target!==target);
+                if(bindings.length===definition.bindings.length)return;
+                suspendBindingEditor?.();
+                saveDesign({...definition,bindings});
+                designPanel?.inside_vue?.$el?.querySelector('.lfd-add-binding')?.focus({preventScroll:true});
+            }
+            function designTextureThumbnail(texture,sourceUrl){
+                const url=texture?.img?.src||sourceUrl;
+                if(!url)return null;
+                const img=document.createElement('img');img.className='icon';
+                img.src=url;img.alt='';return img;
+            }
+            function textureField(field,input,p,model,state,value,change){
+                const receiver=model!==Project;
+                const textures=model.textures||[];
+                const thumb=(texture,source)=>designTextureThumbnail(texture,source&&texture&&getTextureSource(texture,state.result.path));
+                const active=value.startsWith('project:')?Project.textures.find(t=>'project:'+t.uuid===value):
+                    textures.find((t,i)=>sourceTextureId(t,i)===value);
+                const fallback=textures.find(t=>t.name===p.original);
+                const shown=active||(!value&&fallback);
+                const title=shown?.name||(value?trD('Missing texture','Falta textura'):trD('Original','Original'));
+                const pick=buttonD(field,'texture',title,()=>{
+                    const items=[{id:'default',name:trD('Use original','Usar original'),marked:!value,icon:'restart_alt',click:()=>change(p,'')}];
+                    const add=(list,source)=>{
+                        if(!list.length)return;
+                        items.push(new MenuSeparator(source?'source':'local',t(source?'linked_project_textures':'current_project_textures')));
+                        for(const [i,tex] of list.entries()){
+                            const id=source?sourceTextureId(tex,i):'project:'+tex.uuid;
+                            items.push({id,marked:value===id,name:tex.name||String(i),icon:thumb(tex,receiver&&source)||'texture',click:()=>change(p,id)});
+                        }
+                    };
+                    if(receiver)add(Project.textures||[],false);
+                    add(textures,true);
+                    const ids=items.slice(1).flatMap(item=>item instanceof MenuSeparator?[]:[item.id]);
+                    showDesignMenu(pick,items,ids.length>8,{dark:true,scrollItems:ids.length>8?ids:[],placeholder:trD('Find a texture','Buscar textura')});
+                });
+                input.hidden=true;input.tabIndex=-1;
+                field.insertBefore(pick,input);pick.className='lfd-swatch';pick.disabled=input.disabled;
+                const img=thumb(shown,receiver&&!value.startsWith('project:'));
+                if(img)pick.firstChild.replaceWith(img);
+                elD(pick,'i','fas fa-caret-down lf-menu-caret').setAttribute('aria-hidden','true');
+                pick.title=p.name+' · '+title;
+            }
+            function expandDesign(root){
+                if(expandedControls)expandedControls.close();
+                const project=Project,card=elD(document.body,'section','lfd-float lfd-ui');
+                card.setAttribute('role','dialog');card.setAttribute('aria-label',root.name);
+                const head=elD(card,'div','lfd-float-head');
+                elD(head,'i','material-icons','tune');elD(head,'strong','',root.name);
+                const close=()=>{
+                    disposeDesignNumbers(card);card.remove();expandedControls=null;
+                    document.removeEventListener('keydown',escape,true);
+                };
+                const escape=e=>{
+                    if(e.key==='Escape'&&!Dialog.open&&!Menu.open){e.stopPropagation();close();}
+                };
+                document.addEventListener('keydown',escape,true);
+                buttonD(head,'close',trD('Close','Cerrar'),close,true);
+                head.onpointerdown=e=>{
+                    if(e.target.closest('button'))return;
+                    const x=e.clientX-card.offsetLeft,y=e.clientY-card.offsetTop;
+                    head.setPointerCapture(e.pointerId);
+                    head.onpointermove=event=>{
+                        card.style.left=Math.max(0,Math.min(innerWidth-card.offsetWidth,event.clientX-x))+'px';
+                        card.style.top=Math.max(0,Math.min(innerHeight-42,event.clientY-y))+'px';card.style.right='auto';
+                    };
+                    head.onlostpointercapture=()=>{head.onpointermove=null;};
+                };
+                const body=elD(card,'div','lfd-float-body');
+                expandedControls={root,project,body,close};
+                renderReceiver(body,root);
+            }
+            function designSearch(bar,placeholder,handler){
+                if(window.LightManagerUI?.formDesign?.search&&typeof FormElement!=='undefined'&&FormElement.types?.panel_search){
+                    const form={form_data:{},updateValues:()=>{designQuery=field.getValue();handler();}};
+                    const field=new FormElement.types.panel_search('lf_designer_query',LightManagerUI.formDesign.search({
+                        query_only:true,compact_toolbar:true,value:designQuery,placeholder:'Search'
+                    }),form);
+                    form.form_data[field.id]=field;
+                    const mount=elD(bar,'div','lfd-search-mount');
+                    field.build(mount);field.setup();
+                    field.input.setAttribute('aria-label',placeholder);
+                    return field.input;
+                }
+                const wrap=elD(bar,'div','lfd-search');elD(wrap,'i','material-icons','search');
+                const search=elD(wrap,'input');search.type='search';search.placeholder=placeholder;search.value=designQuery;
+                search.oninput=()=>{designQuery=search.value;handler();};
+                return search;
+            }
+            function filterControls(host){
+                const q=designQuery.trim().toLowerCase();
+                for(const section of host.querySelectorAll('details')){
+                    let matches=0;
+                    for(const row of section.querySelectorAll('.lfd-row')){
+                        row.hidden=!(section.dataset.sectionLabel+' '+row.dataset.property+' '+row.querySelector('label').textContent).toLowerCase().includes(q);
+                        if(!row.hidden)matches++;
+                    }
+                    const namedEmpty=section.dataset.section!==''&&!section.querySelector('.lfd-row');
+                    section.hidden=matches===0&&!(namedEmpty&&section.dataset.sectionLabel.toLowerCase().includes(q));
+                    section.open=!!(q&&matches)||!designControlFolders.get(Project)?.has(section.dataset.section);
+                }
+            }
+            function editControlSection(def,section){
+                const layout=core.sceneControlSections(def),sections=layout.sections.filter(item=>item.id);
+                if(!section&&sections.length>=256)return;
+                dialogD(section?trD('Rename section','Renombrar sección'):trD('New section','Nueva sección'),{
+                    name:{label:trD('Name','Nombre'),value:section?.name||''}
+                },values=>{
+                    const name=String(values.name||'').trim();
+                    if(!name||name.length>48)throw Error(trD('Use a name between 1 and 48 characters.','Usa un nombre de 1 a 48 caracteres.'));
+                    if(sections.some(item=>item.id!==section?.id&&item.name.toLowerCase()===name.toLowerCase()))
+                        throw Error(trD('A section already uses that name.','Ya hay una sección con ese nombre.'));
+                    if(section){
+                        const edited=sections.find(item=>item.id===section.id);
+                        edited.name=name;
+                        for(const p of def.properties)if(layout.byControl.get(p.id)===edited.id)core.setSceneControlSection(p,edited);
+                    }else{
+                        sections.push(core.sceneControlSection('section_'+guid(),name));
+                    }
+                    def.control_sections=sections;
+                    designQuery='';
+                    saveDesign(def);
+                });
+            }
+            function controlSectionActions(head,section,def,layout){
+                if(!section.id)return;
+                const sections=layout.sections.filter(item=>item.id),index=sections.findIndex(item=>item.id===section.id);
+                const move=step=>{
+                    [sections[index],sections[index+step]]=[sections[index+step],sections[index]];
+                    def.control_sections=sections;saveDesign(def);
+                };
+                const owner=Project;
+                const setIcon=icon=>{
+                    if(disposed||Project!==owner||!head.isConnected)return;
+                    const next=core.normalizeSceneSectionIcon(icon);
+                    if(icon&&!next){
+                        Blockbench.showQuickMessage(trD('Use an icon name, for example star or lightflow:rendercraft.','Usa un nombre de icono, por ejemplo star o lightflow:rendercraft.'));
+                        return;
+                    }
+                    if(next===sections[index].icon)return;
+                    sections[index].icon=next;def.control_sections=sections;saveDesign(def);
+                };
+                const icons=[
+                    ['person',trD('Character','Personaje')],['accessibility_new',trD('Pose','Pose')],
+                    ['checkroom',trD('Clothing','Vestuario')],['back_hand',trD('Hand','Mano')],
+                    ['shield',trD('Shield','Escudo')],['inventory_2',trD('Items','Objetos')],
+                    ['handyman',trD('Tools','Herramientas')],['visibility',trD('Visibility','Visibilidad')],
+                    ['title',trD('Text','Texto')],['palette',trD('Color','Color')],
+                    ['lightbulb',trD('Light','Luz')],['movie',trD('Animation','Animación')],
+                    ['tune',trD('Controls','Controles')],['star',trD('Star','Estrella')]
+                ].map(([icon,label])=>({id:icon,icon,label}));
+                const more=buttonD(head,'more_horiz',trD('Section options: ','Opciones de sección: ')+section.name,event=>{
+                    event.preventDefault();event.stopPropagation();
+                    const grid=window.LightManagerUI?.GridMenu,iconEditors=new Map();
+                    const none={id:'lfd_section_icon_none',icon:'do_not_disturb_on',marked:!section.icon,
+                        name:grid?'\u00a0':trD('No icon','Sin icono'),description:trD('No icon','Sin icono'),click:()=>setIcon('')};
+                    const options=grid?grid.iconItems(iconEditors,{
+                        id:'lfd_section_icon',options:icons,value:section.icon,
+                        label:trD('Custom icon','Icono personalizado'),apply:setIcon
+                    }):icons.map(({id,icon,label})=>({id:'lfd_section_icon_'+id,icon,name:label,marked:icon===section.icon,click:()=>setIcon(icon)}));
+                    showDesignMenu(more,[
+                        {id:'lfd_section_add_control',icon:'add',name:trD('Add control here','Nuevo control aquí'),click:()=>editProperty(def,def.properties.length,undefined,section.id)},
+                        {id:'lfd_section_rename',icon:'edit',name:trD('Rename','Renombrar'),click:()=>editControlSection(def,section)},
+                        {id:'lfd_section_icon',icon:'interests',name:trD('Change icon…','Cambiar icono…'),children:grid?[...options.slice(0,-1),none,options.at(-1)]:[none,...options]},
+                        '_',
+                        ...index>0?[{id:'lfd_section_up',icon:'arrow_upward',name:trD('Move up','Subir'),click:()=>move(-1)}]:[],
+                        ...index<sections.length-1?[{id:'lfd_section_down',icon:'arrow_downward',name:trD('Move down','Bajar'),click:()=>move(1)}]:[],
+                        {id:'lfd_section_remove',icon:'folder_off',name:trD('Remove section (keep controls)','Quitar sección (conservar controles)'),click:()=>{
+                            for(const p of def.properties)if(layout.byControl.get(p.id)===section.id)core.setSceneControlSection(p,null);
+                            def.control_sections=sections.filter(item=>item.id!==section.id);saveDesign(def);
+                        }}
+                    ],false,{grid:grid?{
+                        itemSelector:'li[menu_item^="lfd_section_icon_"]',columns:5,maxColumns:5,cellSize:32,padding:5,refined:true,iconEditors
+                    }:null});
+                },true);
+                more.classList.add('lfd-section-more');
+            }
+            function propertyActions(row,p,def,layout){
+                const i=def.properties.indexOf(p),edit=()=>editProperty(def,i);
+                const sectionId=layout.byControl.get(p.id);
+                const siblings=def.properties.filter(item=>layout.byControl.get(item.id)===sectionId);
+                const siblingIndex=siblings.indexOf(p);
+                const move=step=>{const j=def.properties.indexOf(siblings[siblingIndex+step]);[def.properties[i],def.properties[j]]=[def.properties[j],def.properties[i]];saveDesign(def);};
+                const destinations=layout.sections.filter(item=>item.id&&item.id!==sectionId);
+                if(sectionId)destinations.push({id:'',name:trD('No section','Sin sección')});
+                const moveTo=section=>{
+                    def.control_sections=layout.sections.filter(item=>item.id);
+                    core.setSceneControlSection(p,section);
+                    designControlFolders.get(Project)?.delete(section.id);
+                    saveDesign(def);
+                };
+                const remove=()=>{
+                    const used=new RegExp('\\bv\\.'+p.id+'\\b');
+                    if(def.bindings.some(b=>used.test(b.expr))||def.properties.some(other=>other!==p&&(used.test(other.show)||used.test(other.enabled))))
+                        return Blockbench.showQuickMessage(trD('Still in use · ','Aún en uso · ')+'v.'+p.id);
+                    def.properties.splice(i,1);saveDesign(def);
+                };
+                const menu=()=>showDesignMenu(more,[
+                    {icon:'edit',name:trD('Edit','Editar')+' · v.'+p.id,click:edit},
+                    {icon:'link',name:trD('Connect…','Vincular…'),click:()=>editBinding(def,def.bindings.length,p.id)},
+                    {icon:'account_tree',name:trD('Show bindings','Ver vínculos'),click:()=>{designTab=1;designQuery='v.'+p.id;renderDesigner();}},
+                    '_',
+                    ...destinations.length?[{id:'lfd_move_control_section',icon:'drive_file_move',name:trD('Move to section','Mover a sección'),children:destinations.map((section,index)=>({
+                        id:'lfd_move_control_section_'+index,icon:section.icon||'folder_open',name:section.name,click:()=>moveTo(section)
+                    }))}]:[],
+                    ...siblingIndex>0?[{icon:'arrow_upward',name:trD('Move up','Subir'),click:()=>move(-1)}]:[],
+                    ...siblingIndex<siblings.length-1?[{icon:'arrow_downward',name:trD('Move down','Bajar'),click:()=>move(1)}]:[],
+                    {icon:'delete',name:trD('Remove','Eliminar'),click:remove}
+                ],false,{submenus:{lfd_move_control_section:{anchor:more,height:288,placeholder:trD('Find a section','Buscar sección')}}});
+                const more=buttonD(row,'more_horiz',p.name+' · v.'+p.id,menu,true);
+                more.classList.add('lfd-more');
+                row.oncontextmenu=e=>{e.preventDefault();e.stopPropagation();menu();};
+                const label=row.querySelector('label');
+                label.onclick=edit;label.draggable=true;
+                label.classList.add('lfd-control-drag');
+                label.title=trD('Click to edit or drag to move','Haz clic para editar o arrastra para mover');
+            }
+            function bindControlLayoutDrag(list){
+                const owner=Project;
+                const zone=elD(list,'div','lfd-ungroup-drop',trD('Drop here to remove from a section','Suelta aquí para sacar de la sección'));
+                zone.hidden=true;
+                let source,marked,edge;
+                const mark=(node,nextEdge)=>{
+                    if(marked===node&&edge===nextEdge)return;
+                    marked?.removeAttribute('data-lfd-drop');
+                    marked=node;edge=nextEdge;
+                    if(marked)marked.dataset.lfdDrop=edge;
+                };
+                const clear=()=>{source=null;zone.hidden=true;mark(null,'');};
+                const sectionId=node=>node.closest('details[data-section]')?.dataset.section;
+                const targetFor=event=>{
+                    const el=event.target;
+                    if(!el?.closest)return null;
+                    const section=el.closest('details[data-section]');
+                    const row=el.closest('.lfd-row[data-property]');
+                    if(source.kind==='control'&&(zone.contains(el)||el===list))
+                        return {kind:'section',id:'',node:zone,edge:'into'};
+                    if(source.kind==='control'&&row&&list.contains(row)){
+                        const bounds=row.getBoundingClientRect();
+                        return {kind:'control',id:row.dataset.property,node:row,edge:event.clientY>=bounds.y+bounds.height/2?'after':'before'};
+                    }
+                    if(!section||!list.contains(section))return null;
+                    if(source.kind==='section'&&!section.dataset.section)return null;
+                    const bounds=(el.closest('summary')||section).getBoundingClientRect();
+                    return {kind:'section',id:section.dataset.section,node:section,
+                        edge:source.kind==='control'?'into':event.clientY>=bounds.y+bounds.height/2?'after':'before'};
+                };
+                list.addEventListener('dragstart',event=>{
+                    const handle=event.target.closest?.('.lfd-section-drag,.lfd-control-drag');
+                    if(!handle||!event.dataTransfer||Project!==owner)return;
+                    source=handle.classList.contains('lfd-section-drag')?
+                        {kind:'section',id:sectionId(handle)}:{kind:'control',id:handle.closest('.lfd-row')?.dataset.property};
+                    if(!source.id){clear();event.preventDefault();return;}
+                    event.dataTransfer.setData('application/x-lightflow-control-layout',source.id);
+                    event.dataTransfer.effectAllowed='move';
+                    zone.hidden=source.kind!=='control';
+                });
+                list.addEventListener('dragover',event=>{
+                    if(!source||Project!==owner)return;
+                    const target=targetFor(event);
+                    if(!target||source.kind===target.kind&&source.id===target.id){mark(null,'');return;}
+                    event.preventDefault();
+                    event.dataTransfer.dropEffect='move';
+                    mark(target.node,target.edge);
+                });
+                list.addEventListener('dragleave',event=>{if(!list.contains(event.relatedTarget))mark(null,'');});
+                list.addEventListener('dragend',clear);
+                list.addEventListener('drop',event=>{
+                    if(!source||Project!==owner)return clear();
+                    const target=targetFor(event);
+                    if(!target)return clear();
+                    event.preventDefault();event.stopPropagation();
+                    const next=core.moveSceneControlLayout(readDesign(),source,target,target.edge==='after');
+                    clear();
+                    if(!next)return;
+                    if(target.kind==='section')designControlFolders.get(owner)?.delete(target.id);
+                    saveDesign(next);
+                });
+            }
+            function disposeDesignNumbers(host){
+                host?.querySelectorAll('.lfd-exact-control').forEach(node=>node._designNumber?.dispose());
+            }
+            function restoreDesignFieldFocus(host,id,selector){
+                const row=host.querySelector('[data-property="'+id+'"]');
+                const requested=row?.querySelector(selector);
+                const available=requested&&!requested.disabled&&requested.getAttribute('aria-disabled')!=='true';
+                const fallback=row?.querySelector('.lfd-exact:not(:disabled),.lfd-choice:not(:disabled),.lfd-field :is(input,textarea):not(:disabled)');
+                (available?requested:fallback)?.focus({preventScroll:true});
+            }
+            function drawControls(host,model,state,change,extras,defaults=false,definition=state.def){
+                const sections=new Map(),visible=state.controls.filter(entry=>defaults||entry.show);
+                const layout=core.sceneControlSections(definition||{properties:visible.map(entry=>entry.p)});
+                const counts=new Map();
+                for(const {p} of visible){const id=layout.byControl.get(p.id)??'';counts.set(id,(counts.get(id)||0)+1);}
+                const closed=new Set([...host.querySelectorAll('details:not([open])')].map(d=>d.dataset.section));
+                disposeDesignNumbers(host);host.replaceChildren();
+                for(const section of layout.sections){
+                    const count=counts.get(section.id)||0;
+                    if(!count&&(!defaults||!section.id))continue;
+                    const title=section.name||trD('Properties','Propiedades');
+                    const d=elD(host,'details','lf-native-disclosure lf-panel-disclosure lf-disclosure-controls');
+                    d.classList.add('lfd-control-section');
+                    d.dataset.section=section.id;d.dataset.sectionLabel=title;d.open=!closed.has(section.id);
+                    const head=elD(d,'summary');
+                    elD(head,'i','material-icons lfd-folder-caret','chevron_right').setAttribute('aria-hidden','true');
+                    if(section.icon){
+                        const icon=Blockbench.getIconNode(section.icon);
+                        icon.classList.add('lfd-section-icon');icon.setAttribute('aria-hidden','true');head.append(icon);
+                    }
+                    elD(head,'span','lf-subsection-title',title).title=title;
+                    elD(head,'small','',count);
+                    if(defaults&&definition){
+                        if(section.id){
+                            const grip=elD(head,'i','material-icons lfd-section-drag','drag_indicator');
+                            grip.draggable=true;grip.setAttribute('aria-hidden','true');
+                            grip.title=trD('Drag to reorder the section','Arrastra para ordenar la sección');
+                            grip.onclick=event=>{event.preventDefault();event.stopPropagation();};
+                        }
+                        controlSectionActions(head,section,definition,layout);
+                    }
+                    sections.set(section.id,d);
+                }
+                for(const {p,enabled} of visible){
+                    const row=elD(sections.get(layout.byControl.get(p.id)??''),'div','lfd-row');
+                    row.dataset.property=p.id;
+                    const label=elD(row,'label','',p.name);
+                    row.title=!enabled&&p.enabled&&!defaults?trD('Enabled when ','Se habilita si ')+p.enabled:p.hint||'v.'+p.id;
+                    const field=elD(row,'div','lfd-field');
+                    if(!defaults&&!enabled&&p.enabled)label.title=row.title;
+                    const value=state.values[p.id];
+                    const resetValue=core.normalizeSceneControlValue(p,p.value);
+                    const live=v=>change.live?.(p,v);
+                    if(change.reset){
+                        const openReset=e=>{
+                            const input=field.querySelector('input,select,textarea');
+                            let draft=value;
+                            if(input&&['text','color'].includes(p.type))draft=input.value;
+                            if(input&&['number','slider'].includes(p.type)){
+                                const raw=(field.querySelector('input.lfd-exact:focus')||input).value;
+                                if(raw.trim()&&Number.isFinite(Number(raw)))draft=Number(raw);
+                            }
+                            const available=change.canReset?.(p,draft,resetValue)??!Object.is(core.normalizeSceneControlValue(p,draft),resetValue);
+                            if(!available)return;
+                            e.preventDefault();e.stopPropagation();
+                            const panel=host.closest('.lfd-editor')||host;
+                            const viaKeyboard=e.type==='keydown'||!e.button;
+                            showDesignMenu(row,[{
+                                id:'lfd_reset_property',icon:'replay',name:trD('Reset to default','Restablecer valor'),
+                                click:()=>{
+                                    // Removing a focused textarea can dispatch its pending change on blur.
+                                    // A reset must discard that draft instead of committing it again.
+                                    const commit=input?.matches('textarea')?input.onchange:null;
+                                    if(commit)input.onchange=null;
+                                    try{change.reset(p);}
+                                    finally{if(commit&&input.isConnected)input.onchange=commit;}
+                                    if(viaKeyboard)restoreDesignFieldFocus(panel,p.id,'.lfd-exact:not(:disabled),.lfd-choice:not(:disabled),.lfd-field :is(input,textarea):not(:disabled)');
+                                }
+                            }],false,{position:viaKeyboard?row:e,keepFieldFocus:true});
+                        };
+                        row.addEventListener('contextmenu',openReset);
+                        row.addEventListener('keydown',e=>{
+                            if(e.key==='ContextMenu'||(e.shiftKey&&e.key==='F10'))openReset(e);
+                        });
+                    }
+                    if(p.type==='number'){
+                        const number=window.LightManagerUI?.controls?.createInlineNumberField?.({
+                            label:p.name,value,unbounded:true,step:1,disabled:!defaults&&!enabled,
+                            onCommit:v=>{if(v!==value)change(p,v);}
+                        });
+                        if(number){
+                            number.input.classList.add('lfd-exact');
+                            number.input.inputMode='decimal';
+                            number.node.classList.add('lfd-exact-control','lfd-number-control','lf-controls');
+                            number.node._designNumber=number;
+                            field.append(number.node);
+                            label.onclick=()=>number.input.focus();
+                            if(extras)extras(row,p,layout);
+                            continue;
+                        }
+                    }
+                    const choice=['texture','pose','select'].includes(p.type);
+                    const multiline=p.type==='text';
+                    const input=elD(field,choice?'select':multiline?'textarea':'input');
+                    const sizeText=()=>{
+                        // Older Electron versions fall back to native rows. Modern ones also size to wrapped lines.
+                        input.rows=Math.min(4,input.value.split('\n').length);
+                    };
+                    if(multiline){input.classList.add('lfd-text-value');input.maxLength=4096;}
+                    input.setAttribute('aria-label',p.name);input.disabled=!defaults&&!enabled;
+                    label.onclick=()=>input.focus();
+                    let poseChoices;
+                    if(choice){
+                        const items=p.type==='texture'?textureChoices(model,model!==Project):p.type==='pose'?
+                            [['',trD('No pose','Sin pose')],...(window.LightflowSkinPoses?.read(model).poses||[]).map(x=>[x.id,x.name])]:
+                            (p.options||[]).map(x=>[x,x]);
+                        if(p.type==='pose')poseChoices=items.map(([id])=>id);
+                        for(const [id,name] of items)input.add(new Option(name,id));
+                        if(p.type==='texture'&&change.importTexture){
+                            const upload=buttonD(field,'file_upload',trD('Import texture…','Importar textura…'),()=>change.importTexture(p),true);
+                            upload.disabled=input.disabled;
+                        }
+                        if(!items.some(([id])=>id===value))input.add(new Option('⚠ '+value,value));
+                    }else if(!multiline)input.type=p.type==='slider'?'range':['checkbox','color','number'].includes(p.type)?p.type:'text';
+                    if(p.type==='checkbox')input.checked=value;else input.value=value;
+                    if(p.type==='slider'){
+                        row.classList.add('lfd-slider-row');
+                        input.classList.add('lf-slider-track');
+                        input.min=p.min;input.max=p.max;input.step=p.step;input.value=value;
+                        const exact=window.LightManagerUI?.controls?.createInlineNumberField?.({
+                            label:p.name,min:+p.min,max:+p.max,step:+p.step,value,disabled:input.disabled,
+                            onCommit:v=>{if(v!==+input.value)change(p,v);}
+                        });
+                        if(exact){
+                            exact.input.classList.add('lfd-exact');exact.input.inputMode='decimal';
+                            exact.node.classList.add('lfd-exact-control','lf-controls');exact.node._designNumber=exact;
+                            field.append(exact.node);
+                        }else{
+                            const number=elD(field,'input','lfd-exact lfd-exact-control');
+                            number.type='number';number.disabled=input.disabled;number.setAttribute('aria-label',p.name);
+                            for(const key of ['min','max','step','value'])number[key]=input[key];
+                            number.onchange=()=>{if(Number.isFinite(number.valueAsNumber))change(p,Math.min(+p.max,Math.max(+p.min,+number.value)));};
+                        }
+                        const captions=new Map((Array.isArray(p.snap_points)?p.snap_points.slice(0,12):[]).map(designSnapCaption).filter(Boolean).map(mark=>[mark.value,mark]));
+                        const marks=designSnapValues([...captions.keys()],+p.min,+p.max,+p.step);
+                        const markButtons=[];
+                        let magnet=false;
+                        const updateMarks=()=>markButtons.forEach(([point,button])=>{
+                            const selected=point===+input.value;button.classList.toggle('selected',selected);
+                            button.setAttribute('aria-pressed',String(selected));
+                        });
+                        if(marks.length){
+                            const group=elD(field,'div','lfd-snap-points light_manager_marked_slider');
+                            const list=elD(group,'div','light_manager_slider_marks');
+                            list.setAttribute('aria-label',trD('Snap points','Puntos de ajuste'));list.setAttribute('role','group');
+                            const choose=point=>{if(point!==+input.value)change(p,point);};
+                            for(const [index,point] of marks.entries()){
+                                const {icon,label}=captions.get(point);
+                                const button=elD(list,'button','light_manager_slider_mark');
+                                button.type='button';button.disabled=input.disabled;
+                                button.title=label?label+' · '+point:icon?icon+' · '+point:String(point);
+                                button.setAttribute('aria-label',button.title);
+                                if(icon){const glyph=Blockbench.getIconNode(icon);glyph.setAttribute('aria-hidden','true');button.append(glyph);}
+                                else {
+                                    const caption=elD(button,'span','lfd-mark-label',label||String(point));
+                                    const gap=Math.min(point-(marks[index-1]??-Infinity),(marks[index+1]??Infinity)-point);
+                                    if(Number.isFinite(gap))caption.style.maxInlineSize='clamp(12px, calc('+100*gap/(p.max-p.min)+'cqw - 16px), 76px)';
+                                }
+                                const position=100*(point-p.min)/(p.max-p.min);
+                                button.style.left=position+'%';if(position<7||position>93)button.classList.add(position<7?'lfd-mark-start':'lfd-mark-end');
+                                button.onclick=()=>choose(point);markButtons.push([point,button]);
+                            }
+                            updateMarks();
+                            input.title=trD('Alt + drag snaps to a point. Alt + arrows jumps between points.','Alt al arrastrar ajusta a un punto. Alt + flechas salta entre ellos.');
+                            const arm=e=>{magnet=!!(e.buttons&1)&&e.altKey;};
+                            input.addEventListener('pointerdown',arm);input.addEventListener('pointermove',arm);
+                            for(const event of ['pointerup','pointercancel','blur'])input.addEventListener(event,()=>{magnet=false;});
+                            input.addEventListener('keydown',event=>{
+                                magnet=false;
+                                if(!event.altKey||!['ArrowLeft','ArrowRight'].includes(event.key))return;
+                                event.preventDefault();event.stopPropagation();
+                                const current=+input.value;
+                                const point=event.key==='ArrowRight'?marks.find(n=>n>current):marks.findLast(n=>n<current);
+                                if(point!==undefined)choose(point);
+                            });
+                        }
+                        input.oninput=()=>{
+                            if(magnet&&marks.length){const raw=+input.value;input.value=marks.reduce((a,b)=>Math.abs(b-raw)<Math.abs(a-raw)?b:a);}
+                            updateMarks();
+                            if(exact)exact.setValue(+input.value);else field.querySelector('.lfd-exact').value=input.value;
+                            live(+input.value);
+                        };
+                    }
+                    if(multiline){
+                        sizeText();
+                        input.oninput=()=>{sizeText();live(input.value);};
+                    }
+                    if(p.type==='color')input.oninput=()=>live(input.value);
+                    if(p.type==='number')input.step='any';
+                    if(p.type==='slider')input.onpointercancel=()=>live(value);
+                    input.onchange=()=>{
+                        const next=p.type==='checkbox'?input.checked:['slider','number'].includes(p.type)?+input.value:
+                            multiline?core.normalizeSceneControlValue(p,input.value):input.value;
+                        if(!multiline||next!==value)change(p,next);
+                    };
+                    if(p.type==='texture')textureField(field,input,p,model,state,value,change);
+                    if(p.type==='checkbox'){
+                        const toggle=elD(field,'label','lfd-switch');toggle.append(input);elD(toggle,'span');
+                    }
+                    if(p.type==='select'||p.type==='pose'){
+                        const menuUI=window.LightManagerUI?.menus;
+                        const choose=next=>{
+                            if(input.disabled||next===value)return false;
+                            change(p,next);
+                            return true;
+                        };
+                        const items=[...input.options].map((option,i)=>({
+                            id:'choice_'+i,name:option.text,icon:null,marked:option.selected,
+                            click:()=>choose(option.value)
+                        }));
+                        const trigger=elD(field,'button','lfd-choice');
+                        trigger.type='button';trigger.disabled=input.disabled;
+                        trigger.setAttribute('aria-haspopup','menu');trigger.setAttribute('aria-expanded','false');
+                        const title=input.selectedOptions[0]?.text||String(value);
+                        trigger.setAttribute('aria-label',p.name+': '+title);
+                        elD(trigger,'span','',title);
+                        const caret=menuUI?.caret?.()||elD(trigger,'i','fas fa-caret-down lf-menu-caret');
+                        caret.setAttribute('aria-hidden','true');trigger.append(caret);
+                        trigger.onclick=()=>showDesignMenu(trigger,items,items.length>8,{dark:true,trackExpanded:true,
+                            scrollItems:items.length>8?items.map(item=>item.id):[]});
+                        if(p.type==='pose'){
+                            // Unknown IDs are retained for display, but are not valid choices for wheel navigation.
+                            const choices=poseChoices;
+                            if(menuUI?.bindWheelCycle?.(trigger,{
+                                enabled:choices.length>1,
+                                step:direction=>{
+                                    const next=menuUI.adjacentValue(choices,value,direction);
+                                    return next!==undefined&&choose(next);
+                                }
+                            }))trigger.title=trD('Ctrl + scroll to cycle','Ctrl + rueda para recorrer');
+                        }
+                        label.onclick=()=>trigger.focus();input.remove();
+                    }
+                    if(extras)extras(row,p,layout);
+                }
+                if(state.errors.length)elD(host,'small','lfd-error',state.errors.join(' · '));
+            }
+            function setParameters(root,data){
+                if(!root||root._lightflowProject!==Project||disposed)return;
+                edit(root,{scene_parameters:JSON.stringify(data)},designTitle);
+                updateAnimatedTree(root);syncPanel();
+                window.ShaderEngine?.requestPreviewRender?.({cause:'scene_link_parameters'});
+            }
+            function renderReceiver(host,root){
+                if(!host||disposed)return;
+                if(expandedControls&&host!==expandedControls.body){
+                    if(Project!==expandedControls.project||root!==expandedControls.root)expandedControls.close();
+                    else renderReceiver(expandedControls.body,root);
+                }
+                const state=designs.get(root);
+                if(!state?.controls.length){disposeDesignNumbers(host);host.replaceChildren();delete host._state;delete host._controlRoot;return;}
+                if(host._state===state&&host._controlAnimate===!!Modes.animate)return;
+                host._controlAnimate=!!Modes.animate;
+                const active=document.activeElement;
+                const focusSelector=active?.matches('.lfd-number-control input')?'.lfd-number-control input':null;
+                const focusId=focusSelector&&host._controlRoot===root&&host.contains(active)
+                    ?active.closest('[data-property]')?.dataset.property:null;
+                host._state=state;host._controlRoot=root;
+                const data=instanceData(root),model=state.result.model;
+                const change=(p,v)=>{const current=instanceData(root);setParameters(root,{...current,values:{...current.values,[p.id]:v}});};
+                change.canReset=(p,draft,initial)=>{
+                    const authored=data.values||{};
+                    const value=Object.is(draft,state.values[p.id])?
+                        (Object.hasOwn(authored,p.id)?authored[p.id]:p.value):draft;
+                    return !Object.is(core.normalizeSceneControlValue(p,value),initial);
+                };
+                change.reset=p=>{
+                    const current=instanceData(root),values={...current.values};
+                    if(!Object.hasOwn(values,p.id)){
+                        // No stored override: discard only the in-progress field draft.
+                        updateAnimatedTree(root);host._state=null;renderReceiver(host,root);return;
+                    }
+                    delete values[p.id];setParameters(root,{...current,values});
+                };
+                change.importTexture=p=>importDesignTexture(root,p);
+                change.live=(p,v)=>{
+                    if(state!==designs.get(root)||!root.mesh)return;
+                    const sample=core.sceneValues(state.def,{...state.values,[p.id]:v},state.time,{},undefined,undefined,sourceTextureCatalog(model));
+                    applyPoseRules(sample,state.result.manifest.groups,model,root._lightflowEulerOrder||'ZYX');
+                    const stored=state.targets;
+                    state.targets=sample.targets;
+                    try{updateAnimatedTree(root);}finally{state.targets=stored;}
+                };
+                drawControls(host,model,state,change);
+                const actions=elD(host,'div','lfd-actions lfd-tools');
+                host.prepend(actions);
+                const scope=elD(actions,'span','lfd-instance-scope',trD('This copy','Esta copia'));
+                scope.title=trD('Changes affect only this instance, not the source. Right-click a control to reset it.',
+                    'Los cambios solo afectan a esta instancia, no al origen. Haz clic derecho en un control para restablecerlo.');
+                buttonD(actions,'bookmarks',trD('Presets','Preajustes'),e=>{
+                    const presets=Array.isArray(data.presets)?data.presets:[];
+                    const items=presets.map((item,i)=>({name:item.name,icon:'bookmark',click:()=>setParameters(root,{...data,values:item.values}),children:[
+                        {name:trD('Remove','Eliminar'),icon:'delete',click:()=>setParameters(root,{...data,presets:presets.filter((_,j)=>j!==i)})}
+                    ]}));
+                    if(items.length)items.push('_');
+                    items.push({name:trD('Save preset…','Guardar ajuste…'),icon:'add',click:()=>dialogD(trD('Preset','Ajuste'),{name:{label:trD('Name','Nombre')}},v=>{
+                        if(v.name.trim())setParameters(root,{...data,presets:[...presets,{name:v.name,values:state.values}]});
+                    })});
+                    showDesignMenu(e.currentTarget,items,false,{trackExpanded:true});
+                },true).setAttribute('aria-haspopup','menu');
+                if(Modes.animate)buttonD(actions,'add',trD('Add property keyframe','Añadir fotograma de propiedad'),
+                    event=>openScenePropertyKeyMenu(root,event.currentTarget),true).setAttribute('aria-haspopup','menu');
+                buttonD(actions,'restart_alt',trD('Reset control values for this copy','Restablecer los controles de esta copia'),()=>setParameters(root,{...data,values:{}}),true);
+                if(host!==expandedControls?.body)buttonD(actions,'open_in_new',
+                    trD('Open controls in a floating panel','Abrir controles en un panel flotante'),
+                    ()=>expandDesign(root),true).classList.add('lfd-float-trigger');
+                if(focusId)restoreDesignFieldFocus(host,focusId,focusSelector);
+            }
+            function scenePropertyAnimation(root){
+                const animation=Animation.selected;
+                return Modes.animate&&root&&root._lightflowProject===Project&&!root.locked&&designs.has(root)&&animation&&
+                    !animation._lightflowSceneLinkClock?animation:null;
+            }
+            function addScenePropertyKey(root,id){
+                const animation=scenePropertyAnimation(root);
+                if(!animation){Blockbench.showQuickMessage(t('select_local_animation'));return;}
+                const state=designs.get(root),p=controlDefinition(root,id);
+                if(!p||Undo.current_save)return;
+                const animator=animation.getBoneAnimator(root),channel=controlChannelPrefix+id;
+                if(!animator?.prepareKeyframeChannel(channel))return;
+                animator.select();
+                animator.createKeyframe(controlKeyData(p,state.values[id]),Timeline.time,channel,true);
+                Animator.preview();syncPanel();
+            }
+            function importScenePropertyKeys(root){
+                const animation=scenePropertyAnimation(root);
+                if(!animation||Undo.current_save)return;
+                const data=instanceData(root),tracks={...data.tracks},entries=[];
+                for(const [id,keys] of Object.entries(tracks)){
+                    const p=controlDefinition(root,id);
+                    if(!p||!Array.isArray(keys)||!keys.length||!keys.every(key=>Number.isFinite(key?.time)&&key.time>=0))continue;
+                    entries.push({id,p,keys});
+                }
+                if(!entries.length)return;
+                const animator=animation.getBoneAnimator(root);
+                if(!animator)return;
+                Undo.initEdit({animations:[animation],elements:[root]});
+                for(const {id,p,keys} of entries){
+                    const channel=controlChannelPrefix+id;
+                    animator.prepareKeyframeChannel(channel);
+                    for(const key of keys){
+                        if(animator[channel].some(existing=>Math.abs(existing.time-key.time)<1e-7))continue;
+                        animator.addKeyframe({channel,time:key.time,interpolation:'linear',...controlKeyData(p,key.value)});
+                    }
+                    delete tracks[id];
+                }
+                root.extend({scene_parameters:JSON.stringify({...data,tracks})});
+                animation.setLength();Undo.finishEdit(trD('Import Scene Link property keys','Importar fotogramas de Scene Link'));
+                animator.select();Animator.preview();syncPanel();
+            }
+            function scenePropertyKeyItems(root){
+                const animation=scenePropertyAnimation(root);
+                if(!animation)return [];
+                const state=designs.get(root),names=new Map();
+                for(const {p} of state.controls)names.set(p.name,(names.get(p.name)||0)+1);
+                const addItems=state.controls.map(({p})=>({
+                    id:'lf_scene_property_'+p.id,name:names.get(p.name)>1?p.name+' · '+(p.category||'v.'+p.id):p.name,icon:null,
+                    description:(p.category?p.category+' · ':'')+'v.'+p.id,
+                    click:()=>{if(Animation.selected===animation)addScenePropertyKey(root,p.id);}
+                }));
+                const rows=[...addItems];
+                if(Object.values(instanceData(root).tracks||{}).some(keys=>keys?.length)){
+                    rows.push('_',{id:'lf_scene_convert_old_tracks',name:trD('Import existing property keys','Importar fotogramas existentes'),icon:'playlist_add',
+                        click:()=>{if(Animation.selected===animation)importScenePropertyKeys(root);}});
+                }
+                return rows;
+            }
+            function openScenePropertyKeyMenu(root,anchor){
+                if(!scenePropertyAnimation(root)){Blockbench.showQuickMessage(t('select_local_animation'));return;}
+                if(!anchor?.isConnected)return;
+                const rows=scenePropertyKeyItems(root),ids=rows.flatMap(item=>item?.id?.startsWith('lf_scene_property_')?[item.id]:[]);
+                showDesignMenu(anchor,rows,ids.length>8,{scrollItems:ids,trackExpanded:true,
+                    placeholder:trD('Find a property','Buscar propiedad')});
+            }
+            const scenePropertyKeyAction=new Action('lightflow_scene_link_property_key',{
+                name:trD('Scene Link property','Propiedad de Scene Link'),icon:'kid_star',category:'animation',
+                condition:()=>!!scenePropertyAnimation(rootOf(selected()))&&!!designs.get(rootOf(selected()))?.controls.length,
+                click:event=>openScenePropertyKeyMenu(rootOf(selected()),event?.currentTarget?.isConnected?event.currentTarget:
+                    BarItems.lightflow_scalar_property_key?.nodes.find(node=>node.isConnected)||scenePropertyKeyAction.nodes[0])
+            });
+            owned.push(scenePropertyKeyAction);
+            const designPoseBase=new WeakMap();
+            const nativeRigValues=group=>({rotation:group.rotation.slice(),scale:group.scale?.slice()||[1,1,1]});
+            function poseTargetD(){
+                const project=Project;
+                return {name:project.name,active:()=>!disposed&&Project===project&&designMode.selected,
+                    capture:()=>{
+                        const bones=Group.all.map(group=>{
+                            const path=[];
+                            for(let g=group;g instanceof Group;g=g.parent)path.unshift(g.name);
+                            return {path,rotation:group.rotation.slice(),scale:group.scale?.slice()||[1,1,1],offset:[0,0,0]};
+                        });
+                        return {schema:'lightflow_linked_pose',version:1,order:Format.euler_order||'ZYX',bones};
+                    },
+                    apply:data=>{
+                        const groups=Group.all.map(g=>({id:g.uuid,parentId:g.parent?.uuid,name:g.name,origin:g.origin,rotation:g.rotation,scale:g.scale||[1,1,1]}));
+                        const baseline=designPoseBase.get(project)||new Map();
+                        const source=groups.map(g=>({...g,...baseline.get(g.id)}));
+                        const snap=data?designPose(source,data,Format.euler_order||'ZYX'):null;
+                        if(data&&!Object.keys(snap.groups).length){Blockbench.showQuickMessage(t('pose_no_matching_bones'));return false;}
+                        const affected=Group.all.filter(g=>baseline.has(g.uuid)||snap?.groups[g.uuid]);
+                        if(!affected.length)return false;
+                        clearPreview(designTab===2);
+                        Undo.initEdit({groups:affected});
+                        for(const g of affected){
+                            if(data&&!baseline.has(g.uuid))baseline.set(g.uuid,nativeRigValues(g));
+                            const pose=snap?.groups[g.uuid]||baseline.get(g.uuid);
+                            g.rotation.splice(0,3,...pose.rotation);
+                            if(Array.isArray(g.scale))g.scale.splice(0,3,...pose.scale);
+                        }
+                        if(data)designPoseBase.set(project,baseline);
+                        Canvas.updateView({groups:affected,group_aspects:{transform:true}});
+                        Undo.finishEdit(designTitle);
+                        if(designTab===2)previewDesign(previewValues(readDesign(),previewData.get(project)||{}));
+                        return true;
+                    }};
+            }
+            function designPose(groups,data,order){
+                return data?.schema==='lightflow_linked_pose'?core.retargetRigPose(groups,data,r=>data.order===order?r:
+                    new THREE.Euler(...r.map(Math.degToRad),data.order).reorder(order).toArray().slice(0,3).map(Math.radToDeg)):core.retargetLegacyPose(groups,data);
+            }
+            const designPoseHistory=new WeakMap(), designPoseCatalog=new WeakMap();let posePanelFrame=0;
+            const poseRigFingerprint=()=>JSON.stringify(Group.all.map(g=>[g.uuid,g.rotation,g.scale]));
+            function scheduleDesignPoses(){
+                if(disposed||!designMode?.selected||posePanelFrame)return;
+                posePanelFrame=requestAnimationFrame(()=>{posePanelFrame=0;renderDesignPoses();});
+            }
+            function renderDesignPoses(){
+                const host=designPosePanel?.inside_vue?.$el;
+                if(!host||!Project||!designMode?.selected||disposed)return;
+                const previouslyFocused=host.contains(document.activeElement)?document.activeElement.dataset.poseFocus:null;
+                const lib=window.LightflowSkinPoses;
+                if(!lib){host._lfPoseView=null;host.replaceChildren();elD(host,'p','lfd-pose-empty',trD('Enable Light Manager for poses','Activa Light Manager para usar poses'));return;}
+                const project=Project,target=poseTargetD(),raw=project[lib.core.schema],globalRaw=StateMemory.get('skin_poses');
+                let catalog=designPoseCatalog.get(project);
+                if(!catalog||catalog.lib!==lib||catalog.raw!==raw||catalog.globalRaw!==globalRaw){
+                    const library=lib.read(project);
+                    const local=library.poses.map(p=>({...p,key:'project:'+p.id}));
+                    const global=(globalRaw||[]).map((p,i)=>({...p,key:'global:'+i}));
+                    const entries=[...local,...global].filter(p=>typeof p.name==='string'&&p.data&&Object.keys(p.data).length>0);
+                    const groupNames=new Map(library.groups.map(g=>[g.id,g.name])),sets=new Map();
+                    for(const p of entries){
+                        const group=p.key.startsWith('global:')?'global':groupNames.has(p.group)?p.group:'project';
+                        if(!sets.has(group))sets.set(group,[]);
+                        sets.get(group).push(p);
+                    }
+                    catalog={lib,raw,globalRaw,entries:[...sets.values()].flat(),groupNames,sets};
+                    designPoseCatalog.set(project,catalog);
+                }
+                const {entries}=catalog;
+                const history=designPoseHistory.get(project)||new Map();
+                const fingerprint=history.size||designPoseBase.has(project)?poseRigFingerprint():null;
+                const active=entries.find(p=>p.key===history.get(fingerprint));
+                const baseline=designPoseBase.get(project);
+                const canReset=!!baseline&&Group.all.some(g=>{
+                    const pose=baseline.get(g.uuid);
+                    return pose&&(pose.rotation.some((v,i)=>v!==g.rotation[i])||pose.scale.some((v,i)=>v!==(g.scale?.[i]??1)));
+                });
+                if(host._lfPoseView?.catalog===catalog&&host._lfPoseView.active===active&&host._lfPoseView.canReset===canReset)return;
+                host._lfPoseView={catalog,active,canReset};host.replaceChildren();
+                const apply=(pose,focus)=>{
+                    if(!target.active()||!target.apply(pose?.data))return false;
+                    const key=poseRigFingerprint();history.delete(key);if(pose)history.set(key,pose.key);
+                    if(history.size>24)history.delete(history.keys().next().value);
+                    designPoseHistory.set(project,history);
+                    renderDesignPoses();
+                    if(focus)[...host.querySelectorAll('[data-pose-focus]')].find(node=>node.dataset.poseFocus===focus)?.focus({preventScroll:true});
+                    return true;
+                };
+                const toolbar=elD(host,'div','lfd-pose-toolbar');
+                const [saveAction,...libraryActions]=lib.linkedActions(project,target);
+                const save=buttonD(toolbar,'add',saveAction.name,saveAction.click,true);save.dataset.poseFocus='save';
+                const chooseTitle=trD('Choose pose','Elegir pose');
+                const picker=buttonD(toolbar,'format_list_bulleted',active?.name||chooseTitle,()=>{
+                    const rows=[{id:'designer_no_pose',name:trD('No pose','Sin pose'),marked:!canReset,click:()=>{if(canReset)apply(null,'picker');}}];
+                    const {sets,groupNames}=catalog;
+                    for(const [group,poses] of sets){
+                        if(sets.size>1)rows.push(new MenuSeparator('designer_pose_'+group,groupNames.get(group)||
+                            (group==='global'?trD('Global poses','Poses globales'):trD('Project poses','Poses del proyecto'))));
+                        for(const p of poses)rows.push({id:p.key,name:p.name,icon:'accessibility',marked:active?.key===p.key,click:()=>apply(p,'picker')});
+                    }
+                    if(rows.length)showDesignMenu(picker,rows,entries.length>8,{dark:true,trackExpanded:true,scrollItems:entries.length>8?['designer_no_pose',...entries.map(p=>p.key)]:[],placeholder:trD('Find a pose','Buscar pose')});
+                });
+                picker.classList.add('lfd-pose-picker','lf-dropdown');picker.dataset.poseFocus='picker';picker.disabled=!entries.length;
+                if(!entries.length){
+                    picker.remove();
+                    elD(toolbar,'span','lfd-pose-empty',trD('No saved poses','Sin poses guardadas'));
+                }
+                const menuUI=window.LightManagerUI?.menus;
+                const pickerLabel=active?active.name+' · '+chooseTitle:chooseTitle;
+                picker.title=pickerLabel;picker.setAttribute('aria-label',pickerLabel);
+                picker.setAttribute('aria-haspopup','menu');picker.setAttribute('aria-expanded','false');
+                picker.append(menuUI?.caret?.()||Blockbench.getIconNode('fa-caret-down'));
+                const step=(direction,key)=>{
+                    if(!entries.length)return false;
+                    const index=entries.indexOf(active);
+                    const next=index<0?(direction>0?0:entries.length-1):(index+direction+entries.length)%entries.length;
+                    const pose=menuUI?.adjacentValue?.(entries,active,direction)??entries[next];
+                    return pose!==active&&apply(pose,key);
+                };
+                if(menuUI?.bindWheelCycle?.(picker,{
+                    enabled:entries.length>1,
+                    step:direction=>step(direction,document.activeElement===picker?'picker':undefined)
+                })){
+                    picker.title+=' · '+trD('Ctrl + scroll to cycle','Ctrl + rueda para recorrer');
+                }
+                if(entries.length>1)for(const [n,key,icon,name] of [[-1,'prev','chevron_left',trD('Previous pose','Pose anterior')],[1,'next','chevron_right',trD('Next pose','Siguiente pose')]]){
+                    const btn=buttonD(toolbar,icon,name,()=>step(n,key),true);btn.dataset.poseFocus=key;
+                }
+                const more=buttonD(toolbar,'more_horiz',trD('Pose options','Opciones de poses'),()=>showDesignMenu(more,[
+                    ...libraryActions,
+                    {icon:'file_open',name:trD('Import from project.','Importar de proyecto.'),click:()=>Blockbench.import({extensions:['bbmodel'],type:'Blockbench',readtype:'text'},files=>{
+                        if(!target.active()||!files[0])return;
+                        try{lib.importFromModel(project,JSON.parse(files[0].content),target);}catch(e){Blockbench.showQuickMessage(e.message);}
+                    })}
+                ],false,{dark:true}),true);more.dataset.poseFocus='more';more.setAttribute('aria-haspopup','menu');
+                if(previouslyFocused)[...host.querySelectorAll('[data-pose-focus]')].find(node=>node.dataset.poseFocus===previouslyFocused)?.focus({preventScroll:true});
+            }
+            function playerDesign(){
+                const d=blankDesign();
+                const add=(category,id,name,type,value,options=[],enabled='')=>d.properties.push({category,id,name,type,value,options,enabled});
+                const bind=(name,channel,expr)=>{
+                    const g=Group.all.find(g=>g.name===name);
+                    if(g)d.bindings.push({target:g.uuid,channel,expr});
+                };
+                const body=trD('Character','Personaje');
+                add(body,'player_skin','Skin','texture','');
+                for(const part of ['Head','Body','Right Arm','Left Arm','Right Leg','Left Leg'])bind(part,'texture','v.player_skin');
+                add(body,'player_name',trD('Name','Nombre'),'text',Outliner.elements.find(x=>x.type==='lightflow_scene_text')?.scene_text?.text||'Player');
+                bind('playername','text','v.player_name');
+                add(body,'stance','Pose','pose','');
+                // Standard Player legs are siblings of Waist. Pose bindings only drive their own branch.
+                for(const branch of ['Waist','Right Leg','Left Leg'])bind(branch,'pose','v.stance');
+                for(const side of ['right','left']){
+                    const left=side==='left',section=left?trD('Left hand','Mano izquierda'):trD('Right hand','Mano derecha');
+                    const guard=left?'!v.shield':'true';
+                    if(left){
+                        add(section,'shield',trD('Shield','Escudo'),'checkbox',false);
+                        bind('shield','visible','v.shield');
+                        add(section,'shield_tex',trD('Shield texture','Textura del escudo'),'texture','',[],'v.shield');
+                        bind('shield','texture','v.shield_tex');
+                    }
+                    const types={tool:left?'Left Tool':'Right Tool',carried:side+'Item',...left?{}:{bow:'Bow',spear:'spear',crossbow:'crossbow',lantern:'lantern'}};
+                    add(section,side+'_show',trD('Show item','Mostrar objeto'),'checkbox',false,[],guard);
+                    const on=guard+' && v.'+side+'_show';
+                    add(section,side+'_type',trD('Type','Tipo'),'select','tool',Object.keys(types),on);
+                    add(section,side+'_texture',trD('Texture','Textura'),'texture','',[],on);
+                    for(const [id,name] of Object.entries(types)){
+                        bind(name,'visible',on+' && v.'+side+"_type == '"+id+"'");
+                        bind(name,'texture','v.'+side+'_texture');
+                    }
+                }
+                const cape=trD('Cape','Capa');
+                add(cape,'cape',cape,'checkbox',true);bind('cape','visible','v.cape');
+                add(cape,'cape_texture',trD('Texture','Textura'),'texture','',[],'v.cape');bind('cape','texture','v.cape_texture');
+                add(cape,'cape_angle',trD('Angle','Ángulo'),'slider',0,[],'v.cape');
+                Object.assign(d.properties.at(-1),{min:-90,max:90,step:1});
+                bind('cape','rotation_x','pose.rotation_x + v.cape_angle');
+                for(const property of d.properties){
+                    const filename={player_skin:'steve.png',cape_texture:'mojang_studios.png',shield_tex:'shield.png',right_texture:'iron_sword.png',left_texture:'iron_sword.png'}[property.id];
+                    if(filename&&!['right_texture','left_texture'].includes(property.id))property.original=filename;
+                }
+                saveDesign(d);
+            }
+            const designerSelectionBox=new THREE.Box3();
+            let designerSelectionGuide,designerSelectionFrame;
+            function clearDesignerSelectionGuide(){
+                if(designerSelectionFrame)cancelAnimationFrame(designerSelectionFrame);
+                designerSelectionFrame=null;
+                designerSelectionGuide?.parent?.remove(designerSelectionGuide);
+            }
+            function updateDesignerSelectionGuide(){
+                clearDesignerSelectionGuide();
+                if(disposed||!Project||!designMode?.selected||designTab!==2||!Canvas.outlines)return;
+                const ids=designerSelectedIds();
+                const candidates=[...ids].map(id=>OutlinerNode.uuids[id]).filter(node=>{
+                    if(!node?.mesh)return false;
+                    for(let p=node.parent;p&&p!=='root';p=p.parent)if(ids.has(p.uuid))return false;
+                    return true;
+                });
+                // Use Blockbench's own outline whenever there is one on a visible element.
+                // Only supply a locator for a single group, hidden piece or custom mesh.
+                if(candidates.length!==1)return;
+                const element=candidates[0],mesh=element.mesh;
+                let visible=true;
+                for(let parent=mesh;parent;parent=parent.parent)if(!parent.visible){visible=false;break;}
+                if(visible&&mesh.outline?.visible)return;
+                designerSelectionBox.makeEmpty();
+                const bounds=new THREE.Box3();
+                mesh.updateWorldMatrix(true,true);
+                mesh.traverse(object=>{
+                    if(!(object.isMesh||object.isSprite)||!object.geometry)return;
+                    const geometry=object.geometry;
+                    if(!geometry.boundingBox)geometry.computeBoundingBox();
+                    if(!geometry.boundingBox?.isEmpty())designerSelectionBox.union(bounds.copy(geometry.boundingBox).applyMatrix4(object.matrixWorld));
+                });
+                if(designerSelectionBox.isEmpty())return;
+                designerSelectionBox.expandByScalar(.08);
+                if(!designerSelectionGuide){
+                    designerSelectionGuide=new THREE.Box3Helper(designerSelectionBox,0x5d9dff);
+                    designerSelectionGuide.name='lightflow_designer_selection';
+                    designerSelectionGuide.renderOrder=2002;
+                    designerSelectionGuide.material.transparent=true;
+                    designerSelectionGuide.material.depthWrite=false;
+                    designerSelectionGuide.raycast=()=>{};
+                }
+                if(Canvas.outlineMaterial?.color)designerSelectionGuide.material.color.copy(Canvas.outlineMaterial.color);
+                designerSelectionGuide.material.depthTest=visible;
+                designerSelectionGuide.material.opacity=visible?.80:.56;
+                Canvas.outlines.add(designerSelectionGuide);
+                Canvas.outlines.visible=true;
+            }
+            function queueDesignerSelectionGuide(){
+                if(disposed||!designMode?.selected||designTab!==2||designerSelectionFrame)return;
+                designerSelectionFrame=requestAnimationFrame(()=>{
+                    designerSelectionFrame=null;
+                    updateDesignerSelectionGuide();
+                    window.ShaderEngine?.requestPreviewRender?.({cause:'scene_designer_selection'});
+                });
+            }
+            function clearPreview(keepBatchScope=false){
+                clearDesignerSelectionGuide();
+                try{while(previewRestore.length)previewRestore.pop()();}
+                finally{if(!keepBatchScope)window.ShaderEngine?.setDesignerPreviewBatchScope?.(null);}
+            }
+            function previewDesign(state){
+                clearPreview(true);
+                const groups=Group.all.map(g=>({id:g.uuid,parentId:g.parent?.uuid,name:g.name,origin:g.origin,scale:g.scale||[1,1,1]}));
+                applyPoseRules(state,groups,Project,Format.euler_order||'ZYX');
+                const unbatched=new Set();
+                const include=node=>{
+                    if(!node||unbatched.has(node))return;
+                    unbatched.add(node);
+                    for(const child of node.children||[])include(child);
+                };
+                for(const [id,rules] of state.targets){
+                    const node=OutlinerNode.uuids[id];
+                    if(!node)continue;
+                    if('visible' in rules||rules.texture||rules.color||Object.keys(rules).some(key=>/^(position|rotation|scale)_[xyz]$/.test(key)))include(node);
+                }
+                window.ShaderEngine?.setDesignerPreviewBatchScope?.(Project,unbatched);
+                for(const [id,rules] of state.targets){
+                    if(rules.text===undefined)continue;
+                    const target=OutlinerNode.uuids[id], bridge=window.LightflowSceneText;
+                    if(!bridge?.setDesignerPreview)continue;
+                    const visit=node=>{
+                        if(node?.type===core.SCENE_TEXT_TYPE){
+                            const restore=bridge.setDesignerPreview(node,rules.text);
+                            if(restore)previewRestore.push(restore);
+                        }else for(const child of node?.children||[])visit(child);
+                    };
+                    visit(target);
+                }
+                for(const [id,rules] of state.targets){
+                    const node=OutlinerNode.uuids[id],mesh=node?.mesh;
+                    if(!mesh)continue;
+                    const pos=mesh.position.clone(),rot=mesh.rotation.clone(),scale=mesh.scale.clone(),visible=mesh.visible;
+                    previewRestore.push(()=>{mesh.position.copy(pos);mesh.rotation.copy(rot);mesh.scale.copy(scale);mesh.visible=visible;mesh.updateMatrixWorld(true);});
+                    applyDesignTransform(mesh,rules,node);
+                    const texture=Project.textures.find((t,i)=>sourceTextureId(t,i)===rules.texture);
+                    const applyLook=child=>{
+                        if(child instanceof Group){for(const nested of child.children)applyLook(nested);return;}
+                        const m=child.mesh;
+                        if(!m?.material)return;
+                        if(texture&&child.type==='texture_mesh'&&m.geometry){
+                            // Keep the native mesh intact. A map change also changes the extruded
+                            // alpha silhouette, so a sword cannot be used as the sides of an axe.
+                            const canvas=texture.canvas,context=canvas?.getContext?.('2d');
+                            if(context&&canvas.width&&canvas.height){
+                                const before=m.geometry,meshGeometry=new THREE.BufferGeometry();
+                                try{
+                                    const height=texture.display_height||canvas.height;
+                                    const pixels=context.getImageData(0,0,canvas.width,height);
+                                    m.geometry=core.updateTextureMeshGeometry(meshGeometry,child,Project,texture,pixels,THREE);
+                                    previewRestore.push(()=>{if(m.geometry===meshGeometry)m.geometry=before;meshGeometry.dispose();});
+                                }catch(_){meshGeometry.dispose(); /* A tainted image falls back to the source mesh. */}
+                            }
+                        }
+                        const original=m.material;
+                        const copies=[original].flat().map(mat=>{
+                            const copy=mat.clone();
+                            if(texture){
+                                const own=texture.getOwnMaterial();
+                                const map=own.uniforms?.map?.value||own.map;
+                                copy.map=map;
+                                // Native Blockbench ShaderMaterial samples the uniform, not the property.
+                                if(copy.uniforms?.map)copy.uniforms.map.value=map;
+                            }
+                            if(rules.color)copy.color?.set(rules.color);
+                            return copy;
+                        });
+                        m.material=Array.isArray(original)?copies:copies[0];
+                        previewRestore.push(()=>{m.material=original;copies.forEach(c=>c.dispose());});
+                    };
+                    if(texture||rules.color)applyLook(node);
+                    mesh.updateMatrixWorld(true);
+                }
+                // Native viewport picking only checks the individual element mesh,
+                // so an invisible parent alone still leaves an invisible prop pickable.
+                for(const element of Outliner.elements){
+                    const mesh=element.mesh;
+                    if(!mesh?.visible)continue;
+                    let parent=mesh.parent;
+                    while(parent&&parent.visible)parent=parent.parent;
+                    if(parent){
+                        mesh.visible=false;
+                        previewRestore.push(()=>{mesh.visible=true;});
+                    }
+                }
+                queueDesignerSelectionGuide();
+                window.ShaderEngine?.requestPreviewRender?.({cause:'scene_designer_preview'});
+            }
+            function applyPoseRules(state,groups,model,order){
+                if(!window.LightflowSkinPoses)return;
+            let library;const poseSnapshots=new Map();
+            const parents=new Map(groups.map(g=>[g.id,g.parentId]));
+            for(const [id,rules] of [...state.targets]){
+                    if(!rules.pose)continue;
+                    try{
+                        library||=window.LightflowSkinPoses.read(model).poses;
+                    const pose=library.find(p=>p.id===rules.pose);
+                        if(!pose)continue;
+                        let snapshot=poseSnapshots.get(pose);
+                    if(!snapshot){snapshot=designPose(groups,pose.data,order);poseSnapshots.set(pose,snapshot);}
+                        for(const [target,frame] of Object.entries(snapshot.groups)){
+                            let g=target;
+                            while(g&&g!==id)g=parents.get(g);
+                            if(!g)continue;
+                            const values={};
+                            for(const [i,axis] of [...'xyz'].entries()){
+                                values['rotation_'+axis]=frame.rotation[i];values['scale_'+axis]=frame.scale[i];values['position_'+axis]=frame.position[i];
+                            }
+                            // Axis overrides run after retargeting. pose.* must read that sample,
+                        // not the rest mesh, for trim sliders to layer on top of a stance.
+                        state.targets.set(target,{...values,...state.targets.get(target),[bindingPoseFrame]:frame});
+                        }
+                    }catch(e){state.errors.push(e.message);}
+                }
+            }
+            function bindSelectionNavigation(viewport,body,list){
+                let frame;
+                const buttons={};
+                const targets={};
+                for(const [direction, icon] of [['up','keyboard_arrow_up'],['down','keyboard_arrow_down']]){
+                    const button=buttonD(viewport,icon,'',()=>{
+                        const heading=targets[direction];
+                        if(!heading?.isConnected)return;
+                        body.scrollBy({top:heading.getBoundingClientRect().top-body.getBoundingClientRect().top-6,behavior:'instant'});
+                        heading.focus({preventScroll:true});
+                        queue();
+                    },true);
+                    button.classList.add('lfd-binding-jump','lfd-binding-jump-'+direction);
+                    button.hidden=true;buttons[direction]=button;
+                }
+                const render=()=>{
+                    frame=null;
+                    const bounds=body.getBoundingClientRect();
+                    const above=[],below=[];
+                    for(const head of list.querySelectorAll('details[data-selected] > summary')){
+                        const rect=head.getBoundingClientRect();
+                        if(!rect.height)continue;
+                        if(rect.bottom<=bounds.top+1)above.push(head);
+                        else if(rect.top>=bounds.bottom-1)below.push(head);
+                    }
+                    for(const [direction,heading] of [['up',above.at(-1)],['down',below[0]]]){
+                        const btn=buttons[direction];
+                        targets[direction]=heading;btn.hidden=!heading||!bounds.height;
+                        if(!heading)continue;
+                        const name=nodeName(heading.parentElement.dataset.bindingTarget);
+                        const label=(direction==='up'?trD('Selected above: ','Selección arriba: '):
+                            trD('Selected below: ','Selección abajo: '))+name;
+                        btn.title=label;btn.setAttribute('aria-label',label);
+                    }
+                };
+                const queue=()=>{if(!frame)frame=requestAnimationFrame(render);};
+                body.addEventListener('scroll',queue,{passive:true});
+                list.addEventListener('toggle',queue,true);
+                const resize=new ResizeObserver(queue);
+                resize.observe(body);resize.observe(list);
+                closeBindingNavigation=()=>{
+                    if(frame)cancelAnimationFrame(frame);
+                    resize.disconnect();body.removeEventListener('scroll',queue);list.removeEventListener('toggle',queue,true);
+                    closeBindingNavigation=null;
+                };
+                return queue;
+            }
+            function renderDesigner(){
+                const host=designPanel?.inside_vue?.$el;
+                if(!host||!designMode?.selected||!Project||disposed)return;
+                cancelBindingDrag?.();folderBindingPicker?.close();closeBindingEditor?.();closeBindingNavigation?.();clearPreview(designTab===2);
+                const def=readDesign(),names=rememberBindingNames(Project,def.bindings),top=host.querySelector('.lfd-body')?.scrollTop||0,tabChanged=host.dataset.tab!==String(designTab);
+                syncDesignBindings=null;syncBindingIcons=null;syncBindingTargets=null;
+                const previewFolds=designTab===2&&!tabChanged ? new Set([...host.querySelectorAll('details[data-section]:not([open])')].map(section=>section.dataset.section)) : null;
+                host.dataset.tab=designTab;
+                const focused=document.activeElement,focusId=host.contains(focused)?focused.closest('[data-property]')?.dataset.property:null;
+                disposeDesignNumbers(host);host.replaceChildren();
+                const toolbar=elD(host,'div','lfd-sticky-toolbar');
+                const tabs=elD(toolbar,'div',window.LightManagerUI?'lfd-tabs lf-compact-tabs':'lfd-tabs lfd-tabs-standalone');
+                [trD('Controls','Controles'),trD('Bindings','Vínculos'),trD('Preview','Probar')].forEach((name,i)=>{
+                    const b=elD(tabs,'button','',name);
+                    b.type='button';
+                    b.setAttribute('aria-pressed',String(designTab===i));
+                    b.onclick=()=>{
+                        if(designTab===i)return;
+                        const restoreFocus=document.activeElement===b;
+                        designTab=i;designQuery='';renderDesigner();
+                        if(restoreFocus)host.querySelector('.lfd-tabs [aria-pressed=true]')?.focus({preventScroll:true});
+                    };
+                });
+                const viewport=designTab===1?elD(host,'div','lfd-binding-viewport'):host;
+                const body=elD(viewport,'div','lfd-body');
+                if(Project[designKey]&&!core.sceneDefinition(Project))return elD(body,'p','lfd-error',trD('Unknown definition version','Versión desconocida'));
+                const bar=elD(toolbar,'div','lfd-actions lfd-panel-actions lf-search-toolbar');
+                if(designTab===0){
+                    if(def.properties.length||def.control_sections?.length)designSearch(bar,trD('Find control','Buscar control'),()=>filterControls(body));
+                    buttonD(bar,'create_new_folder',trD('New section','Nueva sección'),()=>editControlSection(def),true).classList.add('lfd-create','lf-search-toolbar-action');
+                    buttonD(bar,'add',trD('New control','Nuevo control'),()=>editProperty(def,def.properties.length),!!def.properties.length).classList.add('lfd-create','lf-search-toolbar-action');
+                    if(!def.properties.length&&!def.bindings.length&&['Waist','Head','Right Tool','leftItem'].every(name=>Group.all.some(g=>g.name===name)))
+                        buttonD(bar,'person','PLAYER',playerDesign);
+                    if(!def.properties.length)elD(body,'p','',trD('Create controls here. Their values become the defaults for new links.','Crea controles aquí. Sus valores serán los iniciales de cada enlace.'));
+                    const controlsList=elD(body,'div','lfd-control-list');
+                    drawControls(controlsList,Project,core.sceneValues(def),(p,v)=>{p.value=v;saveDesign(def);},(row,p,layout)=>propertyActions(row,p,def,layout),true,def);
+                    bindControlLayoutDrag(controlsList);
+                    const closed=designControlFolders.get(Project)||new Set();
+                    designControlFolders.set(Project,closed);
+                    for(const section of body.querySelectorAll('details[data-section]')){
+                        section.firstElementChild.addEventListener('click',event=>{
+                            if(event.target.closest('button,.lfd-section-drag'))return;
+                            if(section.open)closed.add(section.dataset.section);
+                            else closed.delete(section.dataset.section);
+                        });
+                    }
+                    filterControls(body);
+                }else if(designTab===1){
+                    if(def.bindings.length)designSearch(bar,trD('Find binding','Buscar vínculo'),()=>filter());
+                    buttonD(bar,'add',trD('Add binding','Vincular'),()=>editBinding(def,def.bindings.length),!!def.bindings.length).classList.add('lfd-create','lfd-add-binding','lf-search-toolbar-action');
+                    const drop=buttonD(body,'link',trD('Drag an object from the Outliner','Arrastra un objeto del Outliner'),()=>editBinding(def,def.bindings.length));
+                    drop.classList.add('lfd-binding-drop');
+                    drop.dataset.bindingDrop='new';
+                    drop.applyBindingDrop=node=>{
+                        const active=body.querySelector('.lfd-binding-draft:not([hidden]) [data-binding-drop="target"]');
+                        if(active)active.applyBindingDrop(node);
+                        else editBinding(def,def.bindings.length,undefined,node.uuid);
+                    };
+                    elD(body,'section','lfd-binding-draft lfd-binding-new').hidden=true;
+                    const list=elD(body,'div','lfd-bindings-list');
+                    const queueBindingNavigation=bindSelectionNavigation(viewport,body,list);
+                    const project=Project, view=bindingView(project);
+                    syncDesignBindings=(force=false)=>{
+                        if(project!==Project||!list.isConnected)return;
+                        const next=designerSelectedIds();
+                        const changed=view.selected.size!==next.size||[...next].some(id=>!view.selected.has(id));
+                        if(!force&&!changed)return;
+                        if(changed&&activeBindingFolder&&next.size&&!next.has(activeBindingFolder))suspendBindingEditor?.();
+                        for(const section of list.querySelectorAll(':scope > details[data-binding-target]')){
+                            const target=section.dataset.bindingTarget,chosen=next.has(target);
+                            if(chosen&&!view.selected.has(target))view.open.add(target);
+                            section.open=view.open.has(target);
+                            section.toggleAttribute('data-selected',chosen);
+                            const head=section.firstElementChild;
+                            if(chosen)head.setAttribute('aria-current','true');
+                            else head.removeAttribute('aria-current');
+                        }
+                        view.selected=next;
+                        queueBindingNavigation();
+                    };
+                    const bindingRows=[], icons=[];
+                    const iconKey=node=>[node?.icon,node?.color,node?.type,node?.light_type,typeof settings!=='undefined'&&settings.outliner_colors?.value].join('|');
+                    const buildIcon=target=>{
+                        const icon=bindingObjectIcon(target);icon.classList.add('lfd-binding-object-icon');return icon;
+                    };
+                    syncBindingIcons=()=>{
+                        if(!designMode?.selected||designTab!==1||Project!==project||!list.isConnected)return;
+                        for(const entry of icons){
+                            const key=iconKey(OutlinerNode.uuids[entry.target]);
+                            if(key===entry.key)continue;
+                            const next=buildIcon(entry.target);
+                            entry.node.replaceWith(next);entry.node=next;entry.key=key;
+                        }
+                    };
+                    const filter=()=>{
+                        const terms=designQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+                        for(const [row,haystack] of bindingRows){
+                            row.hidden=row.firstElementChild.getAttribute('aria-expanded')!=='true'&&!terms.every(term=>haystack.includes(term));
+                        }
+                        let hits=0;
+                        for(const folder of list.querySelectorAll(':scope > details')){
+                            folder.hidden=!folder.querySelector('.lfd-binding:not([hidden])');
+                            if(!folder.hidden)hits++;
+                        }
+                        empty.hidden=hits>0||!terms.length;
+                        queueBindingNavigation();
+                    };
+                    {
+                        const groups=new Map();
+                        def.bindings.forEach((b,i)=>{
+                            const title=nodeName(b.target,b.targetLabel),name=b.channel.startsWith('uniform.')?b.channel.slice(8):channelsD[b.channel]||b.channel;
+                            const source=def.properties.find(p=>b.expr==='v.'+p.id);
+                            const status=bindingNode(b.target)?'':core.unassignedBindingTarget(b.target)?trD('Unassigned','Sin asignar'):trD('Object missing','Objeto ausente');
+                            const haystack=[title,status,name,b.expr,source?.name||''].join(' ').toLowerCase();
+
+                            if(!groups.has(b.target))groups.set(b.target,{title,status,items:[]});
+                            groups.get(b.target).items.push({b,i,name,haystack});
+                        });
+                        syncBindingTargets=()=>{
+                            if(!designMode?.selected||designTab!==1||Project!==project||!list.isConnected)return;
+                            for(const [id,{title,status}] of groups){
+                                const node=bindingNode(id);
+                                if(node)names.set(id,node.name);
+                                if(!!node===!!status||(node&&node.name!==title)){
+                                    suspendBindingEditor?.();renderDesigner();return;
+                                }
+                            }
+                        };
+                        for(const [target,{title,status,items}] of groups){
+                            const section=elD(list,'details','lf-native-disclosure lf-panel-disclosure lf-disclosure-controls');
+                            section.dataset.bindingTarget=target;section.dataset.bindingDrop='folder';
+                            section.applyBindingDrop=node=>assignBindingFolder(target,node?.uuid);
+                            const head=elD(section,'summary');
+                            const symbol=buildIcon(target);head.append(symbol);icons.push({target,node:symbol,key:iconKey(OutlinerNode.uuids[target])});
+                            const caret=elD(head,'i','material-icons lfd-folder-caret','chevron_right');
+                            caret.setAttribute('aria-hidden','true');
+                            const heading=elD(head,'span','lf-subsection-title lfd-binding-object-title',title);
+                            if(status){
+                                section.dataset.bindingState=core.unassignedBindingTarget(target)?'unassigned':'missing';
+                                elD(heading,'small','lfd-binding-object-state',status);
+                                heading.title=title+' · '+status;
+                            }
+                            elD(head,'small','',items.length);
+                            head.addEventListener('click',event=>{
+                                event.preventDefault();
+                                const selected=designerSelectedIds().has(target);
+                                const exists=!!bindingNode(target);
+                                const collapse=section.open&&(event.target===caret||selected||!exists);
+                                if(suspendBindingEditor&&(activeBindingFolder!==target||collapse))suspendBindingEditor();
+                                if(collapse){
+                                    view.open.delete(target);section.open=false;
+                                }else{
+                                    view.open.add(target);section.open=true;
+                                    if(exists){focusBindingTarget(target);syncDesignBindings?.();}
+                                }
+                            });
+                            const actions=event=>{
+                                event.preventDefault();event.stopPropagation();
+                                showDesignMenu(head,[
+                                    {id:'retarget_bindings',icon:'drive_file_move',name:status?trD('Assign object','Asignar objeto'):trD('Change object','Cambiar objeto'),click:()=>openBindingFolderPicker(target,head)},
+                                    ...(!status?[{id:'unassign_bindings',icon:'link_off',name:trD('Unassign bindings','Desasignar vínculos'),click:()=>assignBindingFolder(target,null)}]:[]),
+                                    '_',
+                                    {id:'copy_bindings',icon:'content_copy',name:trD('Copy bindings','Copiar vínculos'),click:()=>copyBindingFolder(target)},
+                                    ...(designBindingClipboard.get(Project)?[status||designBindingClipboard.get(Project).target===target?
+                                        {id:'paste_bindings_to',icon:'content_paste',name:trD('Paste to object…','Pegar en objeto…'),click:()=>openBindingFolderPicker(null,head,{paste:true})}:
+                                        {id:'paste_bindings',icon:'content_paste',name:trD('Paste bindings here','Pegar vínculos aquí'),click:()=>assignBindingFolder(null,target,{paste:true})}]:[]),
+                                    '_',
+                                    {id:'remove_object_bindings',icon:'delete_outline',name:trD('Remove all bindings','Eliminar todos los vínculos'),click:()=>removeBindingFolder(target)}
+                                ],false,{position:event.type==='contextmenu'?event:head});
+                            };
+                            head.addEventListener('contextmenu',actions);
+                            head.addEventListener('keydown',event=>{
+                                if(event.key==='ContextMenu'||event.shiftKey&&event.key==='F10')actions(event);
+                            });
+                            for(const {b,i,name,haystack} of items){
+                                const source=def.properties.find(p=>'v.'+p.id===b.expr);
+                                const row=elD(section,'div','lfd-binding');
+                                row.dataset.bindingIndex=i;bindingRows.push([row,haystack]);
+                                const btn=buttonD(row,source?'link':'functions',name,()=>editBinding(def,i));
+                                btn.setAttribute('aria-expanded','false');
+                                const expression=elD(btn.lastChild,source?'small':'code',source?'lfd-binding-source':'',source?.name||b.expr);
+                                expression.title=b.expr;
+                                const detail=title+' / '+name+' ← '+(source?.name||b.expr);
+                                btn.title=detail;btn.setAttribute('aria-label',trD('Edit binding: ','Editar vínculo: ')+detail);
+                            }
+                            if(status)buttonD(section,'link',trD('Assign object','Asignar objeto'),event=>
+                                openBindingFolderPicker(target,event.currentTarget)).classList.add('lfd-binding-folder-assign');
+                            const add=buttonD(section,'add',trD('Add binding','Añadir vínculo'),
+                                ()=>editBinding(def,def.bindings.length,undefined,undefined,undefined,target));
+                            add.classList.add('lfd-binding-folder-add');add.setAttribute('aria-expanded','false');
+                        }
+                    }
+                    const empty=elD(list,'p','',trD('No matches','Sin resultados'));
+                    syncDesignBindings(true);
+                    filter();
+                    if(!def.properties.length)buttonD(list,'add',trD('New control','Nuevo control'),()=>createControlFromBindings()).classList.add('lfd-binding-control','lfd-empty-control');
+                    const draft=designBindingDrafts.get(Project);
+                    if(draft){
+                        designBindingDrafts.delete(Project);
+                        const current=draft.original?def.bindings.findIndex(b=>b.target===draft.original.target&&b.channel===draft.original.channel):def.bindings.length;
+                        if(current>=0)editBinding(def,current,undefined,undefined,draft);
+                    }
+                }else{
+                    const data=previewData.get(Project)||{};
+                    const state=previewValues(def,data);
+                    if(def.properties.length){
+                        bar.classList.add('lfd-preview-actions');
+                        const reset=elD(bar,'button','lfd-preview-reset',trD('Restore defaults','Restablecer valores'));
+                        reset.type='button';
+                        const glyph=Blockbench.getIconNode('replay');glyph.setAttribute('aria-hidden','true');reset.prepend(glyph);
+                        reset.setAttribute('aria-disabled',String(!state.controls.some(({p})=>!Object.is(state.values[p.id],core.normalizeSceneControlValue(p,p.value)))));
+                        reset.onclick=()=>{
+                            if(reset.getAttribute('aria-disabled')==='true')return;
+                            const restoreFocus=document.activeElement===reset;
+                            previewData.delete(Project);renderDesigner();
+                            if(restoreFocus)host.querySelector('.lfd-preview-reset')?.focus({preventScroll:true});
+                        };
+                    }else bar.hidden=true;
+                    const change=(p,v)=>{previewData.set(Project,{...data,[p.id]:v});renderDesigner();};
+                    change.reset=p=>{
+                        const remaining={...data};delete remaining[p.id];
+                        previewData.set(Project,remaining);renderDesigner();
+                    };
+                    const project=Project;
+                    let pendingPreview=0;
+                    change.live=(p,v)=>{
+                        if(pendingPreview)cancelAnimationFrame(pendingPreview);
+                        pendingPreview=requestAnimationFrame(()=>{
+                            pendingPreview=0;
+                            if(!disposed&&Project===project&&designMode.selected&&designTab===2&&body.isConnected)
+                                previewDesign(previewValues(def,{...data,[p.id]:v}));
+                        });
+                    };
+                    drawControls(elD(body,'div'),Project,state,change,undefined,false,def);
+                    if(previewFolds)for(const section of body.querySelectorAll('details[data-section]'))if(previewFolds.has(section.dataset.section))section.open=false;
+                    previewDesign(state);
+                }
+                if(focusId&&!tabChanged)restoreDesignFieldFocus(host,focusId,focused.classList.contains('lfd-exact')?'.lfd-exact':'.lfd-field > :first-child');
+                if(!host.querySelector('.lfd-binding-draft:not([hidden])'))body.scrollTop=tabChanged?0:top;
+            }
+            function startBindingDrag(event){
+                if(event.button!==0||!designMode?.selected||designTab!==1||event.target.closest('button,input:not(:disabled),[contenteditable],.outliner_toggle'))return;
+                const row=event.target.closest('#cubes_list li.outliner_node'),node=row&&OutlinerNode.uuids[row.id];
+                if(!node||![...Group.all,...Outliner.elements].includes(node))return;
+                cancelBindingDrag?.();
+                const project=Project,startX=event.clientX,startY=event.clientY,controller=new AbortController();
+                const config={signal:controller.signal,capture:true};
+                let helper,hover;
+                const cleanup=()=>{controller.abort();helper?.remove();hover?.classList.remove('lfd-drag-over');cancelBindingDrag=null;};
+                const targetAt=e=>{
+                    const hit=document.elementFromPoint(e.clientX,e.clientY)?.closest('[data-binding-drop]');
+                    return hit?.closest('.lfd-editor')===designPanel?.inside_vue?.$el&&hit.dataset.bindingTarget!==node.uuid?hit:null;
+                };
+                document.addEventListener('mousemove',e=>{
+                    if(!e.buttons||disposed||Project!==project||designTab!==1||!designMode.selected)return cleanup();
+                    if(!helper&&Math.hypot(e.clientX-startX,e.clientY-startY)<7)return;
+                    if(!helper)helper=elD(document.body,'div','lfd-drag-label',node.name);
+                    helper.style.left=e.clientX+12+'px';helper.style.top=e.clientY+12+'px';
+                    const hit=targetAt(e);
+                    if(hover!==hit){hover?.classList.remove('lfd-drag-over');hover=hit;hover?.classList.add('lfd-drag-over');}
+                },config);
+                document.addEventListener('mouseup',e=>{
+                    const hit=helper&&Project===project&&targetAt(e);
+                    cleanup();if(hit?.applyBindingDrop){e.preventDefault();hit.applyBindingDrop(node);}
+                },config);
+                document.addEventListener('keydown',e=>{if(e.key==='Escape')cleanup();},config);
+                window.addEventListener('blur',cleanup,config);
+                cancelBindingDrag=cleanup;
+            }
+            document.addEventListener('mousedown',startBindingDrag,true);
+            owned.push({delete(){document.removeEventListener('mousedown',startBindingDrag,true);cancelBindingDrag?.();}});
+            designMode=new Mode('lf_scene_design',{name:'Designer',icon:'kid_star',category:'edit',default_tool:'rotate_tool',selectElements:true,
+                condition:()=>!!window.Project&&designMode?.selected===true,
+                onSelect(){expandedControls?.close();designTab=0;designQuery='';Vue.nextTick(renderDesigner);scheduleDesignPoses();},onUnselect(){cancelBindingDrag?.();folderBindingPicker?.close();closeBindingEditor?.();closeBindingNavigation?.();designerMenu?.hide();clearPreview();}});
+            designPanel=new Panel('lf_scene_designer',{name:'Designer',icon:'kid_star',growable:true,resizable:true,
+                condition:{modes:['lf_scene_design'],project:true},default_position:{slot:'left_bar',height:540,folded:false},
+                component:{template:'<div class="lfd-ui lfd-editor"></div>',mounted(){this.$nextTick(renderDesigner);}}});
+            designPosePanel=new Panel('lf_scene_designer_poses',{name:trD('Poses','Poses'),icon:'accessibility',growable:false,resizable:false,
+                condition:{modes:['lf_scene_design'],project:true},
+                default_position:{slot:'right_bar',height:40,folded:false,sidebar_index:2},
+                component:{template:'<div class="lfd-ui lfd-pose-dock"></div>',mounted(){this.$nextTick(renderDesignPoses);}}});
+            const nativeUnselect=typeof SharedActions!=='undefined'&&SharedActions.actions?.unselect_all?.find(action=>
+                Array.isArray(action.condition?.modes)&&action.condition.modes.includes('edit'));
+            const modeLists=[Panels.outliner,Panels.transform,BarItems.rotate_tool,BarItems.move_tool,nativeUnselect].map(x=>x?.condition?.modes)
+                .filter((a,i,all)=>Array.isArray(a)&&all.indexOf(a)===i&&!a.includes(designMode.id));
+            modeLists.forEach(a=>a.push(designMode.id));
+            owned.push(designMode,designPanel,designPosePanel,Blockbench.on('select_project',()=>{Vue.nextTick(renderDesigner);scheduleDesignPoses();}),
+                Blockbench.on('update_selection',()=>{queueDesignerBindingSelection();queueDesignerSelectionGuide();}),
+                ...['finished_edit','undo','redo'].map(event=>Blockbench.on(event,()=>{
+                    scheduleDesignPoses();syncBindingIcons?.();syncBindingTargets?.();
+                })),
+                {delete(){clearDesignerSelectionGuide();designerSelectionGuide?.geometry.dispose();designerSelectionGuide?.material.dispose();
+                    if(bindingSelectionFrame)cancelAnimationFrame(bindingSelectionFrame);if(posePanelFrame)cancelAnimationFrame(posePanelFrame);folderBindingPicker?.close();closeBindingNavigation?.();closeBindingEditor?.();clearPreview();expandedControls?.close();designerMenu?.hide();designDialog?.hide();modeLists.forEach(a=>a.remove(designMode.id));if(designMode.selected)Modes.options.edit.select();}});
+            owned.push(Blockbench.addCSS( `
+                .lfd-ui{--lfd-line:color-mix(in srgb,var(--color-text) 11%,transparent);--lfd-soft:color-mix(in srgb,var(--color-accent) 14%,var(--color-ui));min-width:0;color:var(--color-text);container-type:inline-size;font-size:13px}
+                .lfd-binding-object-title{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis}
+                .lfd-binding-object-state{display:block;font-size:.85em;font-weight:normal;opacity:.75}
+                .lfd-editor{display:flex;flex-direction:column;overflow:hidden;height:100%;max-height:100%;background:var(--color-ui)}
+                .lfd-editor > .lfd-body,.lfd-binding-viewport > .lfd-body{flex:1 1 auto;min-height:0;overflow:auto}
+                .lfd-binding-viewport > .lfd-body:has(.lfd-binding-inline){overflow-anchor:none}
+                .lfd-binding-viewport{position:relative;display:flex;flex-direction:column;flex:1 1 auto;min-height:0}
+                .lfd-ui .lfd-binding-viewport > button.lfd-binding-jump{position:absolute;z-index:1;inset-inline-end:14px;background:var(--color-button);color:var(--color-accent);border:1px solid var(--color-border)}
+                .lfd-ui .lfd-binding-jump-up{top:3px}
+                .lfd-ui .lfd-binding-jump-down{bottom:3px}
+                .lfd-ui [hidden]{display:none!important}
+                :where(.lfd-ui) :is(button,input,select){box-sizing:border-box;margin:0;min-width:0;max-width:100%;font:inherit;border:0;outline-offset:-1px;box-shadow:none;border-radius:5px}
+                :where(.lfd-ui) button{display:flex;align-items:center;justify-content:center;gap:6px;min-height:27px;height:auto;padding:4px 8px;cursor:pointer;color:var(--color-text);background:var(--color-button)}
+                .lfd-ui i.material-icons{font-size:17px;flex:none}
+                .lfd-ui :is(button span,code,.lfd-row>label,summary span){min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+                .lfd-ui .lfd-sticky-toolbar{flex:none;z-index:2;background:transparent}
+                .lfd-ui .lfd-tabs{display:flex;border-bottom:1px solid var(--lfd-line)}
+                .lfd-ui .lfd-actions.lfd-panel-actions{padding:6px 9px}
+                .lfd-ui .lfd-search-mount{flex:1 1 0;min-width:0}
+                .lfd-ui .lfd-search-mount .light_manager_panel_search_input > .icon{color:var(--color-text)}
+                .lfd-ui .lfd-tabs-standalone{gap:2px;padding:5px;background:var(--color-back)}
+                .lfd-ui .lfd-tabs > button{flex:1 1 0;min-height:32px;white-space:nowrap;box-shadow:none}
+                .lfd-ui .lfd-actions.lfd-preview-actions{justify-content:flex-end;padding:5px 10px 7px;min-height:36px}
+                .lfd-ui .lfd-actions > .lfd-preview-reset{display:inline-flex;align-items:center;gap:6px;flex:0 1 auto;min-height:26px;padding:0 8px;background:transparent;color:var(--color-subtle_text);font-size:11px;box-shadow:none}
+                .lfd-ui .lfd-preview-reset .icon{font-size:15px}
+                .lfd-ui .lfd-actions > .lfd-preview-reset[aria-disabled=true]{cursor:default;opacity:.6}
+                .lfd-ui .lfd-actions > .lfd-preview-reset[aria-disabled=false]:hover{background:var(--color-hover);color:var(--color-text)}
+                .lfd-ui .lfd-actions > .lfd-preview-reset:focus-visible{outline:1px solid var(--color-accent)}
+                .lfd-ui .lfd-tabs-standalone button[aria-pressed=true]{background:var(--lfd-soft);color:var(--color-accent)}
+                .lfd-ui button.lfd-icon{flex:0 0 27px;width:27px;height:27px;padding:0;background:transparent;color:var(--color-subtle_text)}
+                .lfd-ui .lfd-body{padding:0 9px calc(10px + var(--lfd-binding-tail,0px))}
+                .lfd-ui .lfd-body>p,.lfd-ui .lfd-error{display:block;line-height:1.45;margin:4px 0;color:var(--color-subtle_text);overflow-wrap:anywhere}
+                .lfd-ui .lfd-error{color:var(--color-error)}
+                /* Shared Lightflow disclosure owns the card surface; low-specificity defaults for standalone Scene Links. */
+                :where(.lfd-ui details.lf-native-disclosure){border:1px solid var(--color-border);border-radius:8px;margin:3px 0;overflow:hidden;background:var(--color-ui)}
+                :where(.lfd-ui details.lf-native-disclosure[open]){background:var(--color-back);padding-bottom:4px}
+                :where(.lfd-ui details.lf-native-disclosure > summary){padding:0 7px;min-height:28px}
+                :where(.lfd-ui details.lf-native-disclosure > summary:hover){background:var(--color-hover)}
+                :where(.lfd-ui details.lf-native-disclosure[open] > summary){border-bottom:1px solid var(--color-border)}
+                :where(.lfd-ui details.lf-native-disclosure > :not(summary)){margin-inline:7px}
+                .lfd-ui summary{display:flex;align-items:center;gap:5px;cursor:pointer;font-weight:600;list-style:none;color:var(--color-text)}
+                .lfd-ui summary::-webkit-details-marker{display:none}
+                .lfd-ui summary:focus-visible{outline:2px solid var(--color-accent);outline-offset:-2px}
+                .lfd-ui summary .lfd-folder-caret{order:1;color:var(--color-subtle_text);margin:0}
+                .lfd-ui summary .lfd-binding-object-icon{display:inline-grid;place-items:center;flex:0 0 16px;width:16px;height:16px;font-size:16px;line-height:1;margin:0;color:var(--color-text)}
+                .lfd-ui summary .lfd-binding-object-icon svg{width:16px;height:16px}
+                .lfd-ui details[open]>summary .lfd-folder-caret{transform:rotate(90deg)}
+                .lfd-ui summary small{margin-inline-start:auto;font-weight:400;color:var(--color-subtle_text);font-size:11px}
+                .lfd-ui .lfd-control-section>summary>.lf-subsection-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+                .lfd-ui .lfd-control-section>summary>.lfd-section-icon{display:inline-grid;place-items:center;flex:0 0 16px;width:16px;height:16px;font-size:16px;line-height:1;margin:0;color:var(--color-text)}
+                .lfd-ui .lfd-control-section>summary>.lfd-section-icon svg,.lfd-ui .lfd-control-section>summary>svg.lfd-section-icon{width:16px;height:16px}
+                .lfd-ui .lfd-control-section>summary>.lfd-section-more{order:2;display:grid;place-items:center;--lf-action-size:24px;flex:0 0 24px;inline-size:24px;block-size:24px;min-inline-size:24px;min-block-size:24px;max-block-size:24px;box-sizing:border-box;padding:0;background:transparent;color:var(--color-subtle_text)}
+                .lfd-ui .lfd-control-section>summary>.lfd-section-more>i{margin:0;font-size:17px;line-height:1}
+                .lfd-ui .lfd-control-section>summary>.lfd-section-more:hover{background:var(--color-button);color:var(--color-text)}
+                .lfd-ui .lfd-control-section>summary>.lfd-section-drag{order:1;flex:0 0 16px;width:16px;height:16px;line-height:1;font-size:16px;margin:0;cursor:grab;color:var(--color-subtle_text)}
+                .lfd-ui .lfd-control-section>summary>.lfd-section-drag:hover{color:var(--color-text)}
+                .lfd-ui .lfd-row>label.lfd-control-drag{cursor:grab}
+                .lfd-ui .lfd-control-list [data-lfd-drop]{position:relative}
+                .lfd-ui .lfd-control-list [data-lfd-drop="into"]{outline:2px solid var(--color-accent);outline-offset:-2px}
+                .lfd-ui .lfd-control-list [data-lfd-drop="before"]::before,.lfd-ui .lfd-control-list [data-lfd-drop="after"]::after{
+                    content:'';position:absolute;inset-inline:0;z-index:2;height:2px;background:var(--color-accent);pointer-events:none
+                }
+                .lfd-ui .lfd-control-list [data-lfd-drop="before"]::before{top:0}
+                .lfd-ui .lfd-control-list [data-lfd-drop="after"]::after{bottom:0}
+                .lfd-ui .lfd-ungroup-drop:not([hidden]){display:grid;place-items:center;min-height:33px;margin:6px 0;padding:4px 8px;border:1px dashed var(--color-border);border-radius:7px;color:var(--color-subtle_text);text-align:center}
+                .lfd-ui .lfd-ungroup-drop[hidden]{display:none}
+                .lfd-ui :is(.lfd-row,.lfd-field,.lfd-actions,.lfd-binding,.lfd-search,.lfd-float-head){display:flex;gap:4px;align-items:center;min-width:0}
+                .lfd-ui .lfd-actions{gap:6px;padding:8px 0}
+                .lfd-ui .lfd-actions:empty{display:none}
+                .lfd-ui .lfd-actions button:not(.lfd-icon){flex:1}
+                .lfd-ui .lfd-actions .lfd-create{background:var(--color-accent);color:var(--color-accent_text)}
+                .lfd-ui .lfd-actions .lfd-create.lf-square-action{--lf-action-size:var(--lf-search-size,32px)}
+                .lfd-ui .lfd-create.lf-square-action{display:grid;place-items:center;flex:0 0 var(--lf-action-size,28px);inline-size:var(--lf-action-size,28px);block-size:var(--lf-action-size,28px);min-inline-size:var(--lf-action-size,28px);min-block-size:var(--lf-action-size,28px);padding:0}
+                .lfd-ui .lfd-create.lf-square-action>i{margin:0;display:grid;place-items:center;inline-size:18px;block-size:18px;line-height:1}
+                .lfd-ui .lfd-actions .lfd-create:hover{filter:brightness(1.15)}
+                .lfd-ui .lf-search-toolbar .lf-search-toolbar-action.lf-square-action{border-radius:var(--lf-search-radius,8px);border:1px solid var(--color-border);background:var(--color-back);color:var(--color-accent)}
+                .lfd-ui .lf-search-toolbar .lf-search-toolbar-action.lf-square-action:hover{filter:none;background:color-mix(in srgb,var(--color-accent) 10%,var(--color-back));border-color:color-mix(in srgb,var(--color-accent) 45%,var(--color-border))}
+                .lfd-ui .lfd-tools{padding:4px 0}
+                .lfd-ui .lfd-instance-scope{font-size:.82em;font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--color-text)}
+                .lfd-ui .lfd-tools .lfd-float-trigger{margin-inline-start:auto}
+                .lfd-ui .lfd-search{flex:1 1 0;padding:0 6px;color:var(--color-subtle_text);background:var(--color-back);border-radius:5px}
+                .lfd-ui .lfd-search input[type=search]{height:28px;border:none;background:transparent;padding-left:1px}
+                .lfd-ui .lfd-row{min-height:33px;padding:2px 0 2px 6px;border-radius:5px}
+                .lfd-ui .lfd-row>label{flex:0 1 39%;font-size:12px;line-height:25px;cursor:pointer}
+                .lfd-ui .lfd-row:has(:disabled)>.lfd-field,.lfd-ui .lfd-row:has(:disabled)>label{opacity:.52}
+                .lfd-ui .lfd-row:has(.lfd-switch)>label{flex:1}
+                .lfd-ui .lfd-row:has(.lfd-switch) .lfd-field{flex:none}
+                .lfd-ui .lfd-row:not(:has(.lfd-more)){padding-right:4px}
+                .lfd-ui .lfd-field{flex:1;justify-content:flex-end;position:relative}
+                .lfd-ui .lfd-field :is(input,select,textarea),.lfd-ui .lfd-search input{width:100%;flex:1;height:26px;padding:3px 7px;background:var(--color-back);color:var(--color-text);font-size:12px;accent-color:var(--color-accent)}
+                .lfd-ui .lfd-field textarea.lfd-text-value{
+                    box-sizing:border-box;min-inline-size:0;block-size:auto;min-block-size:26px;
+                    max-block-size:74px;field-sizing:content;resize:none;overflow:auto;
+                    font-family:inherit;line-height:16px;white-space:pre-wrap;overflow-wrap:anywhere
+                }
+                .lfd-ui .lfd-field select{appearance:none;padding-right:23px;cursor:pointer;text-overflow:ellipsis}
+                .lfd-ui .lfd-choice{flex:1;min-width:0;justify-content:space-between;font-size:12px;min-height:26px;padding:0 7px;background:var(--color-back)}
+                .lfd-ui .lfd-slider-row{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:4px;row-gap:1px}
+                .lfd-ui .lfd-slider-row:has(>.lfd-more){grid-template-columns:minmax(0,1fr) auto auto}
+                .lfd-ui .lfd-slider-row .lfd-field{display:contents}
+                .lfd-ui .lfd-slider-row .lfd-exact-control{grid-area:1/2}
+                .lfd-ui .lfd-exact-control.lf-controls{height:var(--lf-input-h,28px)!important;width:72px!important}
+                .lfd-ui .lfd-exact-control input.lfd-exact{padding-inline-end:18px;background:transparent}
+                .lfd-ui .lfd-number-control.lf-controls{flex:0 1 100px!important;width:100px!important;max-width:100%;min-width:0}
+                .lfd-ui .lfd-slider-row .lfd-more{grid-area:1/3}
+                .lfd-ui .lfd-snap-points{grid-area:3/1/4/-1;min-width:0}
+                .lfd-ui .lfd-snap-points .lfd-mark-start{justify-content:flex-start}
+                .lfd-ui .lfd-snap-points .lfd-mark-end{justify-content:flex-end}
+                .lfd-ui .lfd-snap-points .lfd-mark-label{flex:none;max-inline-size:76px}
+                .lfd-ui .lfd-slider-row input[type=range]{grid-column:1/-1;grid-row:2;padding:0;background:none;cursor:ew-resize;height:19px}
+                .lfd-ui .lfd-field input[type=color]{padding:1px;cursor:pointer}
+                .lfd-ui .lfd-switch{display:block;position:relative;width:29px;height:16px;margin:0 3px;flex:none}
+                .lfd-ui .lfd-switch input[type=checkbox]{position:absolute;inset:0;cursor:pointer;width:100%;height:100%;opacity:0;z-index:1}
+                .lfd-ui .lfd-switch span{display:block;height:100%;border-radius:12px;background:var(--color-button);padding:3px}
+                .lfd-ui .lfd-switch span:before{content:'';display:block;background:var(--color-text);width:10px;height:10px;border-radius:50%}
+                .lfd-ui .lfd-switch input:checked+span{background:var(--color-accent)}
+                .lfd-ui .lfd-switch input:checked+span:before{transform:translateX(13px);background:var(--color-accent_text)}
+                .lfd-ui .lfd-row:has(.lfd-swatch){--lfd-texture-size:28px}
+                .lfd-ui .lfd-row:has(.lfd-swatch)>.lfd-more{--lf-action-size:var(--lfd-texture-size);inline-size:var(--lfd-texture-size);block-size:var(--lfd-texture-size);min-inline-size:var(--lfd-texture-size);min-block-size:var(--lfd-texture-size);flex:0 0 var(--lfd-texture-size);padding:0;display:grid;place-items:center}
+                .lfd-ui .lfd-row:has(.lfd-swatch)>.lfd-more>i{margin:0}
+                .lfd-ui .lfd-field .lfd-swatch{flex:1;justify-content:flex-start;background:var(--color-back);font-size:12px;gap:6px;padding:0 4px;block-size:var(--lfd-texture-size);min-block-size:var(--lfd-texture-size)}
+                .lfd-ui .lfd-actions .lfd-add-binding:not(.lf-square-action){min-height:32px;padding-inline:8px}
+                .lfd-ui .lfd-actions .lfd-add-binding:not(.lf-square-action):only-child{flex:1}
+                .lfd-ui .lfd-binding-draft{border-radius:6px;background:var(--color-back);padding:9px;margin-bottom:8px}
+                .lfd-ui .lfd-binding-inline{margin:2px 7px 7px;padding:7px;background:var(--color-ui);border-inline-start:1px solid var(--color-border);border-radius:var(--lf-radius-control,8px)}
+                .lfd-ui .lfd-binding button[aria-expanded=true]{color:var(--color-accent)}
+                .lfd-ui .lfd-binding-draft .lf-code-editor{min-width:0}
+                .lfd-ui .lfd-binding-draft .lf-code-compact pre code{font-size:inherit!important;line-height:inherit!important;white-space:pre!important;overflow-wrap:normal;overflow:visible;text-overflow:clip}
+                .lfd-ui .lfd-binding-draft .lf-code-compact pre code *{white-space:inherit!important;overflow-wrap:inherit}
+                .lfd-ui .lfd-binding-utilities{margin:3px 0 6px;justify-content:space-between}
+                .lfd-ui .lfd-binding-inline .lfd-binding-control{width:auto;background:transparent;color:var(--color-subtle_text);margin:0 auto 0 0}
+                .lfd-ui :is(.lfd-binding-folder-add,.lfd-binding-folder-assign){width:calc(100% - 14px);justify-content:flex-start;margin:3px 7px 5px;color:var(--color-accent);background:transparent}
+                .lfd-ui :is(.lfd-binding-folder-add,.lfd-binding-folder-assign):is(:hover,[aria-expanded=true]){background:var(--color-button)}
+                .lfd-ui .lfd-binding-footer button.lfd-binding-delete{flex:0 0 27px;width:27px;height:27px;padding:0}
+                .lfd-ui .lfd-binding-footer button.lfd-binding-delete:hover{background:var(--color-hover);color:var(--color-error)}
+                .lfd-ui .lfd-binding-inline .lfd-binding-control:hover{background:var(--color-hover);color:var(--color-text)}
+                .lfd-ui .lfd-binding-control{justify-content:flex-start;width:100%;margin:3px 0 8px;padding-inline:8px}
+                .lfd-ui:has(.lfd-binding-draft:not([hidden])) .lfd-empty-control{display:none}
+                .lfd-ui .lfd-bindings-list > details[data-selected]{--lfd-selection-border:color-mix(in srgb,var(--color-accent) 68%,var(--color-border));border-color:var(--lfd-selection-border);outline:2px solid var(--lfd-selection-border);outline-offset:-2px}
+                .lfd-ui .lfd-bindings-list > details[data-selected] > summary{color:var(--color-accent)}
+                .lfd-ui .lfd-bindings-list > details[data-selected] > summary .lf-subsection-title{color:inherit}
+                .lfd-ui .lfd-binding-draft .lfd-target-actions button{justify-content:flex-start}
+                .lfd-ui .lfd-binding-draft .lfd-binding-status{margin:2px 0;font-size:12px;overflow-wrap:anywhere}
+                .lfd-ui .lfd-binding-drop{width:100%;justify-content:flex-start;margin:0 0 8px;color:var(--color-subtle_text);background:var(--color-back);font-size:12px}
+                .lfd-ui .lfd-drag-over{outline:1px dashed var(--color-accent);outline-offset:-1px;color:var(--color-text);background:var(--lfd-soft)}
+                .lfd-drag-label{position:fixed;z-index:30;pointer-events:none;padding:5px 8px;border-radius:5px;color:var(--color-text);background:var(--color-button);font-size:12px}
+                .lfd-ui .lfd-swatch img.icon{flex:none;object-fit:contain;image-rendering:pixelated;width:23px;height:23px;background:var(--color-button);border-radius:3px;margin:0}
+                .lfd-ui .lfd-swatch i:not(.lf-menu-caret){color:var(--color-subtle_text)}
+                .lfd-ui .lfd-swatch .lf-menu-caret{margin-inline-start:auto}
+                .lfd-ui .lfd-binding button:first-child{flex:1;justify-content:flex-start;text-align:left;background:var(--color-button);margin:2px 0;width:100%;padding:5px 7px;gap:9px}
+                .lfd-ui .lfd-binding button:first-child i{color:var(--color-accent)}
+                .lfd-pose-dock{padding:5px 7px 6px;background:var(--color-ui);}
+                .lfd-pose-dock .lfd-pose-toolbar{display:flex;align-items:center;gap:3px;min-width:0;}
+                .lfd-pose-dock .lfd-pose-toolbar .lf-square-action{flex:0 0 27px;width:27px;height:27px;display:grid;place-items:center;border-radius:var(--lf-radius-control,8px);}
+                .lfd-pose-dock .lfd-pose-picker{display:grid;grid-template-columns:16px minmax(0,1fr) 16px;align-items:center;flex:1;min-width:0;height:27px;background:var(--color-back);gap:5px;padding:0 6px;border-radius:var(--lf-radius-control,8px);}
+                .lfd-pose-picker > span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:start;}
+                .lfd-pose-dock .lfd-pose-picker > i{align-self:center;justify-self:center;margin:0;}
+                @container (max-width:235px){.lfd-pose-dock .lfd-pose-picker{grid-template-columns:minmax(0,1fr) 16px}.lfd-pose-picker > i:first-child{display:none}}
+                .lfd-pose-empty{flex:1;min-width:0;margin:0 4px;color:var(--color-subtle_text);font-size:12px;}
+                .lfd-ui .lfd-binding>button:first-child>span{flex:1}.lfd-ui .lfd-binding code,.lfd-ui .lfd-binding-source{display:block;color:var(--color-subtle_text);font-size:11px;line-height:1.35;overflow:hidden;text-overflow:ellipsis;margin-top:1px}
+                .lfd-ui code{display:block;font-size:11px;color:var(--color-subtle_text);margin-top:2px}
+                .lfd-ui .lfd-more{color:var(--color-text);opacity:.82}
+                /* Keep the folder surface stable so each control retains its own hover contrast. */
+                .lfd-ui :is(.lfd-row,.lfd-binding):is(:hover,:focus-within) .lfd-more{opacity:1}
+                .lfd-ui .lfd-row:has(.lfd-more)>label:hover{color:var(--color-accent)}
+                .lfd-ui button:not(:disabled):not(.lf-compact-tabs > button):hover,.lfd-ui .lfd-field :is(select,.lfd-swatch):not(:disabled):hover{background-color:var(--color-selected);color:var(--color-light)}
+                .lfd-ui details.lf-disclosure-controls :is(.lfd-swatch,.lfd-choice,select,textarea.lfd-text-value,input:not([type=range],[type=checkbox],.lfd-exact),.lfd-more,.lfd-binding button:first-child,.lfd-field button.lfd-icon){
+                    background:var(--lf-folder-control-bg,color-mix(in srgb,var(--color-back) 45%,var(--color-button)));color:var(--color-text);opacity:1
+                }
+                .lfd-ui details.lf-disclosure-controls :is(.lfd-swatch,.lfd-choice,select,.lfd-more,.lfd-binding button:first-child,.lfd-field button.lfd-icon):not(:disabled):hover{
+                    background:var(--lf-folder-control-hover,var(--color-button));color:var(--color-text)
+                }
+                .lfd-ui details.lf-disclosure-controls .lfd-switch input:not(:checked)+span{background:var(--lf-folder-control-bg,color-mix(in srgb,var(--color-back) 45%,var(--color-button)))}
+                .lfd-ui details.lf-disclosure-controls .lfd-row:has(:disabled)>.lfd-field{opacity:.62}
+                .lfd-ui button:disabled{cursor:default}
+                .lfd-ui :focus-visible:not(.lfd-exact,.lf-slider-track),.lfd-ui .lfd-switch input:focus-visible+span{outline:1px solid var(--color-accent);outline-offset:-1px}
+                .lfd-float{position:fixed;z-index:20;top:12vh;right:min(30vw,350px);width:min(348px,94vw);max-height:80vh;display:flex;flex-direction:column;outline:1px solid var(--lfd-line);outline-offset:-1px;border-radius:9px;overflow:hidden;background:var(--color-ui)}
+                .lfd-float .lfd-float-head{cursor:move;background:var(--color-back);padding:6px 10px;gap:8px}
+                .lfd-float-head strong{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+                .lfd-float-head>i{color:var(--color-accent)}
+                .lfd-float-body{overflow:auto;padding:0 10px 6px}
+
+                @container(max-width:275px){.lfd-ui .lfd-row:has(.lfd-swatch){flex-wrap:wrap}.lfd-ui .lfd-row:has(.lfd-swatch)>label{flex-basis:100%;line-height:18px}}
+            `));
             const inspectorFields=[
                 {key:'position',icon:'open_with',label:t("position"),poseLabel:t("offset"),step:.25,reset:0},
                 {key:'rotation',icon:'sync',label:t("rotation"),poseLabel:t("rotation"),step:1,reset:0},
@@ -4715,10 +8118,13 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                 beforeDestroy(){this.disposeForm();}
             };
             inspector=new Panel('lightflow_scene_links_inspector',{name:t("scene_links"),icon:'kid_star',growable:true,resizable:true,
-                condition:{modes:['edit','render'],project:true},default_position:{slot:'right_bar',height:350,folded:false,attached_to:'transform',attached_index:1},
+                condition:{modes:['edit','render'],project:true,method:()=>Modes.render||
+                    !window.LightManagerUI?.workspace?.canDockEditInspector?.()||
+                    window.LightManagerUI.workspace.isEditInspector('lightflow_scene_links_inspector')},
+                default_position:{slot:'right_bar',height:350,folded:false,attached_to:'transform',attached_index:1},
                 component:{
                     components:{'lf-scene-vector':sceneVectorComponent},
-                    data(){return {currentId:'',rootId:'',name:'',rootName:'',pose:false,renderMode:false,sharedVectors:false,status:'',statusKey:'ready',path:'',file:'',poseMode:'additive',modified:0,stats:null,materialLimit:false,hasTextureChoice:false,textureLabel:'',textureMenuOpen:false,hasSecondarySkinLayer:false,secondarySkinLayer:false,hasFlipbooks:false,animateFlipbooks:true,terrainLayers:[],terrainLayerId:'',sceneTexts:[],sceneTextId:'',sceneTextLocked:false,sceneTextAvailable:false,animations:[],animationId:'',playing:false,playbackTime:0,animationLength:0,loop:false,values:{position:[0,0,0],rotation:[0,0,0],scale:[1,1,1]},fields:inspectorFields};},
+                    data(){return {currentId:'',rootId:'',name:'',rootName:'',pose:false,renderMode:false,sharedVectors:false,status:'',statusKey:'ready',path:'',file:'',poseMode:'additive',modified:0,stats:null,materialLimit:false,hasTextureChoice:false,textureLabel:'',choiceMenu:'',hasSecondarySkinLayer:false,secondarySkinLayer:false,hasFlipbooks:false,animateFlipbooks:true,terrainLayers:[],terrainLayerId:'',sceneTexts:[],sceneTextId:'',sceneTextLocked:false,sceneTextAvailable:false,animations:[],animationId:'',playing:false,playbackTime:0,animationLength:0,loop:false,values:{position:[0,0,0],rotation:[0,0,0],scale:[1,1,1]},fields:inspectorFields};},
                     computed:{
                         terrainLayer(){return this.terrainLayers.find(layer=>layer.id===this.terrainLayerId)||null;},
                         sceneText(){return this.sceneTexts.find(text=>text.id===this.sceneTextId)||null;}
@@ -4726,7 +8132,8 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                     methods:{
                         syncSelection(){
                             const element=selected(),root=rootOf(element);
-                            if(this.currentId!==element?.uuid||this._textureMenuProject!==Project)this.closeTextureMenu();
+                            this.$nextTick?.(()=>renderReceiver(this.$refs.parameters,root));
+                            if(this.currentId!==element?.uuid||this._choiceMenuProject!==Project)this.closeChoiceMenu();
                             this.sharedVectors=typeof InputForm!=='undefined'&&typeof FormElement!=='undefined'&&!!FormElement.types?.custom_vector&&!!window.LightManagerUI?.formDesign?.vector;
                             this.currentId=element?.uuid||'';this.rootId=root?.uuid||'';this.pose=element?.type==='lightflow_pose_group';this.renderMode=!!Modes.render;
                             this.name=element?.name||'';this.rootName=root?.name||'';this.status=root?statusText(root):'';this.statusKey=root?._lightflowStatus||'ready';
@@ -4735,14 +8142,15 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                             this.values={position:element?.position?.slice()||[0,0,0],rotation:element?.rotation?.slice()||[0,0,0],scale:element?.scale?.slice()||[1,1,1]};
                             this.stats=root?._lightflowManifest||null;this.materialLimit=!!root?._lightflowMaterialLimit;
                             const resources=activeMounts.get(root);
-                            const texts=!this.pose&&mountedSceneTexts.get(root);
-                            const textOverrides=texts?core.readSceneTextOverrides(root.scene_text_overrides):null;
-                            this.sceneTexts=texts?[...texts].map(([id,{source,node}])=>({
+                            const records=mountedSceneTexts.get(root);
+                            const texts=records?core.sceneTextEntriesForPose(records,this.pose?element:null):[];
+                            const textOverrides=texts.length?core.readSceneTextOverrides(root.scene_text_overrides):null;
+                            this.sceneTexts=texts.map(([id,{source,node}])=>({
                                 id,name:source.name||t('scene_text'),visible:node.visible,overridden:textOverrides.has(id)
-                            })):[];
-                            const textId=selectedSceneTexts.get(root);
-                            this.sceneTextId=texts?.has?.(textId)?textId:this.sceneTexts[0]?.id||'';
-                            this.sceneTextLocked=!!root?.locked;
+                            }));
+                            const textId=selectedSceneTexts.get(element);
+                            this.sceneTextId=this.sceneTexts.some(text=>text.id===textId)?textId:this.sceneTexts[0]?.id||'';
+                            this.sceneTextLocked=!!(root?.locked||element?.locked);
                             this.sceneTextAvailable=!!window.LightflowSceneText;
                             this.hasFlipbooks=(root?.include_geometry!==false||root?.include_billboards!==false)&&!!resources?.stillFrames.size;
                             this.animateFlipbooks=root?.animate_flipbooks!==false;
@@ -4762,17 +8170,58 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                             root?.forEachChild?.(child=>{if(child.type==='lightflow_pose_group'&&(child.pose_mode==='absolute'||child.position?.some(v=>v!==0)||child.rotation?.some(v=>v!==0)||child.scale?.some(v=>v!==1)))count++;});
                             this.modified=count;
                         },
-                        closeTextureMenu(){
-                            if(this._textureMenu?.node.isConnected)this._textureMenu.hide();
+                        closeChoiceMenu(){
+                            if(this._choiceMenu?.node.isConnected)this._choiceMenu.hide();
                         },
-                        chooseSceneText(){
-                            const root=selected();
-                            if(root?.uuid===this.rootId)selectedSceneTexts.set(root,this.sceneTextId);
+                        openChoiceMenu(kind,anchor,items,{textureSearch=false}={}){
+                            if(this.choiceMenu===kind){this.closeChoiceMenu();return;}
+                            this.closeChoiceMenu();
+                            const project=Project,element=selected();
+                            for(const item of items){
+                                if(typeof item.click!=='function')continue;
+                                const choose=item.click;
+                                item.click=()=>{
+                                    if(!disposed&&Project===project&&selected()===element&&anchor.isConnected)choose();
+                                };
+                            }
+                            const search=textureSearch&&window.LightManagerUI?.searchMenu;
+                            const menu=new Menu('lightflow_scene_link_'+kind,items,{
+                                searchable:!search&&(textureSearch||items.length>12),
+                                onClose:()=>{
+                                    if(this._choiceMenu!==menu)return;
+                                    this.choiceMenu='';
+                                    this._choiceMenu=null;
+                                    this._choiceMenuProject=null;
+                                }
+                            });
+                            this._choiceMenu=menu;this._choiceMenuProject=project;
+                            // Use the existing Lightflow-sized Blockbench menu on all inspector pickers.
+                            menu.node.classList.add('lf-links-choice-menu');
+                            menu.node.style.maxHeight='min(420px, calc(100vh - 56px))';
+                            menu.node.style.width='min(280px, calc(100vw - 16px))';
+                            menu.open(anchor);
+                            this.choiceMenu=kind;
+                            if(search)search(menu,Object.fromEntries(items.filter(item=>item.id).map(item=>[item.id,item])),anchor,{labeledSections:true,descriptions:true});
+                        },
+                        openSceneTextMenu(event){
+                            this.openChoiceMenu('scene_text',event.currentTarget,this.sceneTexts.map(text=>({
+                                name:text.name,icon:'text_fields',marked:this.sceneTextId===text.id,
+                                click:()=>{
+                                    selectedSceneTexts.set(selected(),text.id);
+                                    this.sceneTextId=text.id;
+                                }
+                            })));
+                        },
+                        sceneTextTarget(){
+                            const element=selected(),root=rootOf(element),id=this.sceneTextId;
+                            if(element?.uuid!==this.currentId||root?.uuid!==this.rootId||root.locked||element.locked||!this.sceneText)return null;
+                            const record=mountedSceneTexts.get(root)?.get(id);
+                            return record&&(record.pose??root)===element?{root,id,record}:null;
                         },
                         editSceneText(){
-                            const root=selected(),id=this.sceneTextId;
-                            const record=mountedSceneTexts.get(root)?.get(id);
-                            if(!record?.entry||root.locked)return;
+                            const target=this.sceneTextTarget();
+                            if(!target?.record.entry)return;
+                            const {root,id,record}=target;
                             const before=root.scene_text_overrides;
                             window.LightflowSceneText?.edit(Project,record.entry,edited=>{
                                 if(root.scene_text_overrides!==before)return false;
@@ -4784,8 +8233,9 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                             });
                         },
                         toggleSceneText(){
-                            const root=selected(),id=this.sceneTextId,record=mountedSceneTexts.get(root)?.get(id);
-                            if(!record)return;
+                            const target=this.sceneTextTarget();
+                            if(!target)return;
+                            const {root,id,record}=target;
                             const visible=!record.node.visible;
                             changeSceneTextOverride(root,id,record,patch=>{
                                 const next={...patch};
@@ -4795,11 +8245,20 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                             },visible?'show_scene_text':'hide_scene_text');
                         },
                         resetSceneText(){
-                            const root=selected(),id=this.sceneTextId,record=mountedSceneTexts.get(root)?.get(id);
-                            if(record)changeSceneTextOverride(root,id,record,()=>null,'reset_scene_text');
+                            const target=this.sceneTextTarget();
+                            if(target)changeSceneTextOverride(target.root,target.id,target.record,()=>null,'reset_scene_text');
                         },
-                        chooseTerrainLayer(event){
-                            const root=selected(),id=event.target.value;
+                        openTerrainLayerMenu(event){
+                            this.openChoiceMenu('terrain_layer',event.currentTarget,[
+                                {name:t("all_terrain_layers"),icon:'layers',marked:!this.terrainLayerId,click:()=>this.chooseTerrainLayer('')},
+                                ...this.terrainLayers.map(layer=>({
+                                    name:layer.name,icon:layer.hidden?'visibility_off':'layers',
+                                    marked:this.terrainLayerId===layer.id,click:()=>this.chooseTerrainLayer(layer.id)
+                                }))
+                            ]);
+                        },
+                        chooseTerrainLayer(id){
+                            const root=selected();
                             if(root?.uuid!==this.rootId)return;
                             if(id&&activeMounts.get(root)?.terrainLayers?.has(id))selectedTerrainLayers.set(root,id);
                             else selectedTerrainLayers.delete(root);
@@ -4823,7 +8282,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                         openTextureMenu(event){
                             const element=selected(),root=rootOf(element),project=Project,anchor=event.currentTarget;
                             if(!root||!this.hasTextureChoice)return;
-                            if(this.textureMenuOpen){this.closeTextureMenu();return;}
+                            if(this.choiceMenu==='texture'){this.closeChoiceMenu();return;}
                             const resources=activeMounts.get(root),pose=element!==root;
                             const defaultChoice=pose?'inherit_instance_texture':'source_default_texture';
                             const sourceTextures=resources?.result.model.textures||[];
@@ -4857,20 +8316,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                             }
                             const current=items.find(item=>item.id===(element.texture_override||defaultChoice));
                             if(current)current.marked=true;
-                            const search=window.LightManagerUI?.searchMenu;
-                            const menu=new Menu('lightflow_scene_link_texture',items,{searchable:!search,onClose:()=>{
-                                this.textureMenuOpen=false;
-                                this._textureMenu=null;
-                            }});
-                            this._textureMenu=menu;this._textureMenuProject=project;
-                            // Cap the list before opening so Blockbench never installs
-                            // its wheel handler for moving an oversized context menu.
-                            menu.node.classList.add('lf-links-texture-menu');
-                            menu.node.style.maxHeight='min(420px, calc(100vh - 56px))';
-                            menu.node.style.width='min(280px, calc(100vw - 16px))';
-                            menu.open(anchor);
-                            this.textureMenuOpen=true;
-                            search?.(menu,Object.fromEntries(items.filter(item=>item.id).map(item=>[item.id,item])),anchor,{labeledSections:true,descriptions:true});
+                            this.openChoiceMenu('texture',anchor,items,{textureSearch:true});
                         },
                         syncPlayback(){const root=OutlinerNode.uuids?.[this.rootId];this.playbackTime=animationTime(root);this.playing=!!root?._lightflowPlaying;},
                         chooseAnimation(event){setAnimation(selected(),event.target.value);},
@@ -4892,7 +8338,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                         openSource(){openAction.trigger();},refresh(){refreshAction.trigger();},relink(){relocateAction.trigger();},resetPose(){resetAction.trigger();},add(){showSourcePicker();}
                     },
                     mounted(){this.syncSelection();},
-                    beforeDestroy(){this.closeTextureMenu();},
+                    beforeDestroy(){this.closeChoiceMenu();},
                     template:`<div class="lf-links-inspector">
                         <div v-if="!currentId" class="lf-links-inspector-empty"><i class="material-icons">kid_star</i><strong>${t("build_a_scene_with_linked_projects")}</strong><p>${t("choose_an_instance_in_the_outliner_to_place_it_or_open_a_group_t")}</p><button type="button" @click="add"><i class="material-icons">add</i>${t("add_linked_scene")}</button></div>
                         <template v-else>
@@ -4903,6 +8349,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                                 <span v-if="!pose" class="lf-links-status" :class="'lf-links-status-'+statusKey"><span class="lf-links-status-dot"></span>{{ status }}</span>
                                 <button v-else type="button" class="lf-links-icon-action" @click="resetPose" :title="'${t("reset_group_pose")}'" :aria-label="'${t("reset_group_pose")}'"><i class="material-icons">restart_alt</i></button>
                             </div>
+                            <div v-if="!pose" ref="parameters" class="lfd-ui"></div>
                             <div v-if="!pose" class="lf-links-source-card">
                                 <div class="lf-links-source-title"><i class="material-icons">description</i><span :title="path+(stats ? ' · '+stats.groups.length+' ${t("groups")}, '+stats.elements.length+' ${t("elements")}, '+stats.textures.length+' ${t("textures")}' : '')">{{ file }}</span><span v-if="materialLimit" class="lf-links-material-badge" :title="'${t("source_material_overrides_are_not_linked_yet")}'">${t("textures_only")}</span></div>
                                 <div class="lf-links-source-actions" role="group" aria-label="${t("source_actions")}">
@@ -4911,8 +8358,8 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                                     <button type="button" class="lf-links-icon-action" @click="relink" :title="'${t("find_a_moved_source")}'" aria-label="${t("find")}"><i class="material-icons">folder_open</i></button>
                                 </div>
                             </div>
-                            <button v-if="hasTextureChoice" type="button" class="lf-links-texture-choice" aria-haspopup="menu" :aria-expanded="String(textureMenuOpen)" :aria-label="(pose ? '${t("bone_texture")}' : '${t("instance_texture")}')+' · '+textureLabel" :title="(pose ? '${t("bone_texture")}' : '${t("instance_texture")}')+' · '+textureLabel" @click="openTextureMenu">
-                                <i class="material-icons" aria-hidden="true">texture</i><span>{{ textureLabel }}</span><i class="material-icons" aria-hidden="true">expand_more</i>
+                            <button v-if="hasTextureChoice" type="button" class="lf-links-menu-choice" aria-haspopup="menu" :aria-expanded="String(choiceMenu==='texture')" :aria-label="(pose ? '${t("bone_texture")}' : '${t("instance_texture")}')+' · '+textureLabel" :title="(pose ? '${t("bone_texture")}' : '${t("instance_texture")}')+' · '+textureLabel" @click="openTextureMenu">
+                                <i class="material-icons" aria-hidden="true">texture</i><span>{{ textureLabel }}</span><i class="fas fa-caret-down lf-menu-caret" aria-hidden="true"></i>
                             </button>
                             <label v-if="!pose && hasSecondarySkinLayer" class="lf-links-skin-layer">
                                 <input type="checkbox" :checked="secondarySkinLayer" @change="toggleSecondarySkinLayer" @keydown.space.stop.prevent="!$event.repeat && $event.target.click()"> ${t("secondary_skin_layer")}
@@ -4920,22 +8367,24 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                             <label v-if="!pose && hasFlipbooks" class="lf-links-skin-layer" title="${t("animate_linked_textures_desc")}">
                                 <input type="checkbox" :checked="animateFlipbooks" @change="toggleFlipbooks" @keydown.space.stop.prevent="!$event.repeat && $event.target.click()"> ${t("animate_linked_textures")}
                             </label>
-                            <div v-if="terrainLayers.length > 1" class="lf-links-terrain-layers" role="group" aria-label="${t("terrain_layers")}">
+                            <div v-if="terrainLayers.length > 1" class="lf-links-terrain-layers lf-subsection-guide lf-component-subsection" role="group" aria-label="${t("terrain_layers")}">
                                 <label class="lf-links-section-label" for="lf-links-terrain-layer">${t("terrain_layers")}</label>
                                 <div class="lf-links-terrain-layer-row">
-                                    <select id="lf-links-terrain-layer" class="bb-select" v-model="terrainLayerId" @change="chooseTerrainLayer">
-                                        <option value="">${t("all_terrain_layers")}</option>
-                                        <option v-for="layer in terrainLayers" :key="layer.id" :value="layer.id">{{ layer.name }}</option>
-                                    </select>
+                                    <button id="lf-links-terrain-layer" class="lf-links-menu-choice" type="button" aria-haspopup="menu"
+                                        :aria-expanded="String(choiceMenu==='terrain_layer')" :aria-label="'${t("terrain_layers")}'+': '+((terrainLayer && terrainLayer.name) || '${t("all_terrain_layers")}')" @click="openTerrainLayerMenu">
+                                        <span>{{ (terrainLayer && terrainLayer.name) || '${t("all_terrain_layers")}' }}</span><i class="fas fa-caret-down lf-menu-caret" aria-hidden="true"></i>
+                                    </button>
                                     <button v-if="terrainLayer" type="button" class="lf-links-icon-action" :title="terrainLayer.hidden ? '${t("show_terrain_layer")}' : '${t("hide_terrain_layer")}'" :aria-label="(terrainLayer.hidden ? '${t("show_terrain_layer")}' : '${t("hide_terrain_layer")}')+' · '+terrainLayer.name" @click="toggleTerrainLayer"><i class="material-icons" aria-hidden="true">{{ terrainLayer.hidden ? 'visibility_off' : 'visibility' }}</i></button>
                                 </div>
                             </div>
-                            <div v-if="sceneTexts.length" class="lf-links-terrain-layers">
-                                <label class="lf-links-section-label" for="lf-links-scene-text">${t("scene_text")}</label>
+                            <div v-if="sceneTexts.length" class="lf-links-terrain-layers lf-subsection-guide lf-component-subsection">
+                                <label class="lf-links-section-label" :for="sceneTexts.length > 1 ? 'lf-links-scene-text' : null">${t("scene_text")}</label>
                                 <div class="lf-links-terrain-layer-row">
-                                    <select id="lf-links-scene-text" class="bb-select" v-model="sceneTextId" @change="chooseSceneText">
-                                        <option v-for="text in sceneTexts" :key="text.id" :value="text.id">{{ text.name }}</option>
-                                    </select>
+                                    <button v-if="sceneTexts.length > 1" id="lf-links-scene-text" class="lf-links-menu-choice" type="button" aria-haspopup="menu"
+                                        :aria-expanded="String(choiceMenu==='scene_text')" :aria-label="'${t("scene_text")}'+': '+(sceneText && sceneText.name)" @click="openSceneTextMenu">
+                                        <span>{{ sceneText && sceneText.name }}</span><i class="fas fa-caret-down lf-menu-caret" aria-hidden="true"></i>
+                                    </button>
+                                    <span v-else id="lf-links-scene-text" class="lf-links-single-choice" :title="sceneTexts[0].name">{{ sceneTexts[0].name }}</span>
                                     <button type="button" class="lf-links-icon-action" :disabled="sceneTextLocked || !sceneTextAvailable" title="${t('edit_scene_text')}" aria-label="${t('edit_scene_text')}" @click="editSceneText"><i class="material-icons" aria-hidden="true">edit</i></button>
                                     <button v-if="sceneText" type="button" class="lf-links-icon-action" :disabled="sceneTextLocked" :title="sceneText.visible ? '${t('hide_scene_text')}' : '${t('show_scene_text')}'" :aria-label="sceneText.visible ? '${t('hide_scene_text')}' : '${t('show_scene_text')}'" @click="toggleSceneText"><i class="material-icons" aria-hidden="true">{{ sceneText.visible ? 'visibility' : 'visibility_off' }}</i></button>
                                     <button v-if="sceneText && sceneText.overridden" type="button" class="lf-links-icon-action" :disabled="sceneTextLocked" title="${t('reset_scene_text')}" aria-label="${t('reset_scene_text')}" @click="resetSceneText"><i class="material-icons" aria-hidden="true">restart_alt</i></button>
@@ -4968,7 +8417,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                     mounted(){this.syncSelection();},
                     template:`<div class="lf-links-inspector lf-links-animation-panel">
                         <div class="lf-links-clock-head"><strong :title="rootName">{{ rootName }}</strong><span :title="'${t("evaluated_clip_time")}'">{{ time.toFixed(2) }} s</span></div>
-                        <button type="button" class="lf-links-animation-picker" @click="choose" aria-haspopup="menu" aria-label="${t("choose_linked_animations")}" :title="'${t("linked_clips")}: '+summary"><i class="material-icons">movie</i><span>{{ summary }}</span><i class="material-icons">arrow_drop_down</i></button>
+                        <button type="button" class="lf-links-animation-picker" @click="choose" aria-haspopup="menu" aria-label="${t("choose_linked_animations")}" :title="'${t("linked_clips")}: '+summary"><i class="material-icons">movie</i><span>{{ summary }}</span><i class="fas fa-caret-down lf-menu-caret" aria-hidden="true"></i></button>
                         <div class="lf-links-mode lf-links-clock-mode" role="group" :aria-label="'${t("animation_clock")}'"><button type="button" :class="{active:!locked}" :aria-pressed="!locked" @click="setClock(false)" :title="'${t("follow_the_native_timeline_plus_offset")}'"><i class="material-icons">timeline</i>Timeline</button><button type="button" :class="{active:locked}" :aria-pressed="locked" @click="setClock(true)" :title="'${t("keep_the_pose_at_the_current_timeline_time")}'"><i class="material-icons">lock</i>Lock in</button></div>
                         <div class="lf-links-clock-settings"><label class="lf-links-global-offset" :title="'${t("offset_all_linked_clips")}'"><span>${t("time_offset")}</span><input type="number" step="0.05" :value="offset" aria-label="${t("offset_all_linked_clips")}" @change="setOffset" @keydown.enter="$event.target.blur()" @keydown.esc.stop.prevent="cancelOffset"><small>s</small></label><button type="button" class="lf-links-loop-toggle" :class="{active:loop}" :aria-pressed="loop" :title="'${t("default_clip_loop")}'" @click="toggleLoop"><i class="material-icons">{{ loop ? 'check_box' : 'check_box_outline_blank' }}</i><span>${t("loop_animation")}</span></button></div>
                     </div>`
@@ -5017,13 +8466,51 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                     if(below||motionPanel.position_data.sidebar_index>=outliner.position_data.sidebar_index)motionPanel.moveTo('right_bar',outliner,true);
                 }
                 if(!inspector)return;
-                const target=Modes.render?Panels.light_properties||Panels.transform:Panels.transform;
-                if(target&&(inspector.getHostPanel()?.id!==target.id||!inspector.handle?.isConnected))target.attachPanel(inspector,Modes.render?4:1);
+                const dock=Modes.edit&&window.LightManagerUI?.workspace?.canDockEditInspector?.();
+                const target=Modes.render?Panels.light_properties||Panels.transform:dock?Panels.uv:Panels.transform;
+                if(target&&inspector.getHostPanel()!==target)target.attachPanel(inspector,Modes.render?4:1);
                 inspector.handle?.setAttribute?.('title',t("scene_links"));
                 inspector.handle?.setAttribute?.('aria-label',t("scene_links"));
-                const label=inspector.handle?.querySelector('span');if(label&&Modes.edit)label.textContent=t("links");
+                const label=inspector.handle?.querySelector('span');
+                if(label&&Modes.edit)label.textContent=dock?t("scene_links"):t("links");
+                if(Modes.edit)window.LightManagerUI?.workspace?.refreshEditInspector?.();
             };
             arrangeInspector();
+            const editTransform=Panels.transform;
+            let editTabChoice=Modes.edit&&editTransform?.open_attached_panel===inspector?'links':null;
+            let editHadLink=false, editTabQueued=false;
+            const rememberEditTab=event=>{
+                if(!Modes.edit||event.button!==0)return;
+                const id=event.target?.closest?.('.panel_handle')?.getAttribute('panel_id');
+                if(!id)return;
+                editTabChoice=id===inspector.id?'links':id===editTransform.id?'transform':null;
+            };
+            const editTabs=editTransform?.tab_bar;
+            editTabs?.addEventListener('mousedown',rememberEditTab,true);
+            owned.push({delete(){editTabs?.removeEventListener('mousedown',rememberEditTab,true);}});
+            const syncEditTab=()=>{
+                if(!Modes.edit){editHadLink=false;return;}
+                if(editTabQueued)return;
+                editTabQueued=true;
+                // Native selection and panel layout can update in either order.
+                queueMicrotask(()=>{
+                    editTabQueued=false;
+                    if(disposed||!Modes.edit||!editTransform||inspector.getHostPanel()!==editTransform)return;
+                    const hasLink=!!selected();
+                    const active=editTransform.open_attached_panel||editTransform;
+                    const leftLink=editHadLink&&!hasLink;
+                    editHadLink=hasLink;
+                    if(!hasLink){
+                        if(active===inspector&&leftLink)editTransform.selectTab(editTransform);
+                        return;
+                    }
+                    if(active!==editTransform&&active!==inspector)return;
+                    if(!editTabChoice&&active===inspector)editTabChoice='links';
+                    const preferred=editTabChoice==='links'?inspector:editTabChoice==='transform'?editTransform:null;
+                    if(preferred&&preferred!==active)editTransform.selectTab(preferred);
+                });
+            };
+            if(editTransform?.on)owned.push(editTransform.on('update',syncEditTab));
             owned.push(inspector);
             window.LightManagerUI?.workspace?.register?.(inspector);
             owned.push({delete(){window.LightManagerUI?.workspace?.unregister?.(inspector);}});
@@ -5067,14 +8554,19 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                 :is(#lightflow_scene_link_picker,#lightflow_scene_link_import,#lightflow_scene_link_recovery,#lightflow_linked_clip_offset) :is(.dialog_wrapper,button,input,select){box-shadow:none!important;}
                 .lf-links-inspector :is(button,input,select):focus-visible{outline:2px solid var(--lf-focus-color, var(--color-text));outline-offset:1px;}
                 .lf-links-terrain-layer-row{display:flex;align-items:center;gap:5px;}
-                .lf-links-terrain-layer-row .bb-select{appearance:auto;flex:1;min-width:0;margin:0;height:var(--lf-links-control-height);}
-                .lf-links-inspector .lf-links-texture-choice{display:flex;align-items:center;gap:6px;width:100%;min-width:0;min-height:var(--lf-links-control-height);margin:4px 0;padding:0 7px;border:1px solid var(--color-border);border-radius:var(--lf-links-control-radius);background:var(--color-back);text-align:left;}
-                .lf-links-texture-choice:hover{background:var(--color-button);}
-                .lf-links-texture-choice span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
-                .lf-links-texture-choice i.material-icons{flex:none;font-size:18px;margin:0;}
+                .lf-links-inspector .lf-links-terrain-layer-row .lf-links-menu-choice{width:auto;flex:1;min-width:0;margin:0;}
+                .lf-links-single-choice{flex:1;min-width:0;padding:0 7px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+                .lf-links-inspector .lf-links-menu-choice{display:flex;align-items:center;gap:6px;width:100%;min-width:0;min-height:var(--lf-links-control-height);margin:4px 0;padding:0 7px;border:1px solid var(--color-border);border-radius:var(--lf-links-control-radius);background:var(--color-back);text-align:left;}
+                .lf-links-menu-choice:hover{background:var(--color-button);}
+                .lf-links-menu-choice span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+                :is(.lf-links-menu-choice,.lf-links-animation-picker,.lfd-ui) .lf-menu-caret { display:inline-grid; place-items:center; align-self:center; flex:0 0 16px; inline-size:16px; block-size:16px; margin:0; padding:0; font:900 16px/1 'Font Awesome 6 Free'; color:inherit; pointer-events:none; }
+                .lf-links-menu-choice i.material-icons{flex:none;font-size:18px;margin:0;}
                 .lf-links-skin-layer{display:flex;align-items:center;gap:7px;min-height:28px;padding:0 7px;cursor:pointer;}
                 .lf-links-skin-layer input{flex:none;margin:0;}
-                .contextMenu.lf-links-texture-menu{overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;box-shadow:none!important;border:1px solid var(--color-border);}
+                .contextMenu.lf-links-choice-menu{overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;box-shadow:none!important;border:1px solid var(--color-border);}
+                .contextMenu.lf-links-choice-menu.lfd-compact-menu{scrollbar-gutter:auto;overflow-x:hidden}
+                .contextMenu.lf-links-choice-menu.lfd-compact-menu:has(>li>ul.contextMenu.sub){overflow:visible}
+                .contextMenu.lf-links-choice-menu .contextMenu.sub{box-shadow:none!important}
                 .lf-links-inspector-head{display:flex;align-items:center;gap:7px;min-height:36px;border-bottom:1px solid var(--color-border);}
                 .lf-links-head-icon{flex:none;color:var(--color-accent);font-size:19px;}
                 .lf-links-title{min-width:0;flex:1;}
@@ -5100,7 +8592,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                 #panel_lightflow_scene_links_animation .lf-links-animation-picker{display:flex;align-items:center;gap:6px;width:100%;min-width:0;min-height:30px;padding:0 8px;background:var(--color-button);border-radius:8px;text-align:left;}
                 .lf-links-animation-picker:hover{filter:brightness(1.12);}
                 .lf-links-animation-picker span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
-                .lf-links-animation-picker i{font-size:18px;line-height:1;flex:none;}
+                .lf-links-animation-picker .material-icons{font-size:18px;line-height:1;flex:none;}
                 .lf-links-clock-mode{margin-top:7px;}
                 .lf-links-clock-mode button{display:flex;align-items:center;justify-content:center;gap:5px;}
                 .lf-links-clock-mode i{font-size:16px;line-height:1;}
@@ -5165,7 +8657,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                 .lf-links-inspector-empty button i{font-size:16px;flex:none;}
                 .lf-links-notice{display:flex;align-items:center;gap:6px;padding:6px 8px;margin-bottom:8px;background:var(--color-button);border-left:2px solid #e7a35b;color:var(--color-text);line-height:1.35;}
                 .lf-links-notice i{font-size:15px;flex:none;}
-                .lf-links-section-label{display:flex;align-items:center;justify-content:space-between;gap:7px;margin:12px 0 7px;color:var(--color-subtle_text);font-size:11px;text-transform:uppercase;letter-spacing:.045em;}
+                .lf-links-section-label{display:flex;align-items:center;justify-content:space-between;gap:7px;margin:12px 0 7px;color:var(--color-text);font-size:13px;font-weight:600;}
                 .lf-links-pose-count{color:var(--color-accent);text-transform:none;letter-spacing:0;}
                 .lf-links-transform{padding:6px 0 8px;border-top:1px solid var(--color-border);}
                 .lf-links-transform-head{display:flex;align-items:center;justify-content:space-between;min-height:28px;gap:5px;margin-bottom:4px;}
@@ -5253,6 +8745,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                 inspector?.inside_vue?.syncSelection?.();motionPanel?.inside_vue?.syncSelection?.();animationLibrary?.sync?.();
                 updateOutline();motionPanel?.update?.();
                 arrangeInspector();
+                syncEditTab();
                 showSourceKeyframes(selected());
                 queueMicrotask(()=>{if(!disposed)updateOutline();});
             };
@@ -5286,6 +8779,8 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                 for(const root of Project?.elements||[])if(root.type==='lightflow_scene_instance'){
                     root._lightflowPlaying=false;delete root._lightflowTime;
                     const resources=activeMounts.get(root),mounted=mountedInstanceStates.get(root);
+                    const historical=revisedMounts.get(root)?.get(root.source_revision);
+                    if(historical&&resources?.result.revision!==historical.revision){mountResult(root,historical);continue;}
                     if(!activeMounts.has(root)||!confirmedSource(root)){root._lightflowProject=Project;refreshInstance(root);}
                     else if(mounted&&mounted.flipbooks!==(root.animate_flipbooks!==false))mountResult(root,resources.result);
                     else if(!syncInstanceTexture(root)){
@@ -5349,7 +8844,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                         const object=record.node.userData.sceneTextRenderable;
                         if(!object||!worldVisible(object))continue;
                         linked.push(object);
-                        textHits.set(object,{root,textId});
+                        textHits.set(object,{root,textId,pose:record.pose});
                     }
                 }
                 if(!linked.length)return null;
@@ -5404,7 +8899,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                 const hit=linkedHit(event,start.preview);
                 if(!hit||hit.root!==start.root)return;
                 if(hit.layerId)selectedTerrainLayers.set(hit.root,hit.layerId);
-                if(hit.textId)selectedSceneTexts.set(hit.root,hit.textId);
+                if(hit.textId)selectedSceneTexts.set(hit.pose??hit.root,hit.textId);
                 hit.root.clickSelect(event,false);
                 if(!hit.root.selected&&!event.shiftKey&&!event.ctrlKey&&!event.metaKey)hit.root.select();
                 // Native mouseup runs after pointerup and otherwise interprets
@@ -5460,13 +8955,99 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined') {
                 updateOutline();
                 window.ShaderEngine?.requestPreviewRender?.({cause:'scene_link_batching'});
             };
-            window.LightflowSceneLinks={resolveSourceMaterialSlots,importPath,createSkinLink,prepareSourceModel,applySkinPose,buildSkinPoseSnapshot,insertSkinPoseKeys,poseKeyContext,showSourcePicker,refresh:refreshInstance,refreshMaterials:refreshLinkedMaterials,ensureMaterialsCurrent:ensureLinkedMaterialsCurrent,openSource,setAnimation,setAnimationTime,togglePlayback,setAnimations,toggleAnimation,showAnimationMenu,showClipMenu,setClipOffset,setRigidBatching,core,
-                canShareTerrainCoverageProgram,visibleSceneTextOverlays,
+            window.LightflowSceneLinks={propertyKeyItems:()=>scenePropertyKeyItems(rootOf(selected())),resolveSourceMaterialSlots,importPath,createSkinLink,prepareSourceModel,applySkinPose,buildSkinPoseSnapshot,insertSkinPoseKeys,poseKeyContext,showSourcePicker,refresh:refreshInstance,refreshMaterials:refreshLinkedMaterials,ensureMaterialsCurrent:ensureLinkedMaterialsCurrent,openSource,setAnimation,setAnimationTime,togglePlayback,setAnimations,toggleAnimation,showAnimationMenu,showClipMenu,setClipOffset,setRigidBatching,core,
+                designer:Object.freeze({
+                    read(){return readDesign();},
+                    describe(){return {types:Object.keys(typesD),channels:[...Object.keys(channelsD).filter(id=>id!=='uniform'),'uniform.<name>']};},
+                    lint(expression,channel,definition=readDesign()){
+                        const axis=/^(rotation|position|scale)_/.test(channel);
+                        verifyExpression(definition,expression,axis,channel==='texture'?sourceTextureCatalog(Project):null);
+                        return true;
+                    },
+                    complete(source,position,channel){
+                        return core.sceneExpressionSuggestions(readDesign(),source,position,/^(rotation|position|scale)_/.test(channel),
+                            channel==='texture'?sourceTextureCatalog(Project):null);
+                    },
+                    write(definition){
+                        if(!Project||Undo.current_save||disposed)throw Error('Finish the active edit first.');
+                        if(closeBindingEditor)throw Error('Save or cancel the open binding draft first.');
+                        if(!core.sceneDefinition({[designKey]:definition}))throw Error('Invalid Designer definition.');
+                        saveDesign(cloneD(definition));
+                        return readDesign();
+                    },
+                    evaluate(values){const state=previewValues(readDesign(),values);return {values:state.values,errors:state.errors};},
+                    open(tab,values){
+                        if(!Project||!designMode||disposed)throw Error('Designer is unavailable.');
+                        const index=['controls','bindings','preview'].indexOf(tab);
+                        if(index<0)throw Error('Unknown Designer tab.');
+                        if(values&&index!==2)throw Error('Preview values require the Preview tab.');
+                        if(values)previewData.set(Project,cloneD(values));
+                        // Selecting the mode resets the tab to Controls. Apply the requested tab afterwards.
+                        if(!designMode.selected)designMode.select();
+                        designTab=index;designQuery='';
+                        renderDesigner();
+                    }
+                }),
+                controls:Object.freeze({
+                    read(root){
+                        const state=designs.get(root);
+                        if(!state||root._lightflowProject!==Project)throw Error('This link has no mounted Designer controls.');
+                        const data=instanceData(root),model=state.result.model;
+                        return {status:root._lightflowStatus,definition:cloneD(state.def),values:cloneD(state.values),
+                            overrides:cloneD(data.values||{}),presets:cloneD(data.presets||[]),
+                            availability:state.controls.map(({p,show,enabled})=>({id:p.id,show,enabled})),
+                            textures:sourceTextureCatalog(model).entries.map(({id,name,reference,duplicate})=>({id,name,reference,duplicate})),
+                            poses:(window.LightflowSkinPoses?.read(model).poses||[]).map(({id,name,group})=>({id,name,group})),
+                            errors:[...state.errors]};
+                    },
+                    write(root,fields){
+                        if(root?._lightflowProject!==Project||root.locked||!designs.has(root)||Undo.current_save||disposed)
+                            throw Error('Unlock a mounted link and finish the active edit first.');
+                        setParameters(root,{...instanceData(root),...cloneD(fields)});
+                    },
+                    key(root,control){
+                        if(!scenePropertyAnimation(root)||Undo.current_save)throw Error('Choose a local animation in Animate first.');
+                        if(!controlDefinition(root,control))throw Error('Unknown control: '+control);
+                        addScenePropertyKey(root,control);
+                    },
+                    open(root){
+                        if(root?._lightflowProject!==Project||!designs.get(root)?.controls.length)throw Error('This link has no mounted Designer controls.');
+                        root.select();expandDesign(root);
+                    }
+                }),
+                rosterEntry(root){
+                    const resources=activeMounts.get(root),texture=resources&&instanceTexture(root,resources);
+                    const attachments=[];
+                    for(const pose of treeFor(root).values()){
+                        for(const node of pose.children||[])if(node.type==='lightflow_scene_instance')attachments.push(`${pose.name} · ${node.name}`);
+                    }
+                    return {texture:texture?.name||'',secondarySkinLayer:root.secondary_skin_layer===true,
+                        animations:animationsFor(root).filter(clip=>animationIds(root).includes(sourceAnimationId(clip))).map(clip=>clip.name),
+                        attachments,status:root._lightflowStatus||'empty'};
+                },
+                canShareTerrainCoverageProgram,terrainCoverageIsEmpty,visibleSceneTextOverlays,
                 getSelectedTerrainLayer,getTerrainLayerMaterialAssignments,clearTerrainLayerMaterialAssignments,refreshTerrainMaterialBatching,
                 setTerrainLayerMaterial:(root,id,material)=>editTerrainLayer(root,id,{material},{undo:false}),
                 listAnimationGroups,
                 getLinkedAnimation:(instanceId,animationId)=>findSourceAnimation(mountedAnimationRoot(instanceId),animationId),
                 openAnimationSource:instanceId=>openSource(mountedAnimationRoot(instanceId))};
+            let lifecycleOwner,lifecycleEntry;
+            const connectLifecycle=()=>{
+                const lifecycle=window.LightflowLifecycle;
+                if(disposed||!lifecycle||lifecycleOwner===lifecycle)return;
+                lifecycleEntry?.delete();
+                lifecycleOwner=lifecycle;
+                lifecycleEntry=lifecycle.registerHydrator('lightflow_scene_links',({project,model,isCurrent,deferred})=>{
+                    if(disposed||deferred||!project||!isCurrent())return;
+                    const recovery={preserveLive:true,onlyFallbacks:true};
+                    lifecycle.restoreCustomElements(model,'lightflow_scene_instance',SceneInstanceElement,recovery);
+                    lifecycle.restoreCustomElements(model,'lightflow_pose_group',ScenePoseElement,recovery);
+                    hydrate();
+                });
+            };
+            connectLifecycle();
+            window.addEventListener('light_manager_initialized',connectLifecycle);
+            owned.push({delete(){window.removeEventListener('light_manager_initialized',connectLifecycle);lifecycleEntry?.delete();}});
             hydrate();
             this._lightflowSceneLinksDispose=()=>{
                 if(disposed)return;

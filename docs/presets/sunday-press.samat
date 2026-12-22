@@ -1,0 +1,181 @@
+{
+  "sa_format_version": "2.0",
+  "id": "5935476d-5ae1-4600-acd5-472cb4f7af3b",
+  "name": "Sunday Press",
+  "icon": "lightflow:material",
+  "isCustom": true,
+  "enableShadows": false,
+  "supportsScreenSpaceReflections": false,
+  "screenAccess": "none",
+  "vertex": "attribute vec2 normalizedFaceUv;\nattribute vec2 globalFaceSize;\nvarying vec2 vUvPaint, vPress;\nvarying vec4 vTrim;\nvarying vec3 vKey;\nvoid main() {\n    vUvPaint = uv;\n    vec3 a = abs(normal);\n    vec2 local = a.y > max(a.x,a.z) ? position.xz : (a.x > a.z ? position.zy : position.xy);\n    vPress = mat2(.8660254,-.5,.5,.8660254) * local;\n    // Transform the normal correctly even under nonuniform object scaling.\n    vec3 n = normalize(normalMatrix * normal);\n    vKey = n * mat3(viewMatrix);\n    vTrim = vec4(normalizedFaceUv, globalFaceSize);\n    gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.);\n}",
+  "fragment": "varying vec2 vUvPaint, vPress;\nvarying vec4 vTrim;\nvarying vec3 vKey;\nuniform vec3 uPaper, uInk, uSpot;\nuniform float uSpread, uHue, uTooth, uPitch;\nuniform bool uLayer;\nuniform sampler2D map;\n\nfloat hashPress(vec2 v) {\n    vec3 h = fract(v.xyx * vec3(.1031,.1030,.0973));\n    h += dot(h, h.yzx + 33.33);\n    return fract((h.x + h.y) * h.z);\n}\n\nvoid main() {\n    vec4 tex = texture2D(map, vUvPaint);\n    vec3 rgb = tex.rgb;\n    vec3 n = normalize(vKey);\n    float key = dot(n, normalize(vec3(-.58,.82,-.57)));\n    float light = smoothstep(-.42,.76,key);\n    float y = dot(rgb,vec3(.26,.61,.13));\n    float amber = smoothstep(.035,.22,rgb.g-rgb.b);\n    float red = smoothstep(.025,.31,rgb.r-rgb.g);\n    float cool = smoothstep(.04,.34,max(rgb.b,rgb.g)-rgb.r);\n    float gold = amber*(1.-smoothstep(.025,.18,rgb.r-rgb.g));\n    float warm = max(red,.52*gold) * (1.-cool);\n    float tone = uLayer ? y : .27+.55*light;\n    if (!uLayer) { warm = 0.; cool = 0.; }\n\n    // A short toe separates dark cloth from the black point.\n    float value = .185*smoothstep(.034,.136,tone)\n                + .54*smoothstep(.12,.78,tone)\n                + .275*smoothstep(.60,.93,tone);\n    float shade = 1.-light;\n    vec2 q = vTrim.xy;\n    vec2 dims = vTrim.zw;\n    vec2 rim = q*dims;\n    // Suppress the inner stroke and corner shade on collapsed UVs.\n    vec2 dx = dFdx(q), dy = dFdy(q);\n    vec2 da = max((abs(dx)+abs(dy))*dims,vec2(.0001));\n    float valid = step(.01,min(dims.x,dims.y)) * step(1.e-10,abs(dx.x*dy.y-dx.y*dy.x));\n    float slash = q.x*.64+q.y;\n    float feather = max(.012, .55*fwidth(slash));\n    float corner = valid*(1.-smoothstep(.43-feather,.43+feather,slash-.15*shade));\n    float ledge = valid*(1.-smoothstep(.09,.15,q.y+.045*q.x));\n    shade = min(1.,shade + (.50*corner+.18*ledge)*(1.-light*.27));\n    float density = 1.-value + (uSpread-.44)*.95;\n    density += (shade-.13)*(.17+.23*value);\n    density -= smoothstep(.65,.87,tone)*.095*light;\n    density -= .069*light;\n    float chroma = max(rgb.r,max(rgb.g,rgb.b))-min(rgb.r,min(rgb.g,rgb.b));\n    // Spend a fraction of the remaining paper. Saturated blues, greens\n    // and reds retain distinct steps instead of clipping to solid ink.\n    float vivid = smoothstep(.30,.66,chroma);\n    float coolDepth = cool*(.08+(.74-.58*vivid)*(1.-smoothstep(.50,.83,tone)));\n    float warmDepth = warm*(.81-.70*vivid)*(1.-smoothstep(.43,.68,tone));\n    density = mix(min(density,1.),1.,max(coolDepth,warmDepth));\n    float quiet = uLayer ? smoothstep(.065,.195,chroma)*(1.-.80*vivid) : 0.;\n    float relief = mix(.44,1.-smoothstep(.32,.74,slash-.2*shade),valid);\n    density -= valid*.028*(1.-relief)*(1.-smoothstep(.12,.23,tone))*smoothstep(.04,.082,tone);\n    float spot = warm*uHue*(.80+.94*shade);\n    spot *= 1.-.64*smoothstep(.82,.945,tone);\n    vec3 accent = mix(uSpot,vec3(uSpot.r, .64*uSpot.g+.36*uPaper.g, uSpot.b),gold);\n    density += .055*light*(1.-smoothstep(.14,.46,tone));\n    density -= warm*.04;\n    density = clamp(density,0.,1.);\n\n    vec2 p = vPress / max(uPitch,.01);\n    vec2 foot = fwidth(p);\n    float width = max(foot.x,foot.y);\n    if (tex.a <= .001) discard;\n    float dust = (hashPress(floor(p*2.5))-.5)*(1.-smoothstep(.12,.40,width));\n    vec3 stock = uPaper + dust*.044*uTooth;\n\n\n    // Circular dots on a rotated square lattice. Subtract the covered\n    // fraction so that fading the screen preserves its average value.\n    vec2 cell = fract(p+.5)-.5;\n    float area = .08+.38*density;\n    float radius = sqrt(area*.318309886);\n    float aa = max(.002,.55*width);\n    float dots = (1.-smoothstep(radius-aa,radius+aa,length(cell))-area)\n               * (1.-smoothstep(.21,.69,width));\n    float middle = smoothstep(.045,.30,density)*(1.-smoothstep(.42,.65,density));\n    float dark = smoothstep(.44,.70,density)*(1.-smoothstep(.80,1.,density));\n    float lineWidth = .12+.78*density+.035*dust;\n    // A slow pressure change breaks up otherwise parallel cuts.\n    lineWidth += .13*(smoothstep(.06,.44,abs(fract(p.y*.088+floor(p.x+.5)*.382)-.5))-.5)\n               * (1.-smoothstep(.10,.58,width));\n    float lineAA = max(.002,.52*foot.x);\n    float lines = (1.-smoothstep(.5*lineWidth-lineAA,.5*lineWidth+lineAA,abs(cell.x))-lineWidth)\n                * (1.-smoothstep(.23,.76,foot.x));\n    float pattern = (dots*middle*.38 + lines*dark*(.072+.47*relief)) * (1.-quiet*.97);\n    // On warm paint print smaller flecks of the accent, not black crosshatching.\n    vec3 base = mix(stock,accent,clamp(spot*(1.+uTooth*dots*.38*smoothstep(.48,.75,tone)),0.,1.));\n    // Broken light along the high side of a plane, ink taper below.\n    vec2 farRim = dims-rim;\n    float gleam = 1.-smoothstep(.074-da.x*.5,.074+da.x*.5,farRim.x);\n    gleam *= valid*light*smoothstep(.22,.83,q.y)*(1.-smoothstep(.18,.58,da.x));\n    float weight = (.079 + .071*shade) * (1.-.38*light);\n    float side = 1.-smoothstep(weight-da.x*.54,weight+da.x*.54,rim.x);\n    float taper = 1.-smoothstep(.23,.80,q.y);\n    float bottom = 1.-smoothstep(weight*1.75-da.y*.54,weight*1.75+da.y*.54,rim.y);\n    float stroke = valid*max(side*taper,bottom*(1.-smoothstep(.32,.86,q.x)))*(1.-smoothstep(.27,1.1,max(da.x,da.y)));\n    density = mix(density,1.,stroke*.88);\n    float amount = clamp(density+uTooth*(pattern+dust*.023)*(1.-stroke),0.,1.);\n    vec3 printColor = mix(base,uInk,amount);\n    gl_FragColor = vec4(clamp(mix(printColor,stock,.54*gleam),0.,1.),tex.a);\n}",
+  "uniforms": {
+    "uPaper": {
+      "type": "vec3",
+      "expose": true,
+      "hexValue": "#fff0ce",
+      "is_color": true,
+      "translations": {
+        "en": "Paper"
+      },
+      "description": "Unprinted paper and brightest highlights.",
+      "group": "Palette",
+      "advanced": false,
+      "value": {
+        "x": 1,
+        "y": 0.9411764705882353,
+        "z": 0.807843137254902
+      }
+    },
+    "uInk": {
+      "type": "vec3",
+      "expose": true,
+      "hexValue": "#10253d",
+      "is_color": true,
+      "translations": {
+        "en": "Ink"
+      },
+      "description": "Solid ink for the deepest shadows.",
+      "group": "Palette",
+      "advanced": false,
+      "value": {
+        "x": 0.06274509803921569,
+        "y": 0.1450980392156863,
+        "z": 0.23921568627450981
+      }
+    },
+    "uSpot": {
+      "type": "vec3",
+      "expose": true,
+      "hexValue": "#d3482e",
+      "is_color": true,
+      "translations": {
+        "en": "Warm plate"
+      },
+      "description": "Accent ink for reds, golds and warm midtones.",
+      "group": "Palette",
+      "advanced": false,
+      "value": {
+        "x": 0.8274509803921568,
+        "y": 0.2823529411764706,
+        "z": 0.1803921568627451
+      }
+    },
+    "uHue": {
+      "type": "float",
+      "expose": true,
+      "min": 0,
+      "max": 1,
+      "step": 0.01,
+      "allow_higher": false,
+      "allow_lower": false,
+      "translations": {
+        "en": "Warmth"
+      },
+      "description": "Mix in the warm plate. Set to zero for a one-ink print.",
+      "group": "Palette",
+      "advanced": false,
+      "value": 0.82
+    },
+    "uSpread": {
+      "type": "float",
+      "expose": true,
+      "min": 0.16,
+      "max": 0.78,
+      "step": 0.01,
+      "allow_higher": false,
+      "allow_lower": false,
+      "translations": {
+        "en": "Ink spread"
+      },
+      "description": "Push shadows into the light or open up the darks.",
+      "group": "Finish",
+      "advanced": false,
+      "value": 0.44
+    },
+    "uTooth": {
+      "type": "float",
+      "expose": true,
+      "min": 0,
+      "max": 1,
+      "step": 0.01,
+      "allow_higher": false,
+      "allow_lower": false,
+      "translations": {
+        "en": "Print detail"
+      },
+      "description": "Set to zero for clean shapes. Raise to reveal dots, cuts and paper grain.",
+      "group": "Finish",
+      "advanced": false,
+      "value": 0.82
+    },
+    "uPitch": {
+      "type": "float",
+      "expose": true,
+      "min": 0.12,
+      "max": 1.2,
+      "step": 0.01,
+      "allow_higher": false,
+      "allow_lower": false,
+      "translations": {
+        "en": "Print scale"
+      },
+      "description": "Size of dots and hatching in local model units.",
+      "group": "Finish",
+      "advanced": false,
+      "value": 0.36
+    },
+    "uLayer": {
+      "type": "bool",
+      "expose": true,
+      "translations": {
+        "en": "Use texture"
+      },
+      "description": "Use the painted values and warm accents. Painted cutouts are respected in both modes.",
+      "group": "Finish",
+      "advanced": false,
+      "value": true
+    },
+    "map": {
+      "type": "sampler2D",
+      "expose": false,
+      "advanced": false,
+      "repeat": false,
+      "value": null
+    },
+    "AFFECTED_BY_LIGHT": {
+      "type": "bool",
+      "expose": false,
+      "advanced": false,
+      "value": true
+    },
+    "uSAAlphaMode": {
+      "type": "int",
+      "expose": true,
+      "group": "surface",
+      "min": 0,
+      "max": 4,
+      "options": {
+        "0": "shader_architect.enum.alpha_auto",
+        "1": "shader_architect.enum.alpha_opaque",
+        "2": "shader_architect.enum.alpha_mask",
+        "3": "shader_architect.enum.alpha_blend",
+        "4": "shader_architect.enum.alpha_additive"
+      },
+      "advanced": false,
+      "value": 0
+    },
+    "uSAOpacity": {
+      "type": "float",
+      "expose": true,
+      "group": "surface",
+      "min": 0,
+      "max": 1,
+      "step": 0.01,
+      "allow_higher": false,
+      "allow_lower": false,
+      "advanced": false,
+      "value": 1
+    }
+  }
+}

@@ -1,3 +1,4 @@
+if (!globalThis.LightflowLifecycle?.reuseStartupFile?.('light_manager')) {
 /**
  * @typedef {Object} IconOptions
  * @property {string} [fontFamily='Material Icons'] - The CSS font-family name for the icons.
@@ -395,7 +396,7 @@ const LIGHTFLOW_SCENE_CREATION_ACTIONS = ['add_lightflow_volume', 'add_lightflow
     'lightflow_scene_link_add', 'studio_render_scene_text'];
 
 function createLightflowMenuOrganizer({menuBar, items, checkCondition = () => true, text = value => value}) {
-    const owners = new Set(['lightflow_hub','light_manager','shader_architect','lightflow_environment','lightflow_atmosphere','studio_render','lightflow_scene_links','lightflow_cinematic','perspective_matcher','visual_shader_graph','bedrock_structure_studio','lightflow_test_lab','lightflow_ui_lab','lightflow_ui_diagnostics']);
+    const owners = new Set(['lightflow_hub','light_manager','shader_architect','lightflow_environment','lightflow_atmosphere','studio_render','lightflow_scene_links','lightflow_cinematic','perspective_matcher','visual_shader_graph','bedrock_structure_studio','lightflow_test_lab','lightflow_ui_lab','lightflow_ui_diagnostics','lightflow_skin_workshop']);
     // Only primary menu placements are routed. Context menus, toolbars, native
     // actions and the action registry retain their original objects and IDs.
     const group = (id, title, icon, children) => ({id, title, icon, children});
@@ -403,10 +404,15 @@ function createLightflowMenuOrganizer({menuBar, items, checkCondition = () => tr
     // and object context menu; creation never needs a chain of brand folders.
     const direct = (host, ids, parent = '') => ids.map(node => ({host, parent, node}));
     const trees = [
-        ...direct('view', ['studio_render_toggle_frame','studio_render_camera_presets','lightflow_cinematic_record_frame','lightflow_cinematic_workspace','toggle_light_area_gizmos','lightflow_workspace_settings']),
-        {host:'view',parent:'',node:group('lf_view_camera','light_manager.menu.perspective_matching','perspective',['perspective_matcher_toggle','perspective_matcher_apply','perspective_matcher_reset','perspective_matcher_restore'])},
-        {host:'view',parent:'',node:group('lf_view_terrain','light_manager.menu.terrain_preview','view_in_ar',['bedrock_structure_frame','bedrock_structure_toggle_secondary','bedrock_structure_toggle_optimized'])},
-        ...direct('filter', ['sa_open_studio','open_visual_shader_graph','bedrock_structure_pack_library','lightflow_environment_local_resources','studio_render_font_library','sa_open_performance','open_lightflow_hub']),
+        ...direct('view', ['studio_render_toggle_frame']),
+        {host:'view',parent:'',node:group('lf_view_viewport','light_manager.menu.viewport','visibility',[
+            'sa_native_textured_preview_on','sa_native_textured_preview_off','lightflow_workspace_settings',
+            group('lf_view_camera','light_manager.menu.perspective_matching','perspective',['perspective_matcher_toggle','perspective_matcher_apply','perspective_matcher_reset','perspective_matcher_restore']),
+            group('lf_view_terrain','light_manager.menu.terrain_preview','view_in_ar',['bedrock_structure_frame','bedrock_structure_toggle_secondary','bedrock_structure_toggle_optimized'])
+        ])},
+        {host:'filter',parent:'',node:group('lf_tools_resources','light_manager.menu.resources','folder_open',['bedrock_structure_pack_library','lightflow_environment_local_resources','studio_render_font_library'])},
+        {host:'filter',parent:'',node:group('lf_tools_diagnostics','light_manager.menu.diagnostics','speed',['sa_open_performance','lightflow_scene_link_cost','lightflow_inspect_material','light_manager_actor_probe','bedrock_structure_material_origin'])},
+        ...direct('filter', ['open_lightflow_hub']),
         {host:'filter',parent:'',node:group('lf_tools_terrain','light_manager.menu.terrain','view_in_ar',['bedrock_structure_settings','bedrock_structure_bake_mesh','bedrock_structure_info','bedrock_structure_validate_export'])},
         {host:'filter',parent:'',node:group('lf_tools_developer','light_manager.menu.developer_tools','code',[
                 group('lf_developer_ui','light_manager.menu.ui_tests','widgets',['lightflow_ui_lab_panel_open','lightflow_ui_lab_dialog_open','open_lightflow_ui_diagnostics']),
@@ -428,9 +434,9 @@ function createLightflowMenuOrganizer({menuBar, items, checkCondition = () => tr
             ])},
         ...direct('transform', ['light_manager_free_move','lightflow_block_snap']),
         {host:'animation',parent:'',node:group('lightflow_menu_animation','light_manager.menu.cinematic','movie',[
-            'lightflow_cinematic_open','lightflow_cinematic_camera_from_view','lightflow_cinematic_camera_keyframe','lightflow_cinematic_preview_frame','lightflow_cinematic_render_png_sequence','lightflow_cinematic_cancel_render'
+            'lightflow_cinematic_open','lightflow_cinematic_workspace','lightflow_cinematic_record_frame','lightflow_cinematic_reopen_last','lightflow_cinematic_camera_from_view','lightflow_cinematic_camera_keyframe','lightflow_cinematic_preview_frame','lightflow_cinematic_render_png_sequence','lightflow_cinematic_cancel_render'
         ])},
-        {host:'file',parent:'import',node:group('lightflow_menu_import','light_manager.menu.terrain','view_in_ar',['bedrock_structure_open','bedrock_structure_import_terrain','bedrock_structure_import_texture_palette'])},
+        ...direct('file', ['bedrock_structure_open','bedrock_structure_import_terrain','bedrock_structure_import_texture_palette'], 'import'),
         ...direct('file', ['studio_render_export','bedrock_structure_export'], 'export')
     ];
     const destinations = new Map(), records = new Map(), hooks = [], roots = [];
@@ -443,9 +449,11 @@ function createLightflowMenuOrganizer({menuBar, items, checkCondition = () => tr
     // The project-specific legacy action opens the same pack manager. Keep its
     // keybinding/palette/toolbar identity, with one canonical primary menu entry.
     destinations.set('bedrock_structure_resource_pack',[]);
+    // Keep contextual shortcuts registered, but don't repeat native preferences in View.
+    for (const id of ['sa_classic_key_preview','sa_viewport_gamma','toggle_light_area_gizmos']) destinations.set(id,[]);
     // These legacy dialogs duplicate the Render inspectors or the viewport
     // frame. Keep their registered IDs for shortcuts and integrations only.
-    for (const id of ['studio_render_quick','lightflow_scene_composer','lightflow_environment_composer','lightflow_atmosphere_settings','edit_light_properties','fit_light_bounds_to_selection','light_manager_reset_gizmo','edit_lightflow_volume','lightflow_cinematic_lens_tool','lightflow_atmosphere_add_vfx','lightflow_particle_import']) destinations.set(id,[]);
+    for (const id of ['studio_render_camera_presets','studio_render_reopen_last','lightflow_skin_workshop_open','sa_open_studio_legacy','sa_restore_studio_world_material','studio_render_quick','lightflow_scene_composer','lightflow_environment_composer','lightflow_atmosphere_settings','edit_light_properties','fit_light_bounds_to_selection','light_manager_reset_gizmo','edit_lightflow_volume','lightflow_cinematic_lens_tool','lightflow_atmosphere_add_vfx','lightflow_particle_import']) destinations.set(id,[]);
     const isOwned = action => !!action && owners.has(action.plugin);
     const actionFor = id => { const action=items[id], record=records.get(id); return isOwned(action) && (!record || action.plugin===record.owner) ? action : null; };
     const visible = action => { try { return !!action && checkCondition(action.condition); } catch { return false; } };
@@ -601,6 +609,14 @@ function mountLightflowFinishedImageViewer(root, media, options = {}) {
     .lf-image-viewer .lf-media-surface{position:absolute;transform-origin:center;background:var(--color-dark);outline:1px dashed color-mix(in srgb,var(--color-text) 24%,transparent);border-radius:0;box-shadow:none;pointer-events:none;will-change:transform;}
     .lf-image-viewer .lf-media-surface.checker{--lf-checker-a:color-mix(in srgb,var(--color-dark) 94%,var(--color-text));--lf-checker-b:color-mix(in srgb,var(--color-dark) 88%,var(--color-text));background-image:conic-gradient(var(--lf-checker-a) 25%,var(--lf-checker-b) 0 50%,var(--lf-checker-a) 0 75%,var(--lf-checker-b) 0);background-size:28px 28px;}
     .lf-image-viewer .lf-media-surface :is(img,canvas){position:static!important;display:block;max-width:none!important;max-height:none!important;width:100%;height:100%;user-select:none;pointer-events:none;}
+    .lf-image-viewer .lf-media-surface .lf-media-compare-image{position:absolute!important;inset:0;}
+    .lf-image-viewer .lf-media-compare{position:absolute;z-index:1;width:32px;transform:translateX(-50%);cursor:ew-resize;touch-action:none;outline:0;}
+    .lf-media-compare::before{content:"";position:absolute;top:0;bottom:0;left:calc(50% - 1px + var(--lf-compare-offset,0px));width:2px;background:white;box-shadow:0 0 0 1px #0009;pointer-events:none;}
+    .lf-media-compare-grip{position:absolute;left:50%;top:var(--lf-compare-grip,50%);transform:translate(-50%,-50%);display:grid;place-items:center;width:28px;height:28px;border-radius:50%;background:var(--color-ui);color:var(--color-text);border:1px solid var(--color-border);box-shadow:0 0 3px #0008;}
+    .lf-media-compare:focus-visible .lf-media-compare-grip{outline:2px solid var(--color-accent);outline-offset:2px;}
+    .lf-media-compare-grip i{font-size:18px;}
+    .lf-media-side{position:absolute;top:12px;z-index:1;pointer-events:none;border-radius:6px;padding:4px 7px;background:var(--color-ui);color:var(--color-text);font-size:12px;font-weight:600;}
+    .lf-media-side-a{left:12px;}.lf-media-side-b{right:12px;}
     .lf-image-viewer .lf-media-toolbar{position:absolute;bottom:16px;left:50%;transform:translateX(-50%);display:flex;align-items:center;justify-content:center;gap:4px;flex-wrap:wrap;width:max-content;max-width:calc(100% - 24px);box-sizing:border-box;padding:5px;background:var(--color-ui);border:1px solid var(--color-border);border-radius:8px;box-shadow:none;z-index:2;}
     .lf-image-viewer .lf-media-toolgroup{display:flex;align-items:center;gap:4px;flex:0 0 auto;}
     .lf-image-viewer .lf-media-toolbar button{display:flex;align-items:center;justify-content:center;flex:0 0 34px;width:34px;height:34px;min-width:34px;min-height:34px;margin:0;padding:0;padding-left:3.75px;border:0;border-radius:8px;background:transparent;color:var(--color-text);box-shadow:none!important;}
@@ -615,7 +631,13 @@ function mountLightflowFinishedImageViewer(root, media, options = {}) {
     .lf-image-footer{display:flex;align-items:center;gap:12px;flex-wrap:wrap;min-width:0;}
     .lf-image-info{flex:1 1 160px;min-width:0;color:var(--color-subtle_text);font-size:12px;overflow-wrap:anywhere;}
     .lf-image-feedback{display:block;color:var(--color-text);min-height:0;}
-    .lf-image-actions{display:flex;gap:8px;margin-left:auto;}
+    .lf-image-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-left:auto;min-width:0;max-width:100%;}
+    .lf-studio-revision-tools{display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0;max-width:100%;}
+    .lf-studio-revision-tools .lf-studio-revision{gap:4px;min-width:0;max-width:min(220px,100%);}
+    .lf-studio-revision>span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;}
+    .lf-image-actions .lf-studio-revision-tools button[aria-pressed=true]{outline:1px solid var(--color-accent);outline-offset:-1px;}
+    .lf-image-actions .lf-studio-revision-tools button:not(:disabled):hover{background:color-mix(in srgb,var(--color-text) 7%,var(--color-button));filter:none;}
+    .lf-image-actions .lf-studio-revision-tools button:not(:disabled):active{background:color-mix(in srgb,var(--color-text) 13%,var(--color-button));filter:none;}
     .lf-image-actions button{display:flex;align-items:center;justify-content:center;gap:6px;min-height:34px;padding:6px 12px;margin:0;border:0;border-radius:8px;background:var(--color-button);color:var(--color-text);font:inherit;box-shadow:none!important;}
     .lf-image-actions button.primary{background:var(--color-accent);color:var(--color-accent_text,#fff);}
     .lf-image-actions button:hover:not(:disabled){filter:brightness(1.1);}
@@ -627,6 +649,36 @@ function mountLightflowFinishedImageViewer(root, media, options = {}) {
     @media(max-width:480px){.lf-image-result .dialog_content{padding:12px!important;}.lf-image-actions button{padding-inline:8px;}.lf-image-viewer .lf-media-toolbar{bottom:12px;gap:3px;}.lf-image-viewer .lf-media-separator{display:none;}.lf-image-viewer .lf-media-toolbar button{width:32px;flex-basis:32px;height:32px;min-width:32px;min-height:32px;}}
     `;
     errorMessage.className='lf-media-error';errorMessage.hidden=true;errorMessage.setAttribute('role','alert');root.append(style,stage,tip);stage.append(surface,dock,errorMessage);surface.append(media);media.removeAttribute('style');media.draggable=false;
+    const compareHandle=document.createElement("div"), compareGrip=document.createElement("span");
+    const compareLabels=["A","B"].map(side=>{const label=document.createElement("span");label.className="lf-media-side lf-media-side-"+side.toLowerCase();label.textContent=side;label.hidden=true;label.setAttribute("aria-hidden","true");return label;});
+    compareHandle.className="lf-media-compare";compareHandle.hidden=true;compareHandle.tabIndex=0;compareHandle.setAttribute("role","slider");compareHandle.setAttribute("aria-valuemin","0");compareHandle.setAttribute("aria-valuemax","100");compareHandle.setAttribute("aria-orientation","horizontal");
+    compareGrip.className="lf-media-compare-grip";compareGrip.setAttribute("aria-hidden","true");compareGrip.append(Blockbench.getIconNode("compare_arrows"));compareHandle.append(compareGrip);stage.insertBefore(compareHandle,dock);stage.insertBefore(compareLabels[0],dock);stage.insertBefore(compareLabels[1],dock);
+    let comparisonImage=null,split=50,compareDrag=null;
+    const syncComparison=()=>{
+        if(!comparisonImage)return;
+        if(comparisonImage.naturalWidth!==width()||comparisonImage.naturalHeight!==height()){clearComparison();return;}
+        media.style.clipPath=split===0?"inset(0 100% 0 0)": "inset(0 "+(100-split)+"% 0 0)";
+        comparisonImage.style.clipPath="inset(0 0 0 "+split+"%)";
+        const rect=surface.getBoundingClientRect(), room=stage.getBoundingClientRect();
+        const left=rect.left-room.left-stage.clientLeft+rect.width*split/100;
+        const top=Math.max(0,rect.top-room.top-stage.clientTop);
+        const bottom=Math.min(stage.clientHeight,rect.bottom-room.top-stage.clientTop);
+        const visible=left>=-1&&left<=stage.clientWidth+1&&bottom>top;
+        compareHandle.hidden=!visible;compareHandle.style.left=Math.min(Math.max(16,left),Math.max(16,stage.clientWidth-16))+"px";
+        // At either end keep the grip on-screen while the divider marks the actual image split.
+        compareHandle.style.setProperty("--lf-compare-offset",(left-Math.min(Math.max(16,left),Math.max(16,stage.clientWidth-16)))+"px");
+        compareHandle.style.top=top+"px";compareHandle.style.height=(bottom-top)+"px";
+        compareHandle.setAttribute("aria-valuenow",Math.round(split));
+        compareHandle.setAttribute("aria-valuetext",Math.round(split)+"% A / "+(100-Math.round(split))+"% B");
+    };
+    const clearComparison=()=>{comparisonImage?.remove();comparisonImage?.removeAttribute("src");comparisonImage=null;media.style.clipPath="";compareHandle.hidden=true;compareLabels.forEach(node=>node.hidden=true);compareDrag=null;};
+    const setComparison=(image,{label,position=50,focus=false}={})=>{
+        if(disposed||!loaded()||!image?.naturalWidth||image.naturalWidth!==width()||image.naturalHeight!==height())return false;
+        clearComparison();
+        comparisonImage=image;split=Math.max(0,Math.min(100,Number(position)||0));
+        image.alt="";image.draggable=false;image.className="lf-media-compare-image";image.setAttribute("aria-hidden","true");surface.append(image);
+        compareHandle.setAttribute("aria-label",label||"A/B");compareLabels.forEach(node=>node.hidden=false);syncComparison();if(focus)compareHandle.focus({preventScroll:true});return true;
+    };
     const status=document.createElement('span');status.className='lf-media-status';status.textContent='…';status.setAttribute('aria-live','polite');
     let scale=1,x=0,y=0,fitting=true,disposed=false,drag=null,space=false,frame=null,escapedFullscreen=false;
     const listeners=[];const listen=(node,type,fn,opts)=>{node.addEventListener(type,fn,opts);listeners.push(()=>node.removeEventListener(type,fn,opts));};
@@ -636,7 +688,7 @@ function mountLightflowFinishedImageViewer(root, media, options = {}) {
     const height = () => canvas ? media.height : media.naturalHeight;
     const loaded = () => width() > 0 && height() > 0;
     const clampPan=()=>{const a=area(),maxX=Math.max(0,(width()*scale-a.width)/2),maxY=Math.max(0,(height()*scale-a.height)/2);x=Math.max(-maxX,Math.min(maxX,x));y=Math.max(-maxY,Math.min(maxY,y));return{maxX,maxY};};
-    const draw=()=>{if(disposed||!loaded())return;const a=area(),bounds=clampPan();surface.style.width=width()+'px';surface.style.height=height()+'px';surface.style.left=a.cx+'px';surface.style.top=a.cy+'px';surface.style.transform=`translate(calc(-50% + ${x}px),calc(-50% + ${y}px)) scale(${scale})`;surface.style.backgroundSize=28/scale+'px '+28/scale+'px';surface.style.outlineWidth=1/scale+'px';status.textContent=(scale*100<10?Number((scale*100).toFixed(1)):Math.round(scale*100))+'%';stage.classList.toggle('can-pan',bounds.maxX>0||bounds.maxY>0);fitButton.setAttribute('aria-pressed',String(fitting));actualButton.setAttribute('aria-pressed',String(!fitting&&Math.abs(scale-1)<.000001));outButton.disabled=scale<=Math.min(.01,fitScale())*1.001;inButton.disabled=scale>=Math.max(32,fitScale())*.999;};
+    const draw=()=>{if(disposed||!loaded())return;const a=area(),bounds=clampPan();surface.style.width=width()+'px';surface.style.height=height()+'px';surface.style.left=a.cx+'px';surface.style.top=a.cy+'px';surface.style.transform=`translate(calc(-50% + ${x}px),calc(-50% + ${y}px)) scale(${scale})`;surface.style.backgroundSize=28/scale+'px '+28/scale+'px';surface.style.outlineWidth=1/scale+'px';status.textContent=(scale*100<10?Number((scale*100).toFixed(1)):Math.round(scale*100))+'%';stage.classList.toggle('can-pan',bounds.maxX>0||bounds.maxY>0);fitButton.setAttribute('aria-pressed',String(fitting));actualButton.setAttribute('aria-pressed',String(!fitting&&Math.abs(scale-1)<.000001));outButton.disabled=scale<=Math.min(.01,fitScale())*1.001;inButton.disabled=scale>=Math.max(32,fitScale())*.999;syncComparison();};
     const fitScale=()=>{const a=area();return Math.min(a.width/width(),a.height/height());};
     const fit=()=>{if(!loaded()||disposed)return;scale=fitScale();x=y=0;fitting=true;draw();};
     const setScale=(next,ax=0,ay=0)=>{if(!loaded())return;const bounded=Math.max(Math.min(.01,fitScale()),Math.min(Math.max(32,fitScale()),next)),ratio=bounded/scale;x=ax-(ax-x)*ratio;y=ay-(ay-y)*ratio;scale=bounded;fitting=false;draw();};
@@ -662,17 +714,23 @@ function mountLightflowFinishedImageViewer(root, media, options = {}) {
     listen(media,'error',()=>{media.hidden=true;status.textContent='—';errorMessage.textContent=lightManagerInlineText('light_manager.inline.unable_to_display_this_image');errorMessage.hidden=false;for(const b of [outButton,inButton,fitButton,actualButton,alphaButton])b.disabled=true;options.onError?.(lightManagerInlineText('light_manager.inline.unable_to_display_this_image'));});
     const anchor=event=>{const r=stage.getBoundingClientRect(),a=area();return{x:event.clientX-r.left-stage.clientLeft-a.cx,y:event.clientY-r.top-stage.clientTop-a.cy};};
     listen(stage,'wheel',event=>{if(!loaded()||event.deltaY===0||event.target.closest('button'))return;event.preventDefault();event.stopPropagation();stage.focus({preventScroll:true});const a=anchor(event),delta=event.deltaY*(event.deltaMode===1?16:event.deltaMode===2?stage.clientHeight:1);zoom(Math.exp(-Math.max(-240,Math.min(240,delta))*.002),a.x,a.y);},{passive:false});
-    listen(stage,'dblclick',event=>{if(event.target.closest('.lf-media-toolbar')||!loaded())return;event.preventDefault();stage.focus();const a=anchor(event);if(fitting)actual(a.x,a.y);else fit();});
+    listen(stage,'dblclick',event=>{if(event.target.closest('.lf-media-toolbar,.lf-media-compare')||!loaded())return;event.preventDefault();stage.focus();const a=anchor(event);if(fitting)actual(a.x,a.y);else fit();});
+    const setSplit=next=>{split=Math.min(100,Math.max(0,next));syncComparison();};
+    const splitAt=event=>{const rect=surface.getBoundingClientRect();if(rect.width>0)setSplit(100*(event.clientX-rect.left)/rect.width);};
+    listen(compareHandle,"pointerdown",event=>{if(event.button!==0)return;event.preventDefault();event.stopPropagation();compareHandle.focus({preventScroll:true});compareDrag=event.pointerId;try{compareHandle.setPointerCapture(event.pointerId);}catch{}splitAt(event);});
+    listen(compareHandle,"pointermove",event=>{if(compareDrag===event.pointerId)splitAt(event);});
+    for(const type of ["pointerup","pointercancel","lostpointercapture"])listen(compareHandle,type,()=>{compareDrag=null;});
+    listen(compareHandle,"keydown",event=>{let next=split;const step=event.shiftKey?10:2;if(event.key==="ArrowLeft"||event.key==="ArrowDown")next-=step;else if(event.key==="ArrowRight"||event.key==="ArrowUp")next+=step;else if(event.key==="Home")next=0;else if(event.key==="End")next=100;else return;event.preventDefault();event.stopPropagation();setSplit(next);});
     listen(stage,'pointerdown',event=>{if(event.target.closest('.lf-media-toolbar'))return;stage.focus();hideTip();if(!loaded()||(event.button!==0&&event.button!==1))return;const bounds=clampPan();if(!bounds.maxX&&!bounds.maxY)return;event.preventDefault();event.stopPropagation();fitting=false;drag={id:event.pointerId,x:event.clientX,y:event.clientY};stage.classList.add('is-panning');try{stage.setPointerCapture(event.pointerId);}catch{};});
     listen(stage,'pointermove',event=>{if(drag?.id!==event.pointerId)return;event.preventDefault();x+=event.clientX-drag.x;y+=event.clientY-drag.y;drag.x=event.clientX;drag.y=event.clientY;draw();});
     const endDrag=()=>{if(drag)try{if(stage.hasPointerCapture(drag.id))stage.releasePointerCapture(drag.id);}catch{}drag=null;stage.classList.remove('is-panning');};
     for(const type of ['pointerup','pointercancel','lostpointercapture'])listen(stage,type,endDrag);listen(stage,'auxclick',e=>{if(e.button===1)e.preventDefault();});listen(window,'blur',()=>{space=false;endDrag();});
-    listen(root,'keydown',event=>{if(event.key==='Escape'&&isFullscreen()){event.preventDefault();event.stopImmediatePropagation();escapedFullscreen=true;leaveFullscreen();return;}if((event.key==='Enter'||event.key===' ')&&event.target.closest('button')){event.preventDefault();event.stopImmediatePropagation();if(!event.repeat)event.target.closest('button').click();return;}if(event.target.closest('input,textarea,select')||event.ctrlKey||event.metaKey||event.altKey)return;if(!stage.contains(event.target)||!loaded())return;if(event.key===' '){if(event.target!==stage)return;space=true;event.preventDefault();event.stopPropagation();return;}if(['+','='].includes(event.key))zoom(1.25);else if(event.key==='-')zoom(1/1.25);else if(event.key==='0'||event.key.toLowerCase()==='f')fit();else if(event.key==='1')actual();else if(['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(event.key)){x+=event.key==='ArrowLeft'?32:event.key==='ArrowRight'?-32:0;y+=event.key==='ArrowUp'?32:event.key==='ArrowDown'?-32:0;fitting=false;draw();}else return;event.preventDefault();event.stopPropagation();hideTip();},true);
+    listen(root,'keydown',event=>{if(event.key==='Escape'&&isFullscreen()){event.preventDefault();event.stopImmediatePropagation();escapedFullscreen=true;leaveFullscreen();return;}if((event.key==='Enter'||event.key===' ')&&event.target.closest('button')){event.preventDefault();event.stopImmediatePropagation();if(!event.repeat)event.target.closest('button').click();return;}if(event.target.closest('input,textarea,select')||event.ctrlKey||event.metaKey||event.altKey)return;if(event.target===compareHandle||!stage.contains(event.target)||!loaded())return;if(event.key===' '){if(event.target!==stage)return;space=true;event.preventDefault();event.stopPropagation();return;}if(['+','='].includes(event.key))zoom(1.25);else if(event.key==='-')zoom(1/1.25);else if(event.key==='0'||event.key.toLowerCase()==='f')fit();else if(event.key==='1')actual();else if(['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(event.key)){x+=event.key==='ArrowLeft'?32:event.key==='ArrowRight'?-32:0;y+=event.key==='ArrowUp'?32:event.key==='ArrowDown'?-32:0;fitting=false;draw();}else return;event.preventDefault();event.stopPropagation();hideTip();},true);
     listen(root,'keyup',event=>{if((event.key==='Enter'||event.key===' ')&&event.target.closest('button')){event.preventDefault();event.stopImmediatePropagation();space=false;return;}if(event.key==='Escape'&&escapedFullscreen){escapedFullscreen=false;event.preventDefault();event.stopImmediatePropagation();return;}if(event.key===' '&&space){space=false;event.preventDefault();event.stopPropagation();}},true);
     const observer=new ResizeObserver(()=>{if(frame)return;frame=requestAnimationFrame(()=>{frame=null;if(disposed)return;hideTip();if(fitting)fit();else draw();});});observer.observe(stage);observer.observe(dock);
     for(const b of [outButton,inButton,fitButton,actualButton,alphaButton])b.disabled=!loaded();syncFullscreen();if(loaded())ready();
-    const dispose=()=>{if(disposed)return;disposed=true;endDrag();observer.disconnect();listeners.forEach(remove=>remove());if(frame)cancelAnimationFrame(frame);if(document.fullscreenElement===root)document.exitFullscreen().catch(()=>{});root.classList.remove('lf-media-expanded','lf-media-viewer','lf-image-viewer','lf-controls');media.removeAttribute('src');style.remove();stage.remove();tip.remove();lightflowMediaViewers.delete(dispose);};
-    dispose.getState=()=>({scale,x,y,fitting,disposed,area:area()});dispose.fit=fit;dispose.exitFullscreen=leaveFullscreen;dispose.actual=actual;dispose.zoom=zoom;lightflowMediaViewers.add(dispose);return dispose;
+    const dispose=()=>{if(disposed)return;disposed=true;clearComparison();endDrag();observer.disconnect();listeners.forEach(remove=>remove());if(frame)cancelAnimationFrame(frame);if(document.fullscreenElement===root)document.exitFullscreen().catch(()=>{});root.classList.remove('lf-media-expanded','lf-media-viewer','lf-image-viewer','lf-controls');media.removeAttribute('src');style.remove();stage.remove();tip.remove();lightflowMediaViewers.delete(dispose);};
+    dispose.getState=()=>({scale,x,y,fitting,disposed,area:area()});dispose.fit=fit;dispose.setComparison=setComparison;dispose.clearComparison=clearComparison;dispose.exitFullscreen=leaveFullscreen;dispose.actual=actual;dispose.zoom=zoom;lightflowMediaViewers.add(dispose);return dispose;
 }
 
 // Playback owns only finished media; image inspection remains the shared image viewer.
@@ -895,7 +953,7 @@ function mountLightflowMediaViewer(root, media, options = {}) {
     return mountLightflowFinishedImageViewer(root, media, options);
 }
 
-function openLightflowImageViewer({src, name = 'Lightflow', save, copy, format} = {}) {
+function openLightflowImageViewer({src, name = 'Lightflow', save, copy, format, toolbar} = {}) {
     const root=document.createElement('div'),image=document.createElement('img'),footer=document.createElement('div'),info=document.createElement('div'),details=document.createElement('span'),feedback=document.createElement('span'),actions=document.createElement('div');image.alt=name;
     footer.className='lf-image-footer';info.className='lf-image-info';feedback.className='lf-image-feedback';feedback.setAttribute('role','status');feedback.setAttribute('aria-live','polite');actions.className='lf-image-actions';details.textContent=lightManagerInlineText('light_manager.inline.loading_image');info.append(details,feedback);footer.append(info,actions);
     const mime=String(format||src?.match(/^data:(image\/[^;,]+)/)?.[1]||'');const formatLabel=({'image/png':'PNG','image/jpeg':'JPEG','image/webp':'WebP','image/gif':'GIF','image/avif':'AVIF'})[mime]||'';
@@ -905,6 +963,7 @@ function openLightflowImageViewer({src, name = 'Lightflow', save, copy, format} 
     const previousFocus=document.activeElement;
     const close=()=>{if(closed)return;closed=true;closeObserver?.disconnect();dispose?.();save=copy=null;src='';dialog.hide();dialog.delete();lightflowMediaViewers.delete(close);if(previousFocus?.isConnected)previousFocus.focus?.();};
     const action=(label,icon,kind,run)=>{const button=document.createElement('button');button.type='button';button.className=kind||'';button.append(Blockbench.getIconNode(icon),document.createTextNode(label));button.disabled=typeof run!=='function';button.addEventListener('click',async()=>{if(closed||button.disabled)return;button.disabled=true;feedback.textContent='';try{const result=await (kind==='primary'?save:copy)?.();if(!closed&&result!==false)feedback.textContent=kind==='primary'?lightManagerInlineText('light_manager.inline.image_prepared_for_saving'):lightManagerInlineText('light_manager.inline.image_copied');}catch(error){if(!closed)feedback.textContent=error?.message||lightManagerInlineText('light_manager.inline.action_failed');}finally{if(!closed)button.disabled=false;}});actions.append(button);return button;};
+    if(toolbar)actions.append(toolbar);
     const copyButton=action(lightManagerInlineText('light_manager.inline.copy_image'),'content_copy','',copy),saveButton=action(lightManagerInlineText('light_manager.inline.save_image'),'save','primary',save);
     const cancel=()=>{if(document.fullscreenElement===root||root.classList.contains('lf-media-expanded')){dispose?.exitFullscreen();return false;}close();return false;};
     const dialog=new Dialog('lightflow_image_result',{title:name,width:1100,lines:[root],buttons:[],onCancel:cancel,onButton:cancel});
@@ -914,17 +973,25 @@ function openLightflowImageViewer({src, name = 'Lightflow', save, copy, format} 
     dispose=mountLightflowMediaViewer(root,image,{onMetadata:meta=>{details.textContent=[`${meta.width} × ${meta.height} px`,formatLabel,alphaChannel?lightManagerInlineText('light_manager.inline.alpha_channel'):''].filter(Boolean).join(' · ');},onError:message=>{feedback.textContent=message;copyButton.disabled=saveButton.disabled=true;}});root.append(footer);image.src=src;
     closeObserver=new MutationObserver(()=>{if(!closed&&(!dialog.object.isConnected||dialog.object.style.display==='none'))close();});closeObserver.observe(dialog.object,{attributes:true,attributeFilter:['style']});if(dialog.object.parentElement)closeObserver.observe(dialog.object.parentElement,{childList:true});
     lightflowMediaViewers.add(close);
-    return {dialog,dispose:close,view:dispose};
+    return {dialog,dispose:close,view:dispose,get closed(){return closed;},
+        setStatus(value){if(!closed)feedback.textContent=value;},
+        imageReady(){return image.decode();},
+        setComparison(other,options){return !closed&&dispose.setComparison(other,options);},
+        clearComparison(){if(!closed)dispose.clearComparison();},
+        setImage(value,label=name){if(!closed){
+            dispose.clearComparison();image.alt=label;image.src=value;
+            const title=dialog.object.querySelector('.dialog_title');if(title)title.textContent=label;
+        }}};
 }
 
 /* LIGHTFLOW_NUMBER_EDIT_CORE_START */
-function createLightflowNumberEditCore({ read, write, begin = () => { }, finish = () => { } }) {
+function createLightflowNumberEditCore({ read, write, begin = () => { }, finish = () => { }, parse }) {
     let active = false, initial;
     return {
         get active() { return active; },
         begin(event) { if (!active) { initial = read(); active = true; begin(event); } },
         input(text, event) {
-            const value = String(text).trim() === '' ? NaN : Number(text);
+            const value = parse ? parse(String(text), read()) : String(text).trim() === '' ? NaN : Number(text);
             if (!Number.isFinite(value)) return false;
             this.begin(event); write(value, event); return true;
         },
@@ -937,17 +1004,21 @@ function createLightflowNumberEditCore({ read, write, begin = () => { }, finish 
 
 function bindLightflowNumberEdit(input, options) {
     const core = createLightflowNumberEditCore({
-        read: options.read, write: options.write,
+        read: options.read, write: options.write, parse: options.parse,
         begin: event => options.onBegin?.(event),
         finish: (event, cancelled) => cancelled && options.onCancel
             ? options.onCancel(event) : options.onCommit?.(event)
     });
+    const format = options.format || (value => value);
     const listeners = [];
     const listen = (type, callback) => { input.addEventListener(type, callback, !!options.capture); listeners.push([type, callback]); };
     const invalid = value => {
         input.setAttribute('aria-invalid', value ? 'true' : 'false');
         input.classList.toggle('lf-input-invalid', value);
-        input.setCustomValidity?.(value ? (typeof tl === 'function' ? tl('light_manager.ui.invalid_number') : 'Enter a valid number') : '');
+        const message = value ? options.invalidMessage?.(input.value, options.read()) ||
+            (typeof tl === 'function' ? tl('light_manager.ui.invalid_number') : 'Enter a valid number') : '';
+        input.setCustomValidity?.(message);
+        options.onValidation?.(message);
     };
     const commit = event => {
         if (options.tearingDown?.()) { core.dispose(); return; }
@@ -956,9 +1027,10 @@ function bindLightflowNumberEdit(input, options) {
         if (!core.input(input.value, event)) {
             invalid(true);
             if (options.capture) event.stopImmediatePropagation?.();
-            input.reportValidity?.(); return;
+            if (!options.onValidation) input.reportValidity?.();
+            return;
         }
-        invalid(false); core.commit(event); input.value = options.read();
+        invalid(false); core.commit(event); input.value = format(options.read());
     };
     listen('focus', event => { if (!options.disabled?.()) core.begin(event); });
     listen('input', event => {
@@ -970,21 +1042,23 @@ function bindLightflowNumberEdit(input, options) {
     listen('blur', event => {
         if (options.tearingDown?.()) { core.dispose(); return; }
         if (input.getAttribute('aria-invalid') === 'true') {
-            core.cancel(event); invalid(false); input.value = options.read();
+            // An adjacent confirmation button must never commit a stale suggestion on blur.
+            if (options.retainInvalidDraft) return;
+            core.cancel(event); invalid(false); input.value = format(options.read());
         } else if (core.active) commit(event);
     });
     listen('keydown', event => {
         if (event.key !== 'Escape' && event.key !== 'Enter') return;
         event.preventDefault(); event.stopPropagation();
         if (event.key === 'Escape') {
-            core.cancel(event); invalid(false); input.value = options.read(); input.blur();
+            core.cancel(event); invalid(false); input.value = format(options.read()); input.blur();
         } else {
             commit(event);
             if (input.getAttribute('aria-invalid') !== 'true') { input.blur(); options.close?.(); }
         }
     });
     input.classList.add('lf-number-input');
-    return { core, dispose() { core.dispose(); for (const [type, callback] of listeners) input.removeEventListener(type, callback, !!options.capture); } };
+    return { core, clearInvalid: () => invalid(false), dispose() { core.dispose(); for (const [type, callback] of listeners) input.removeEventListener(type, callback, !!options.capture); } };
 }
 
 // The same pointer-lock gesture drives every ComboSlider's <> handle and the
@@ -1071,22 +1145,24 @@ function bindLightflowNumberHandleMouseScrub(handle, options = {}) {
 // number-edit core, text field, drag affordance and keyboard semantics,
 // without pretending a 0–23999-tick value is an ordinary short slider.
 function createLightflowInlineNumberField(options = {}) {
-    const minimum = Number.isFinite(options.min) ? options.min : 0;
-    const maximum = Number.isFinite(options.max) ? options.max : 23999;
+    const unbounded = options.unbounded === true;
+    const minimum = Number.isFinite(options.min) ? options.min : unbounded ? -Infinity : 0;
+    const maximum = Number.isFinite(options.max) ? options.max : unbounded ? Infinity : 23999;
     const step = Number.isFinite(options.step) && options.step > 0 ? options.step : 1;
     let committed = Number(options.value) || 0;
     let draft = committed;
     let disposed = false;
+    const format = options.format || String;
     const root = document.createElement('div');
     root.className = 'numeric_input tool disp_text lf-inline-number-control';
     Object.assign(root.style, {display:'flex', alignItems:'center', position:'relative',
         flex:'0 0 78px', width:'78px', minWidth:'0', height:'26px', boxSizing:'border-box'});
     const input = document.createElement('input');
     input.type = 'text';
-    input.inputMode = 'numeric';
+    input.inputMode = options.parse ? 'text' : 'numeric';
     input.lang = 'en';
     input.className = 'dark_bordered focusable_input';
-    input.value = String(committed);
+    input.value = format(committed);
     input.setAttribute('aria-label', options.label || 'Value');
     Object.assign(input.style, {width:'100%', minWidth:'0', height:'24px',
         boxSizing:'border-box', textAlign:'center', paddingRight:'18px', margin:'0'});
@@ -1101,22 +1177,25 @@ function createLightflowInlineNumberField(options = {}) {
     handle.append(glyph);
     root.append(input, handle);
     const valid = value => Number.isFinite(value) && value >= minimum && value <= maximum
-        && Math.abs(Math.round(value / step) * step - value) < 1e-8
+        && (unbounded || Math.abs(Math.round(value / step) * step - value) < 1e-8)
         && options.validate?.(value) !== false;
     const write = value => { draft = value; };
     const commit = event => {
-        if (!valid(draft)) { draft = committed; input.value = String(committed); return; }
+        if (!valid(draft)) { draft = committed; input.value = format(committed); return; }
+        if (options.onValidation && input.getAttribute('aria-invalid') === 'true') numberEdit.clearInvalid();
         if (draft !== committed || event?.key === 'Enter') {
             committed = draft;
             options.onCommit?.(committed, event);
         }
-        input.value = String(committed);
+        input.value = format(committed);
     };
     const numberEdit = bindLightflowNumberEdit(input, {
-        read: () => committed, write,
+        read: () => committed, write, format, parse: options.parse,
+        invalidMessage: options.invalidMessage, onValidation: options.onValidation,
+        retainInvalidDraft: options.retainInvalidDraft,
         disabled: () => disposed || !!options.disabled,
         onCommit: commit,
-        onCancel: () => {draft = committed; input.value = String(committed);},
+        onCancel: () => {draft = committed; input.value = format(committed);},
         tearingDown: () => disposed
     });
     let dragging = false, pointerId = null;
@@ -1132,7 +1211,7 @@ function createLightflowInlineNumberField(options = {}) {
         if (!dragging || (pointerId !== null && event.pointerId !== pointerId)) return;
         const delta = Math.trunc((event.clientX - startX) / (event.shiftKey ? 28 : 8));
         draft = Math.min(maximum, Math.max(minimum, base + delta * step));
-        input.value = String(draft);
+        input.value = format(draft);
         event.preventDefault();
     };
     const finishDrag = event => {
@@ -1145,7 +1224,7 @@ function createLightflowInlineNumberField(options = {}) {
         if (!dragging) return;
         stopDrag();
         draft = committed;
-        input.value = String(committed);
+        input.value = format(committed);
     };
     const mouseDrag = bindLightflowNumberHandleMouseScrub(handle, {
         disabled: () => disposed || !!options.disabled,
@@ -1157,12 +1236,12 @@ function createLightflowInlineNumberField(options = {}) {
         onMove: (travel, event) => {
             const delta = Math.trunc(travel / (event.shiftKey ? 28 : 8));
             draft = Math.min(maximum, Math.max(minimum, base + delta * step));
-            input.value = String(draft);
+            input.value = format(draft);
         },
         onFinish: (event, cancelled) => {
             if (cancelled) {
                 draft = committed;
-                input.value = String(committed);
+                input.value = format(committed);
             } else commit(event);
         }
     });
@@ -1199,7 +1278,7 @@ function createLightflowInlineNumberField(options = {}) {
         setValue(value) {
             committed = Number(value);
             draft = committed;
-            input.value = String(committed);
+            input.value = format(committed);
         },
         dispose() {if (disposed) return; disposed = true; mouseDrag.dispose(); cancelDrag(); numberEdit.dispose();}
     };
@@ -1258,8 +1337,248 @@ function positionLightflowOverlay(trigger, popup, options = {}) {
     popup.style.left = `${Math.max(margin, Math.min(rect.left, window.innerWidth - size.width - margin))}px`;
 }
 
+function createLightflowMenuCaret() {
+    const node = document.createElement('i');
+    node.className = 'fas fa-caret-down lf-menu-caret';
+    node.setAttribute('aria-hidden', 'true');
+    return node;
+}
+
+// LIGHTFLOW_DROPDOWN_WHEEL_START
+function adjacentLightflowDropdownValue(values, current, direction) {
+    if (!values.length) return undefined;
+    const index = values.indexOf(current);
+    return values[index < 0 ? direction > 0 ? 0 : values.length - 1
+        : (index + direction + values.length) % values.length];
+}
+
+function bindLightflowDropdownWheel(button, {enabled = false, isOpen, isDisabled, step} = {}) {
+    if (enabled !== true || !button || typeof step !== 'function') return undefined;
+    const onWheel = event => {
+        if (event.defaultPrevented || !event.cancelable || !event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
+            !Number.isFinite(event.deltaY) || !event.deltaY || Math.abs(event.deltaX) > Math.abs(event.deltaY) ||
+            button.disabled || button.getAttribute('aria-disabled') === 'true' || isDisabled?.() ||
+            button.getAttribute('aria-expanded') === 'true' || isOpen?.()) return;
+        if (step(Math.sign(event.deltaY), event) !== true) return;
+        event.preventDefault();
+        event.stopPropagation();
+    };
+    button.addEventListener('wheel', onWheel, {passive: false});
+    return () => button.removeEventListener('wheel', onWheel);
+}
+// LIGHTFLOW_DROPDOWN_WHEEL_END
+
+const LIGHTFLOW_DARK_MENU_CLASS = 'lightflow-dark-menu';
+
+function createLightflowDarkMenu(id, items, options) {
+    const menu = new Menu(id, items, options);
+    menu.node?.classList.add(LIGHTFLOW_DARK_MENU_CLASS);
+    return menu;
+}
+
+// Scope the opposite built-in panel colors to opt-in Lightflow menus.
+function mountLightflowOppositeMenuPalette(menu, host) {
+    const scope=host?.isConnected?host:document.body;
+    const canvas=document.createElement('canvas');
+    const ctx=canvas.getContext('2d');
+    const apply=()=>{
+        // Do not insert a probe in the mode button: its observer reconciles
+        // the tab on DOM changes, closing the very menu we are opening.
+        const color=getComputedStyle(scope).getPropertyValue('--color-back').trim();
+        let channels;
+        if(ctx&&CSS.supports('color',color)){
+            ctx.fillStyle=color;
+            const normalized=ctx.fillStyle;
+            channels=/^#[\da-f]{6}$/i.test(normalized)
+                ? normalized.slice(1).match(/../g).map(pair=>parseInt(pair,16))
+                : /^rgba?\(/.test(normalized)?normalized.match(/[\d.]+/g)?.slice(0,3).map(Number):null;
+        }
+        const linear=n=>{const c=n/255;return c<=.04045?c/12.92:((c+.055)/1.055)**2.4;};
+        const light=channels?.length===3 ? channels.reduce((sum,n,i)=>sum+[.2126,.7152,.0722][i]*linear(n),0)>.45
+            : !window.matchMedia('(prefers-color-scheme: dark)').matches;
+        const opposite=globalThis.CustomTheme?.themes?.find(theme=>theme.id===(light?'default':'default_light'));
+        for(const key of ['ui','back','text','subtle_text','button','border','selected','elevated','dark']){
+            const color=opposite?.colors?.[key];
+            if(typeof color==='string'&&CSS.supports('color',color))menu.node.style.setProperty('--color-'+key,color);
+            else menu.node.style.removeProperty('--color-'+key);
+        }
+        menu.node.style.colorScheme=light?'dark':'light';
+        menu.node.dataset.menuTone=light?'dark':'light';
+    };
+    apply();
+    const observer=new MutationObserver(apply);
+    for(const target of [document.documentElement,document.body])
+        observer.observe(target,{attributes:true,attributeFilter:['style','class']});
+    return ()=>observer.disconnect();
+}
+
+// Keep Blockbench in charge of mode activation and layout. This only groups the tabs.
+function installLightflowExtraModes() {
+    const builtin = new Set(['edit','paint','display','animate','pose','render']);
+    const lightflow = new Set(['shader_graph','lf_scene_design','sa_material_studio_mode']);
+    const registered = new Map(), grouped = new Set(), groupedAttribute = 'data-lf-mode-grouped';
+    const nameFor = mode => typeof tl === 'function' ? tl(mode.name || mode.id) : (mode.name || mode.id);
+    const copy = (en,es) => String(window.Language?.code || '').startsWith('es') ? es : en;
+    const available = condition => {try {return Condition(condition);} catch {return false;}};
+    const wrapper = document.createElement('li');wrapper.className='lf-extra-modes';
+    const button = document.createElement('button');button.type='button';button.setAttribute('aria-haspopup','menu');
+    button.setAttribute('aria-expanded','false');
+    const icon = document.createElement('span');icon.className='lf-extra-mode-icon';icon.setAttribute('aria-hidden','true');
+    const label = document.createElement('span');label.className='lf-extra-mode-label';label.setAttribute('aria-hidden','true');
+    button.append(icon,label,createLightflowMenuCaret());wrapper.append(button);
+    let frame=0,menu=null,disposed=false,signature='',pinnedTerrain=null;
+    const choices = (includePinned=false) => !window.Project ? [] : Object.values(Modes.options).filter(mode => !builtin.has(mode.id) &&
+        (includePinned || mode!==pinnedTerrain) &&
+        (mode===Modes.selected || (registered.has(mode.id) ? available(registered.get(mode.id).condition) :
+            lightflow.has(mode.id) || available(mode.condition))));
+    const close = () => { if(menu){menu.hide();menu=null;} button.setAttribute('aria-expanded','false'); };
+    const sync = () => {
+        frame=0;if(disposed)return;
+        const root=document.getElementById('mode_selector'), allModes=choices(true);
+        const rows=root?[...root.children].filter(row=>row!==wrapper&&row.tagName==='LI'):[];
+        const visible=Object.values(Modes.options).filter(mode=>available(mode.condition));
+        // Align native rows without wrapping the native Vue renderer or changing mode conditions.
+        // Fall back to unique names when a plugin renders an extra native row of its own.
+        const nativeName=row=>[...row.childNodes].filter(n=>n.nodeType===3).map(n=>n.textContent).join('').trim();
+        // The native Vue template renders mode.name, not an additional translation.
+        const nameOnNativeRow=mode=>String(mode.name ?? '').trim();
+        const exact=rows.length===visible.length&&rows.every((row,i)=>nativeName(row)===nameOnNativeRow(visible[i]));
+        const rowFor=mode=>{
+            if(exact)return rows[visible.indexOf(mode)];
+            const name=nameOnNativeRow(mode), matches=rows.filter(row=>nativeName(row)===name);
+            return matches.length===1&&visible.filter(m=>nameOnNativeRow(m)===name).length===1?matches[0]:undefined;
+        };
+        // Terrain is a native peer of Edit and Render when the toolbar has
+        // room. Measure the toolbars themselves, not their flex-fill wrappers.
+        const terrain=allModes.find(mode=>mode.id==='bedrock_structure');
+        const terrainRow=terrain&&rowFor(terrain);
+        const host=root?.parentNode;
+        const extraRows=new Set(allModes.map(rowFor).filter(Boolean));
+        const fixedWidth=rows.filter(row=>!extraRows.has(row)).reduce((sum,row)=>sum+(row.offsetWidth||0)+4,0);
+        const toolsWidth=host ? [...host.children].filter(node=>node!==root).reduce((sum,node)=>{
+            const toolbar=node.querySelector?.(':scope > .toolbar');
+            return sum+(toolbar?.scrollWidth || toolbar?.offsetWidth || 0);
+        },0) : 0;
+        const remainingModes=allModes.filter(mode=>mode!==terrain);
+        const selectedExtra=remainingModes.find(mode=>mode===Modes.selected);
+        const moreWidth=selectedExtra ? Math.min(220,nameFor(selectedExtra).length*9+60) : remainingModes.length ? 42 : 0;
+        const terrainWidth=terrainRow ? Math.max(100,nameOnNativeRow(terrain).length*9+46) : 0;
+        const nextPinned=terrainRow&&host?.clientWidth && host.clientWidth >= fixedWidth+toolsWidth+moreWidth+terrainWidth+20 ? terrain : null;
+        if(nextPinned!==pinnedTerrain){pinnedTerrain=nextPinned;close();}
+        const modes=allModes.filter(mode=>mode!==pinnedTerrain);
+        const wanted=new Set(root&&modes.length?modes.map(rowFor).filter(Boolean):[]);
+        for(const row of grouped)if(!wanted.has(row)){row.removeAttribute(groupedAttribute);grouped.delete(row);}
+        if(!root||!modes.length){close();wrapper.remove();return;}
+        // Vue owns the row's class attribute and rewrites it on mode changes. Keep
+        // the grouping in a separate attribute and reconcile against the live node.
+        for(const row of wanted){if(!row.hasAttribute(groupedAttribute))row.setAttribute(groupedAttribute,'');grouped.add(row);}
+        const anchor=(pinnedTerrain&&terrainRow)||(Modes.options.render&&rowFor(Modes.options.render));
+        if(anchor){if(anchor.nextElementSibling!==wrapper)anchor.after(wrapper);}
+        else if(wrapper.parentNode!==root)root.append(wrapper);
+        // If a native selected row could not safely be grouped (at mount or with
+        // an ambiguous third-party label), let it be the only active indicator.
+        const hasUngroupedSelection=rows.some(row=>row.classList.contains('selected')&&!wanted.has(row));
+        const active=hasUngroupedSelection?null:modes.find(mode=>mode===Modes.selected);
+        const symbol=active?.icon || 'widgets', name=active? nameFor(active):'', key=[active?.id,name,symbol].join('|');
+        if(key!==signature){
+            signature=key;icon.replaceChildren(Blockbench.getIconNode(symbol));
+            // Keep the previous caption while collapsing so width animates back to a square.
+            if(name){label.textContent=name;label.style.setProperty('--lf-mode-label-width',Math.min(180,label.scrollWidth+2)+'px');}
+            button.classList.toggle('lf-current-extra-mode',!!active);
+            if(active)button.setAttribute('aria-current','true');else button.removeAttribute('aria-current');
+            const title=copy('More modes','Más modos');
+            button.title=active?name+' · '+title:title;button.setAttribute('aria-label',button.title);
+        }
+    };
+    const schedule = () => {if(!frame&&!disposed)frame=requestAnimationFrame(sync);};
+    const open = () => {
+        if(menu){close();return;}
+        const modes=choices();if(!modes.length)return;
+        const rows=modes.map(mode=>({id:mode.id,name:nameFor(mode),icon:Blockbench.getIconNode(mode.icon),
+            marked:mode===Modes.selected,click:()=>{
+                if(!choices().includes(mode)||Modes.selected===mode)return;
+                const activate=registered.get(mode.id)?.activate;
+                if(activate)activate(mode);
+                else mode.select();
+            }}));
+        let releasePalette;
+        menu=createLightflowDarkMenu('lf_extra_modes',rows,{searchable:false,onClose(){releasePalette?.();menu=null;button.setAttribute('aria-expanded','false');}});
+        menu.node.classList.add('lf-extra-mode-menu');
+        releasePalette=mountLightflowOppositeMenuPalette(menu,button);
+        menu.open(button);button.setAttribute('aria-expanded','true');
+        if(rows.length>8)window.LightManagerUI?.SectionedMenu?.decorate(menu,{anchor:button,scrollItems:rows.map(row=>row.id),height:270,search:true});
+    };
+    button.addEventListener('click',open);
+    button.addEventListener('keydown',event=>{if(event.key==='ArrowDown'&&!menu){event.preventDefault();open();}});
+    const listeners=['select_mode','select_project','unselect_project','close_project','update_interface','reset_layout','plugin_loaded','plugin_unloaded']
+        .map(event=>Blockbench.on(event,schedule));
+    const observer=new MutationObserver(schedule);const host=document.getElementById('main_toolbar');
+    if(host)observer.observe(host,{childList:true,subtree:true});
+    const resize=typeof ResizeObserver==='function'?new ResizeObserver(schedule):null;
+    if(host)resize?.observe(host);
+    schedule();
+    return {
+        register(id,options={}){registered.set(id,options);schedule();return {delete(){if(registered.get(id)===options){registered.delete(id);schedule();}}};},
+        delete(){disposed=true;if(frame)cancelAnimationFrame(frame);observer.disconnect();resize?.disconnect();listeners.forEach(listener=>listener?.delete?.());
+            close();for(const row of grouped)row.removeAttribute(groupedAttribute);grouped.clear();wrapper.remove();registered.clear();}
+    };
+}
+
 function installLightflowControlStyles() {
     return Blockbench.addCSS(`
+        .contextMenu li.marked > span {
+            font-weight: 600;
+            text-decoration-line: underline !important;
+            text-decoration-thickness: 1px;
+            text-decoration-color: color-mix(in srgb,currentColor 60%,transparent);
+            text-underline-offset: 3px;
+        }
+        .lightflow-dark-menu, .lightflow-dark-menu *,
+        .lightflow-dark-menu *::before, .lightflow-dark-menu *::after {
+            box-shadow: none !important;
+        }
+        .lightflow-dark-menu.contextMenu, .lightflow-dark-menu .contextMenu {
+            border: 1px solid var(--color-border);
+            background: var(--color-ui);
+            color: var(--color-text);
+        }
+        .lightflow-dark-menu .menu_separator {
+            background: color-mix(in srgb, var(--color-ui) 76%, var(--color-text)) !important;
+        }
+        .lightflow-dark-menu .menu_separator > label {
+            background: var(--color-ui) !important;
+            color: var(--color-text) !important;
+        }
+        #mode_selector > [data-lf-mode-grouped] {display:none!important;}
+        #mode_selector:has(> .lf-extra-modes) {display:flex;align-items:center;gap:4px;}
+        #mode_selector:has(> .lf-extra-modes) > li {flex:none;}
+        #mode_selector:has(> .lf-extra-modes) > li.selected {box-shadow:none!important;}
+        #mode_selector > li.lf-extra-modes {display:flex;align-items:center;overflow:visible;padding:0;background:none;cursor:default;}
+        .lf-extra-modes > button {position:relative;display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;
+            height:30px;min-width:30px;padding:0 4px;border:0;border-radius:5px;background:transparent;color:var(--color-text);cursor:pointer;font:inherit;
+            box-shadow:none!important;transition:padding 140ms ease;}
+        .lf-extra-mode-icon {display:grid;place-items:center;flex:0 0 22px;width:22px;height:22px;color:var(--color-accent);}
+        .lf-extra-mode-icon > .icon {font-size:22px;width:22px;height:22px;line-height:22px;margin:0!important;}
+        .lf-extra-modes .lf-menu-caret {flex:0 0 16px;width:16px;height:16px;margin-inline-start:2px;font-size:16px;color:inherit;}
+        .lf-extra-mode-label {display:block;max-width:0;opacity:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;transition:max-width 140ms ease,opacity 110ms ease,margin 140ms ease;}
+        .lf-extra-modes > button.lf-current-extra-mode {background:var(--color-accent);color:var(--color-accent_text);padding-inline:7px;}
+        .lf-current-extra-mode .lf-extra-mode-icon {color:inherit;}
+        .lf-current-extra-mode .lf-extra-mode-label {max-width:var(--lf-mode-label-width,17ch);opacity:1;margin-inline:5px;}
+        .lf-extra-modes > button:not(.lf-current-extra-mode):is(:hover,[aria-expanded=true]) {background:var(--color-elevated,var(--color-button));}
+        .lf-extra-modes > button:focus-visible {outline:2px solid var(--color-accent);outline-offset:-2px;}
+        .lf-extra-modes > button.lf-current-extra-mode:focus-visible {outline-color:var(--color-accent_text);}
+        @media (prefers-reduced-motion:reduce) {.lf-extra-modes > button,.lf-extra-mode-label{transition:none;}}
+        .lightflow-dark-menu.lightflow-dark-menu-over-popup { z-index: 44; }
+        .lightflow-dark-menu .menu_search_bar {
+            background: var(--color-ui) !important;
+            border-bottom-color: var(--color-border);
+        }
+        .lightflow-dark-menu .menu_search_bar input { color: var(--color-text); }
+        .lightflow-dark-menu .menu_search_bar input::placeholder { color: var(--color-subtle_text); }
+        .lightflow-dark-menu li[menu_item]:is(:hover, .focused, .opened):not(.disabled) {
+            background: var(--color-button);
+            color: var(--color-text);
+        }
         .lf-controls, .combo_slider_popup, .lightflow-spectrum, .lf-ui-lab,
         #sa_material_studio_dialog, #panel_visual_shader_graph_inspector,
         #lightflow_hub, #studio_render, #studio_render_camera_presets {
@@ -1292,7 +1611,172 @@ function installLightflowControlStyles() {
         .lf-controls :is(input:not([type=range]):not([type=checkbox]),select),
         .lf-dropdown { border-radius:var(--lf-radius-control,8px); min-height:var(--lf-input-h,28px); }
         .lf-dropdown { gap:6px; line-height:1.3; border:1px solid var(--color-border); }
-        .lf-dropdown .dropdown_arrow { margin-left:auto; flex:0 0 auto; }
+        .lf-menu-caret { display:inline-grid; place-items:center; align-self:center; flex:0 0 16px; inline-size:16px; block-size:16px; margin:0; padding:0; font:900 16px/1 'Font Awesome 6 Free'; color:inherit; pointer-events:none; }
+        .lf-dropdown > .lf-menu-caret { margin-inline-start:auto; }
+        .lf-text-only-enum-menu li > .icon:empty { display:none!important; }
+        :is(.form > .lf-disclosure-card, details.lf-native-disclosure.lf-panel-disclosure) {
+            --lf-folder-closed:color-mix(in srgb,var(--color-back) 52%,var(--color-ui));
+            --lf-folder-hover:color-mix(in srgb,var(--color-text) 7%,var(--color-button));
+            --lf-folder-pressed:color-mix(in srgb,var(--color-text) 13%,var(--color-button));
+        }
+        .form > .lf-disclosure-card {
+            display:flex; flex-direction:column; flex:0 0 auto; box-sizing:border-box; min-width:0;
+            margin:5px 0; padding:2px 4px; border:1px solid var(--color-border); border-radius:8px;
+            background:var(--lf-folder-closed);
+        }
+        .form > .lf-disclosure-card:not(:has(> .dialog_bar:not(.light_manager_panel_filter_hidden,[hidden],[style*="display: none"]), > .form_row_group:not([hidden],[style*="display: none"]) > .dialog_bar:not(.light_manager_panel_filter_hidden,[hidden],[style*="display: none"]), > .lf-disclosure-branch > .dialog_bar:not(.light_manager_form_variant_subsection,.light_manager_panel_filter_hidden,[hidden],[style*="display: none"]))) {
+            display:none;
+        }
+        .form > .lf-disclosure-card:has(.lf-disclosure-card-heading .custom_checkbox[aria-expanded="true"]) {
+            padding-bottom:5px; background:var(--color-back);
+        }
+        .form > .lf-disclosure-card:not(.lf-disclosure-quiet):has(.lf-disclosure-card-heading .custom_checkbox[aria-expanded="false"]):hover {
+            background:color-mix(in srgb,var(--color-text) 7%,var(--color-button));
+        }
+        .form > .lf-disclosure-card:not(.lf-disclosure-quiet):has(.lf-disclosure-card-heading .custom_checkbox[aria-expanded="false"]:active) {
+            background:color-mix(in srgb,var(--color-text) 13%,var(--color-button));
+        }
+        .form > .lf-disclosure-card > .lf-disclosure-card-heading {
+            border-bottom:0 !important; background:transparent !important;
+        }
+        .form > .lf-disclosure-card .lf-disclosure-card-heading .custom_checkbox[aria-expanded="false"]:is(:hover,:active),
+        .form > .lf-disclosure-card.lf-disclosure-quiet .lf-disclosure-card-heading .light_manager_form_variant_group .custom_checkbox:is(:hover,:active) {
+            background:transparent !important;
+        }
+        .lf-disclosure-branch {
+            display:flex; flex-direction:column; min-width:0; margin:3px 2px; padding-top:2px;
+        }
+        .lf-disclosure-branch:not(:has(> .dialog_bar:not(.light_manager_form_variant_subsection,.light_manager_panel_filter_hidden,[hidden],[style*="display: none"]))) { display:none; }
+        .lf-disclosure-branch:not(:has(> .light_manager_form_variant_subsection:not(.light_manager_panel_filter_hidden,[hidden],[style*="display: none"]))) { margin:0; padding:0; }
+        .lf-disclosure-branch:not(:has(> .light_manager_form_variant_subsection:not(.light_manager_panel_filter_hidden,[hidden],[style*="display: none"])))::before { display:none; }
+        .lf-disclosure-branch .bar_display_separator_line { display:none !important; }
+        .lf-disclosure-branch > .light_manager_form_variant_subsection .bar_display_main { margin-inline:0 !important; }
+        .lf-subsection-title { color:var(--color-text); font-size:13px; font-weight:600; }
+        .lf-subsection-guide { position:relative; padding-inline-start:8px; }
+        .lf-subsection-guide:is(.lf-component-subsection,:has(> .dialog_bar:not(.light_manager_form_variant_group,.light_manager_form_variant_subsection,.light_manager_panel_filter_hidden,[hidden],[style*="display: none"])))::before {
+            content:''; position:absolute; inset-block:8px 4px; inset-inline-start:1px;
+            width:2px; border-radius:1px; background:color-mix(in srgb,var(--color-text) 25%,transparent);
+            pointer-events:none;
+        }
+        details.lf-native-disclosure {
+            border:1px solid var(--color-border); border-radius:8px; margin:3px 0;
+            padding:0; background:var(--color-ui); overflow:hidden;
+        }
+        details.lf-native-disclosure[open] { background:var(--color-back); padding-bottom:4px; }
+        details.lf-native-disclosure > summary { padding:0 7px; min-height:28px; }
+        details.lf-native-disclosure > summary:hover { background:var(--color-hover); }
+        details.lf-native-disclosure[open] > summary { border-bottom:1px solid var(--color-border); }
+        details.lf-native-disclosure > :not(summary) { margin-inline:7px; }
+        details.lf-native-disclosure.lf-panel-disclosure {margin:5px 0;}
+        details.lf-panel-disclosure:not([open]) {background:var(--lf-folder-closed);}
+        details.lf-panel-disclosure:not([open]):hover {background:var(--lf-folder-hover);}
+        details.lf-panel-disclosure:not([open]):active {background:var(--lf-folder-pressed);}
+        details.lf-panel-disclosure > summary {min-height:38px;padding-inline:11px;}
+        details.lf-panel-disclosure:not([open]) > summary:hover {background:transparent;}
+        .lf-disclosure-controls{
+            --lf-folder-control-bg:color-mix(in srgb,var(--color-back) 45%,var(--color-button));
+            --lf-folder-control-hover:var(--color-button);
+        }
+        /* Compact view switcher. Each consumer owns aria-pressed and its view content. */
+        .lf-compact-tabs{display:flex;align-items:center;gap:2px;padding:5px;background:var(--color-back);min-width:0}
+        .lf-compact-tabs > button{flex:1 1 auto;display:flex;align-items:center;justify-content:center;gap:5px;min-width:0;min-height:var(--lf-compact-tab-size,32px);padding:5px 6px;border:0;border-radius:5px;background:transparent;color:var(--color-subtle_text);font-size:12px;font-weight:500}
+        .lf-compact-tabs > button[aria-pressed="true"]{color:var(--color-accent);background:color-mix(in srgb,var(--color-accent) 14%,var(--color-ui))}
+        .lf-compact-tabs > .lf-compact-tabs-icon{flex:0 0 28px;width:28px;height:28px;min-height:28px;padding:0;margin-inline-start:5px}
+        .lf-compact-tabs > .lf-compact-tabs-icon > span{display:none}
+        .lf-compact-tabs > .lf-compact-tabs-icon:not([aria-pressed="true"]){color:var(--color-text);background:var(--color-button)}
+        .lf-compact-tabs > button:not([aria-pressed="true"]):hover{color:var(--color-text);background:var(--color-hover)}
+        button.lf-square-action{--lf-action-size:28px;box-sizing:border-box;display:grid;place-items:center;flex:0 0 var(--lf-action-size);inline-size:var(--lf-action-size);block-size:var(--lf-action-size);padding:0}
+        button.lf-square-action > :is(i,.icon){display:grid;place-items:center;inline-size:18px;block-size:18px;margin:0;line-height:1}
+        .lf-compact-tabs > button:focus-visible{outline:1px solid var(--color-accent);outline-offset:-1px}
+        @container(max-width:330px){.lf-compact-tabs > button:not(.lf-compact-tabs-icon) > i{display:none}}
+        @container(max-width:275px){.lf-compact-tabs > button{font-size:11px;padding-inline:2px}}
+        .lf-controls.dialog_bar.lf-inline-enum:not(.light_manager_panel_filter_hidden,[hidden],[style*="display: none"]) {
+            display:flex !important; flex-flow:row wrap !important; align-items:center !important;
+            column-gap:8px !important; row-gap:4px !important; height:auto !important;
+        }
+        .lf-controls.dialog_bar.lf-inline-enum > label {
+            flex:1 0 auto !important; width:max-content !important; max-width:100%;
+            min-width:0 !important; margin:0 !important; padding:0 !important;
+        }
+        .lf-inline-enum > label > span:first-child {
+            white-space:normal !important; overflow-wrap:anywhere;
+        }
+        .lf-inline-enum > label > .light_manager_control_separator { display:none; }
+        .lf-controls.dialog_bar.lf-inline-color:not(.light_manager_panel_filter_hidden,[hidden],[style*="display: none"]) {
+            display:flex !important; flex-flow:row wrap !important; align-items:center !important;
+            column-gap:8px !important; row-gap:4px !important; height:auto !important;
+        }
+        .lf-inline-color > .light_manager_control_label {
+            flex:1 0 max-content !important; max-width:100%; min-width:0 !important;
+        }
+        .lf-inline-color > .light_manager_control_label > span:first-child {
+            white-space:normal !important; overflow-wrap:anywhere;
+        }
+        .lf-inline-color > .light_manager_control_label > .light_manager_control_separator { display:none; }
+        .lf-inline-color > .light_manager_advanced_color_control {
+            flex:1 1 var(--lf-inline-swatch-min,92px) !important;
+            min-width:min(var(--lf-inline-swatch-min,92px),100%) !important; margin-inline-start:auto !important;
+        }
+        .lf-effect-heading { flex-wrap:nowrap !important;align-items:center !important; }
+        .lf-disclosure-locked { cursor:default !important; }
+        .lf-disclosure-locked .lf-disclosure-chevron { visibility:hidden; }
+        .form > .lf-disclosure-card:has(> .lf-effect-heading .lf-disclosure-locked) > :not(.lf-disclosure-card-heading) { display:none !important; }
+        .lf-effect-heading > .light_manager_form_variant_group { margin:0 !important; }
+        .lf-effect-heading > .dialog_bar:last-child:not(:first-child) { width:36px !important;min-width:36px !important;padding:0 !important; }
+        .lf-effect-heading > .dialog_bar:last-child:not(:first-child) .lf-switch {
+            display:flex !important;align-items:center !important;justify-content:center !important;
+            min-height:30px !important;height:30px !important;padding:0 !important;
+        }
+        .lf-effect-heading .lf-switch > span:first-child { display:none !important; }
+        .lf-effect-heading .lf-switch-track { margin:0 !important; }
+        .lf-effect-heading .lf-effect-icon-action {
+            justify-content:center !important; align-items:center; width:32px !important; min-height:30px;
+            padding:0 !important; margin-inline:auto !important; background:var(--color-back);
+            border:1px solid var(--color-border); border-radius:8px;
+        }
+        .lf-effect-heading .lf-effect-icon-action.lf-action-current {
+            border-color:color-mix(in srgb,var(--color-accent) 40%,var(--color-border));
+        }
+        .lf-effect-heading .lf-effect-icon-action:is(:hover,:focus-visible) {
+            background:color-mix(in srgb,var(--color-text) 7%,var(--color-button));
+        }
+        .lf-effect-heading .lf-effect-icon-action > span { display:none !important; }
+        .lf-advanced-search > .dialog_bar { min-width:0 !important;padding:0 !important; }
+        .form .lf-advanced-search > .light_manager_panel_search_bar { margin:0 !important;padding:0 !important; }
+        .lf-advanced-search .light_manager_panel_search { padding:0 !important; }
+        .lf-advanced-search .lf-switch {
+            display:flex !important;align-items:center !important;justify-content:center !important;
+            width:32px !important;min-width:32px !important;
+            height:32px !important;padding:0 !important;border-radius:8px;
+            background:var(--color-back);border:1px solid var(--color-border);
+        }
+        .lf-advanced-search .lf-switch[aria-checked="true"] {
+            border-color:var(--color-accent);background:color-mix(in srgb,var(--color-accent) 26%,var(--color-back));
+        }
+        .lf-advanced-search .lf-switch:hover { border-color:var(--color-accent); }
+        .lf-advanced-search .lf-switch > .lf-switch-track,
+        .lf-advanced-search .lf-switch > span > span { display:none !important; }
+        .lf-advanced-search .lf-switch > span:first-child {flex:0 0 auto !important;gap:0 !important;}
+        .lf-advanced-search .lf-switch > span > i {font-size:18px !important;line-height:1;margin:0 !important;}
+        .lf-inline-enum-control {
+            display:flex; align-items:center; gap:4px; flex:1 0 auto;
+            width:max-content; min-width:min(108px, 100%); max-width:100%;
+        }
+        .lf-inline-enum-control > .light_manager_enum_select_input {
+            position:relative; display:block !important; align-content:center;
+            flex:1 1 auto !important; min-width:0 !important; width:max-content !important;
+            min-height:28px; height:auto !important; white-space:normal !important;
+            padding:3px 25px 3px 8px !important; overflow-wrap:anywhere;
+        }
+        .lf-inline-enum-control > .light_manager_enum_reset {
+            flex:0 0 24px !important; width:24px; min-height:24px; align-items:center; justify-content:center;
+        }
+        :is(.lf-inline-enum-control,.lf-workspace-enum) > .light_manager_enum_select_input::before {
+            position:absolute;
+            display:grid; place-items:center; width:16px; height:16px;
+            inset-inline-end:6px; top:50%; transform:translateY(-50%);
+            font-size:16px; line-height:1; color:inherit; pointer-events:none;
+        }
         .lf-code-editor {width:100%;min-width:0;border:1px solid var(--color-border);border-radius:var(--lf-radius-control,8px);background:var(--color-back);overflow:hidden;}
         .lf-code-label {display:block;padding:8px;font-weight:600;overflow-wrap:anywhere;}
         .lf-code-toolbar {display:flex;align-items:center;gap:4px;padding:4px;border-bottom:1px solid var(--color-border);flex-wrap:wrap;}
@@ -1311,6 +1795,44 @@ function installLightflowControlStyles() {
         .lf-code-source.lf-code-native > .prism-editor-component {min-width:0;min-height:160px;max-height:min(600px,65vh);resize:vertical;overflow:auto;}
         .lf-code-source.lf-code-native .prism-editor-wrapper {min-height:100%;}
         @media (forced-colors:active) { .lf-code-source textarea.lf-code-input {color:CanvasText;caret-color:CanvasText;} .lf-code-highlight {visibility:hidden;} }
+        .lf-code-editor.lf-code-compact{border:0;background:transparent;border-radius:0}
+        .lf-code-compact .lf-code-label{padding:4px 0;color:var(--color-subtle_text);font-size:11px}
+        .lf-code-compact .lf-code-source:not(.lf-code-native){background:var(--color-back);border-radius:var(--lf-radius-control,8px)}
+        .lf-code-compact .lf-code-gutter{display:none}
+        .lf-code-compact .lf-code-source:not(.lf-code-native){grid-template-columns:minmax(0,1fr)}
+        .lf-code-compact .lf-code-source textarea.lf-code-input{grid-column:1;min-height:56px;outline-offset:-2px}
+        .lf-code-compact .lf-code-source .lf-code-highlight{inset-inline-start:0}
+        .lf-code-compact .lf-code-source :is(pre,textarea,.prism-editor__editor){white-space:pre;overflow-wrap:normal;word-break:normal;font-size:.75em;line-height:1.5}
+        .lf-code-compact .lf-code-native > .prism-editor-component{min-height:56px;overflow-x:hidden}
+        .lf-code-compact .lf-code-native .prism-editor-wrapper{overflow-x:auto;overscroll-behavior-inline:contain}
+        .lf-code-compact .lf-code-native .prism-editor-wrapper :is(pre,[contenteditable]){font-family:var(--font-code,monospace);font-size:.75em!important;line-height:1.5!important;padding:3px 6px;white-space:pre!important;overflow-wrap:normal;word-break:normal}
+        .lf-code-compact .lf-code-native .prism-editor__code:focus{outline:none!important}
+        .lf-code-compact .lf-code-source textarea.lf-code-input:focus{outline:none}
+        .lf-code-compact .lf-code-source:focus-within{background:var(--color-back)}
+        .lf-code-compact .lf-code-status{font-size:11px}
+        .lf-code-expand-heading{display:flex;align-items:center;justify-content:space-between;gap:6px}
+        .lf-code-expand-button{flex:none;display:grid;place-items:center;width:22px;height:22px;padding:0;margin:0;
+            color:var(--color-subtle_text);background:transparent;border:0;border-radius:4px;box-shadow:none}
+        .lf-code-expand-button i{font-size:15px;line-height:1}
+        .lf-code-expand-button:hover,.lf-code-expand-button[aria-expanded=true]{background:var(--color-hover);color:var(--color-text)}
+        .lf-code-expand-button:focus-visible{outline:2px solid var(--color-accent);outline-offset:-2px}
+        .lf-code-expand-anchor{min-width:0}
+        .lf-code-compact .lf-code-source.lf-code-expanded{position:fixed;z-index:10001;box-sizing:border-box;
+            overflow:hidden;border-radius:var(--lf-radius-control,8px);background:var(--color-back);
+            outline:1px solid var(--color-border);outline-offset:-1px}
+        .lf-code-compact .lf-code-source.lf-code-expanded :is(pre,textarea,[contenteditable]){font-size:1em!important}
+        .lf-code-expanded-context-menu{z-index:10003!important}
+        .lf-code-portaled .prism-editor__autocomplete{display:none!important}
+        .lf-code-autocomplete-layer{position:fixed;z-index:10002;box-sizing:border-box;margin:0;padding:3px;list-style:none;
+            border:1px solid var(--color-border);border-radius:var(--lf-radius-control,8px);background:var(--color-menu,#202329);
+            color:var(--color-text);font:inherit;overflow:auto;overscroll-behavior:contain}
+        .lf-code-autocomplete-layer > li{min-height:25px;padding:4px 7px;line-height:17px;border-radius:5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
+        .lf-code-autocomplete-layer > li.lf-code-suggestion-asset{display:flex;align-items:center;gap:6px}
+        .lf-code-suggestion-thumb{width:18px;height:18px;flex:0 0 18px;object-fit:contain;image-rendering:pixelated}
+        .lf-code-suggestion-asset > span{min-width:0;overflow:hidden;text-overflow:ellipsis}
+        .lf-code-suggestion-asset > small{margin-inline-start:auto;max-inline-size:40%;overflow:hidden;text-overflow:ellipsis;opacity:.75}
+        .lf-code-autocomplete-layer > li[aria-selected=true]{background:var(--color-accent);color:var(--color-accent_text)}
+        .lf-code-autocomplete-layer > li:not([aria-selected=true]):hover{background:var(--color-hover)}
         .lf-code-input::selection {background:color-mix(in srgb,var(--color-accent) 35%,transparent);}
         .lf-code-highlight .token.property {color:var(--color-accent);}.lf-code-highlight .token.string {color:var(--color-text);}.lf-code-highlight .token.number,.lf-code-highlight .token.boolean,.lf-code-highlight .token.null {color:var(--color-accent);font-weight:600;}
         .lf-code-properties {padding:8px;max-height:min(480px,60vh);overflow:auto;min-width:0;}
@@ -1320,14 +1842,82 @@ function installLightflowControlStyles() {
         .lf-code-structure-button {display:grid;place-items:center;width:24px;height:24px;margin:2px 0;padding:0;border:0;border-radius:4px;background:transparent;color:var(--color-subtle_text);box-shadow:none;}
         .lf-code-structure-button:hover {background:var(--color-hover);color:var(--color-text);}
         .lf-code-structure-button:focus-visible {outline:2px solid var(--color-accent);}
+        .lf-code-properties.lf-code-guide {padding:6px 8px;}
+        .lf-code-guide-heading {margin:6px 3px 8px;color:var(--color-subtle_text);font-size:11px;font-weight:600;}
+        .lf-code-guide details {margin:0 0 4px;}
+        .lf-code-guide details > div {margin:0 0 4px 7px;padding:4px 0 4px 8px;border-left:1px solid color-mix(in srgb,var(--color-subtle_text) 35%,var(--color-border));}
+        .lf-code-guide details[open] > summary {color:var(--color-text);}
+        .lf-code-guide summary {display:flex;align-items:center;justify-content:space-between;gap:8px;list-style:none;}
+        .lf-code-guide summary::-webkit-details-marker {display:none;}
+        .lf-code-guide summary > span {min-width:0;overflow-wrap:anywhere;}
+        .lf-code-guide summary > .lf-code-disclosure {flex:none;margin-left:auto;color:var(--color-subtle_text);font-size:16px;transform:rotate(-90deg);}
+        .lf-code-guide details[open] > summary > .lf-code-disclosure {transform:none;}
+        .lf-code-guide > details > summary {min-height:30px;align-content:center;padding:4px 8px;border-radius:var(--lf-radius-control,8px);background:var(--color-button);}
+        .lf-code-quiet, .lf-feature-definition-actions, #panel_bedrock_structure_feature_placement .form_bar_editor_apply {
+            --lf-quiet-hover:color-mix(in srgb,var(--color-text) 7%,transparent);
+            --lf-quiet-press:color-mix(in srgb,var(--color-text) 13%,transparent);
+        }
+        .lf-code-quiet .lf-code-guide summary,
+        .lf-code-quiet .lf-code-structure-button,
+        .lf-code-quiet .lf-code-toolbar .lf-tabs[data-presentation=flat] > button,
+        .lf-feature-definition-actions .light_manager_action_button,
+        #panel_bedrock_structure_feature_placement .form_bar_editor_apply .light_manager_action_button {
+            background-image:linear-gradient(var(--lf-quiet-tint,transparent),var(--lf-quiet-tint,transparent))!important;
+        }
+        .lf-code-quiet .lf-code-guide summary:hover,
+        .lf-code-quiet :is(.lf-code-structure-button,.lf-code-toolbar .lf-tabs > button):hover:not(:disabled),
+        .lf-feature-definition-actions .light_manager_action_button:hover:not(:disabled),
+        #panel_bedrock_structure_feature_placement .form_bar_editor_apply .light_manager_action_button:hover:not(:disabled) {
+            --lf-quiet-tint:var(--lf-quiet-hover);
+        }
+        .lf-code-quiet .lf-code-guide summary:active,
+        .lf-code-quiet :is(.lf-code-structure-button,.lf-code-toolbar .lf-tabs > button):active:not(:disabled),
+        .lf-feature-definition-actions .light_manager_action_button:active:not(:disabled),
+        #panel_bedrock_structure_feature_placement .form_bar_editor_apply .light_manager_action_button:active:not(:disabled) {
+            --lf-quiet-tint:var(--lf-quiet-press);
+        }
+        .lf-code-quiet .lf-code-structure-button:is(:hover,:active) {background-color:transparent;}
+        .lf-code-quiet .lf-code-toolbar .lf-tabs[data-presentation=flat] > button:focus-visible,
+        .lf-feature-definition-actions .light_manager_action_button:focus-visible,
+        #panel_bedrock_structure_feature_placement .form_bar_editor_apply .light_manager_action_button:focus-visible {
+            outline:2px solid var(--color-accent);outline-offset:-2px;
+        }
+        .lf-code-guide summary:focus-visible {outline:2px solid var(--color-accent);outline-offset:-2px;}
+        .lf-code-guide .form,.lf-code-guide .dialog_bar {width:100%;min-width:0;}
+        .lf-code-guide .form {margin:0!important;padding:0!important;}
+        .lf-code-guide .dialog_bar {margin:0!important;padding:4px 2px!important;}
+        .lf-code-guide .dialog_bar:has(input[type=text]) {flex-wrap:wrap;}
+        .lf-code-guide .dialog_bar input:not([type=checkbox]):not([type=radio]),.lf-code-guide .dialog_bar textarea,.lf-code-guide .dialog_bar select {width:100%;flex:1 1 100%;min-width:0;}
+        .lf-code-guide .dialog_bar:has(input[type=number]) {flex-wrap:wrap;}
+        .lf-code-guide .dialog_bar label {width:100%;min-width:0;color:var(--color-subtle_text);overflow-wrap:anywhere;}
+        .lf-code-guide .dialog_bar > .light_manager_control_label {flex:0 0 100%!important;}
+        .lf-code-guide .dialog_bar > .light_manager_control_label > span {white-space:normal!important;}
+        .lf-code-guide .dialog_bar > .light_manager_control_separator {display:none!important;}
+        .lf-code-guide .dialog_bar > input.light_manager_compact_text {width:100%!important;flex:1 0 100%!important;}
+        .lf-code-guide .dialog_bar > .widget:has(> .slider_input_combo) {height:auto!important;padding:0!important;flex-wrap:wrap;gap:3px;}
+        .lf-code-guide .widget > .combo_slider_label {flex:0 0 100%!important;white-space:normal!important;margin:0!important;}
+        .lf-code-guide .widget > .slider_input_combo {flex:1 0 100%!important;min-height:26px;gap:6px;margin:0!important;}
+        .lf-code-guide .lf-code-guide-root-actions > button {font-size:12px;white-space:nowrap;}
+        .lf-code-guide summary {padding-right:8px;}
+        .lf-code-guide .lf-code-structure-button[data-visible-label] {display:flex;width:auto;min-height:26px;height:auto;padding:2px 5px;gap:4px;}
+        .lf-code-guide .lf-code-structure-button[data-visible-label] i {font-size:16px;}
+        .lf-code-guide .lf-code-guide-root-actions {display:flex;align-items:center;gap:4px;margin:4px 0;}
+        .lf-code-guide .lf-code-remove {flex:0 0 24px;margin-left:auto;}
+        .lf-code-guide .slider_input_combo > .numeric_input {flex:0 0 46px!important;min-width:0;max-width:46px;}
+        .lf-code-guide .slider_input_combo > .numeric_input > input {min-width:0!important;padding-right:13px!important;}
+        .lf-code-guide .slider_input_combo > .numeric_input .numeric_input_slider {width:13px;}
         .lf-code-editor [hidden] {display:none !important;}
         .lf-controls .lf-block-bar {display:flex;flex-wrap:wrap;gap:4px;min-width:0;}
         .lf-block-label {flex:0 0 100%;min-width:0;font-size:13px;line-height:1.4;overflow-wrap:anywhere;}
         .lf-block-select {display:flex;align-items:center;gap:4px;width:100%;min-width:0;border-radius:var(--lf-radius-control,8px);background:var(--color-back);border:1px solid var(--color-border);padding:2px;}
         .lf-block-select > input {flex:1;min-width:0;width:0;border:0;background:transparent;color:var(--color-text);height:28px;padding-left:4px;padding-right:4px;}
-        .lf-block-icon {flex:none;display:grid;place-items:center;width:24px;height:24px;}.lf-block-icon :is(img,canvas,i,.icon) {width:22px;height:22px;max-width:22px;object-fit:contain;}
-        .lf-block-inventory {flex:none;width:28px;min-width:28px;height:28px;min-height:28px;padding-top:4.3px;padding-left:3.5px;border-radius:6px;background:var(--color-button);}
-        .lf-block-options {position:fixed;z-index:10001;padding:4px;background:var(--color-ui);border:1px solid var(--color-border);border-radius:8px;box-shadow:0 4px 16px #0004;}
+        .lf-block-icon {flex:none;display:grid;place-items:center;width:24px;height:24px;}
+        .lf-block-select :is(.lf-block-icon,.lf-block-inventory) > :is(img,canvas,i,svg,.icon) {display:grid;place-items:center;width:18px;height:18px;min-width:0;margin:0;font-size:18px;line-height:1;object-fit:contain;text-align:center;}
+        .lf-block-select .lf-block-inventory {flex:none;display:grid;place-items:center;box-sizing:border-box;width:28px;min-width:28px;height:28px;min-height:28px;padding:0;margin:0;border-radius:var(--lf-radius-control-inner,5px);background:var(--color-button);color:var(--color-subtle_text);box-shadow:none;}
+        .lf-block-select .lf-block-inventory:where(:hover,[aria-expanded=true]) {background:var(--color-selected);color:var(--color-text);}
+        .lf-block-select .lf-block-inventory:focus-visible {outline:2px solid var(--color-accent);outline-offset:-2px;}
+        .lf-block-select .lf-block-inventory > .lf-menu-caret {width:16px;height:16px;font-size:16px;}
+        .lf-block-options {position:fixed;z-index:10001;padding:4px;background:var(--color-ui);border:1px solid var(--color-border);border-radius:8px;box-shadow:none;}
         .lf-block-options > button {display:grid;grid-template-columns:24px minmax(0,1fr);width:100%;min-width:0;box-sizing:border-box;align-items:center;justify-items:start;gap:10px;height:auto!important;min-height:40px;text-align:left;box-shadow:none;padding:6px 8px;border-radius:6px;background:transparent;color:var(--color-text);}
         .lf-block-option-icon {display:grid;place-items:center;width:24px;height:24px;min-width:0;}
         .lf-block-option-icon > :is(img,canvas,i,.icon,span) {display:block;width:24px!important;height:24px!important;max-width:100%;max-height:100%;object-fit:contain;margin:0!important;}
@@ -1364,6 +1954,29 @@ function installLightflowControlStyles() {
         }
         .lf-tabs[data-presentation=flat] > button.selected {
             background:var(--color-ui)!important; border-top-color:var(--lf-accent-indicator,var(--color-accent))!important;
+        }
+
+        /* Connected panels keep the existing TabSelect behavior. Only consumers
+           opting in get the shared surface with an uninterrupted bottom edge. */
+        .lf-tab-stack { --lf-tab-surface: var(--color-ui); }
+        .lf-tab-stack > .lf-tab-panel { background:var(--lf-tab-surface); }
+        .lf-tabs[data-presentation=connected] {
+            background:var(--color-frame,var(--color-back)); border:0!important;
+            border-radius:0!important; padding:4px 4px 0; gap:2px;
+        }
+        .lf-tabs[data-presentation=connected] > button {
+            flex:1; min-width:0!important; min-height:32px; padding:4px 5px;
+            border:0!important; border-radius:6px 6px 0 0!important;
+            background:transparent!important; color:var(--color-subtle_text)!important;
+            box-shadow:none!important; text-decoration:none!important;
+        }
+        .lf-tabs[data-presentation=connected] > button > .horizontal_select_label {text-decoration:none!important;}
+        .lf-tabs[data-presentation=connected] > button:not([aria-selected=true]):hover {color:var(--color-text)!important;background:var(--color-hover)!important;}
+        .lf-tabs[data-presentation=connected] > button[aria-selected=true] {
+            background:var(--lf-tab-surface,var(--color-ui))!important; color:var(--color-text)!important; font-weight:650;
+        }
+        .lf-tabs[data-presentation=connected] > button:focus-visible {
+            outline:2px solid var(--lf-focus-color,var(--color-accent)); outline-offset:-2px;
         }
 
         .lf-controls .lf-tabs > button.selected,
@@ -1459,6 +2072,25 @@ function installLightflowControlStyles() {
         .lf-outliner-row select { min-width:0; width:100%; height:28px; }
         .lf-controls .lf-outliner-row button { width:24px!important; min-width:0!important; max-width:24px!important; height:24px!important; padding:0!important; background:transparent; border:0; box-shadow:none; }
         .lf-outliner-footer { color:var(--color-subtle_text); line-height:1.4; }
+        .lf-outliner-picker { position:fixed; z-index:44; display:flex; flex-direction:column; overflow:hidden; border-radius:7px; color:var(--color-text); background:var(--color-ui); }
+        .lf-outliner-picker.lf-outliner-picker-theme { border:1px solid var(--color-border); }
+        .lf-outliner-picker, .lf-outliner-picker :is(button,input,.menu_search_bar,.lf-outliner-row) { box-shadow:none!important; }
+        .lf-outliner-picker .menu_search_bar { flex:none; margin:0; background:transparent!important; }
+        .lf-outliner-picker .menu_search_bar input { background:transparent!important;color:var(--color-text); }
+        .lf-outliner-picker .menu_search_bar input::placeholder { color:var(--color-subtle_text); }
+        .lf-outliner-picker .menu_search_bar > .icon { color:var(--color-subtle_text); }
+        .lf-outliner-picker .lf-outliner-tree { max-height:none; padding:3px; min-height:0; overscroll-behavior:contain; }
+        .lf-outliner-picker .lf-outliner-row { display:grid; grid-template-columns:17px 16px minmax(0,1fr); min-height:25px; border:0; border-radius:4px; cursor:pointer; }
+        .lf-outliner-picker .lf-outliner-row:is(:hover,:focus-visible) { background:var(--color-button); }
+        .lf-outliner-picker .lf-outliner-row[aria-selected="true"] { font-weight:600; }
+        .lf-outliner-picker .lf-outliner-row[aria-selected="true"] > span { text-decoration:underline; text-underline-offset:3px; }
+        .lf-outliner-picker .lf-outliner-row > span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+        .lf-outliner-picker .lf-outliner-row > .lf-outliner-icon { inset:auto; margin:0; width:16px; height:16px; font-size:16px; }
+        .lf-outliner-picker .lf-outliner-row > button { display:grid; place-items:center; color:inherit; width:17px; min-width:0!important; max-width:17px; height:20px; min-height:0; margin:0; padding:0; border:0; background:none; }
+        .lf-outliner-picker .lf-outliner-row > button:disabled { visibility:hidden; }
+        .lf-outliner-picker .lf-outliner-row > button > i { margin:0; font-size:16px; }
+        .lf-outliner-picker-status { padding:7px 9px; color:var(--color-subtle_text); }
+        .lf-outliner-picker > .lf-outliner-picker-extra { margin:4px; min-height:26px; flex:none; }
         .lf-controls .form_row_group > .form_bar { min-width:0; }
         .lf-controls .form_bar[form_type] > .numeric_input > input { width:100%; min-width:0; }
         .lf-controls .form_bar[form_type]:has(>label.name_space_left) { height:auto; min-height:30px; }
@@ -1469,7 +2101,10 @@ function installLightflowControlStyles() {
         .lf-controls .form_bar[form_type] > :is(input:not([type=checkbox]),.numeric_input,.bb-select) {
             flex:1 1 0; width:auto; min-width:64px; max-width:100%;
         }
-        @media(prefers-reduced-motion:reduce) { .lf-switch .lf-switch-track::after { transition:none; } }
+        @media(prefers-reduced-motion:reduce) {
+            .custom_checkbox, .action_toggle_btn, .light_manager_action_button { --lf-control-motion:0ms; }
+            .lf-switch .lf-switch-track::after { transition:none; }
+        }
     `);
 }
 
@@ -2002,7 +2637,7 @@ function createLightflowLoadingIndicatorHTML() {
 
 
 
-const LIGHT_MANAGER_PLUGIN_ICON = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABUAAAAVCAYAAACpF6WWAAABcElEQVR4AbSSzytEURTHv142MlmwmJXdMAslRfazkA2lLG2sNBbsZS1/gJTsLZWFspBsLKTZivEjNsqPzIaRRKPPq3N73e4zb8Krzzs/7jnfe7qdqFDoa/w1kTJ81eqcIENpXJJJNK5s4edEmQRCvcXipiB0Ru50qyTABydK4ENhEi41/Npk7ESZBJKH+GPLzzImpi8E5JMMzBwKLOdELYGtLBQE+EZnrtvc2P40cVCUrtGNBw2Xz3R/d0Oo+msttvxK48cC/BCpoqHirLlU0cGOJy3O54Wd7LoW7G73C/BB3mdPkirq1QfDz8plMB/ZyvinH/V3fd0+CvtWexEgAvjg97A98KtJfVGLI/YLLGH2POrV+l5D2IP2IcHUakOAD1br2/+Z1L/F4pNyXkezOWH3V3oEO0ttAnywWt8GJx1Zu1ISnicNX5DYidqOkWwVv9eJNhNKW71QnxNlvyBU1CxHH1idE7VEmrU3TTtP5r8BAAD//xoLiVwAAAAGSURBVAMAh6vDB21yRkMAAAAASUVORK5CYII=';
+const LIGHT_MANAGER_PLUGIN_ICON = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABUAAAAVCAYAAACpF6WWAAABbElEQVR4AbSSzytEURTHz3ujJJPEYla2llKKtYWkKOUfsNLYsLKQtSysLJT8D8pCzUJ2FsieSGyUH5kUI2R6+kyd2+10r3ma5tXnfc8999zvPd1OKm34cpnW65sZ5L0/l2leM61zpnQCuuFrobCSgJ/z46/ThQw050w14SuFPlyq+HU2dqZ0ArZgYu1FlOm5KwFb0zm2m4Dmnakm0NetqQyIle5in4YN/avjoCmnRnceZaR8IQ/3tyyl9l5tKL/xyRMB4hBR01Bx3lzUdKjrWZYWS4LO9NwIHOwNChCDmE+fJGpq6oPLn/PrYD7VkbG737VPqd89CfpRfRPABIjBnmF6oKVOramuU+YLNKF6mQ7IdiUT9KhjWGB2IxMgBq212p5O7S26PiuX5Hi+KOjher/A/moiQAxaazXYae9yJfHheWJYQ9bOVGeM5H+xZ51pM6PY6IXOOVPmC0JFzXKcA61zppqIqb5pbN/P/wIAAP//vKljtwAAAAZJREFUAwAf1cArUhz1cgAAAABJRU5ErkJggg==';
 
 const LIGHTFLOW_ADD_LIGHTBULB_ICON = lightManagerIconsApi.registerSVG(
     'lightflow:add_lightbulb',
@@ -2016,6 +2651,15 @@ const LIGHTFLOW_ADD_LIGHTBULB_ICON = lightManagerIconsApi.registerSVG(
 const LIGHTFLOW_CLAPPERBOARD_ICON = lightManagerIconsApi.registerSVG(
     'lightflow:clapperboard',
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path d="M24.07 9.76a2.394 2.394 0 0 0-2.71-2.04l-.75.11-.85 2.54 4.32-.61Zm-6.97.98.85-2.54-3.88.55-.85 2.54zm-6.54.92.85-2.54-1.94.27c-1.31.18-2.23 1.4-2.04 2.71zm10.46-6.32a4.796 4.796 0 0 1 5.42 4.09l.17 1.19c.09.66-.37 1.26-1.02 1.36L8.3 14.41h17.49c.66 0 1.2.54 1.2 1.2v4.19c0 .97 0 1.76-.05 2.41-.06.67-.17 1.29-.47 1.88a4.8 4.8 0 0 1-2.1 2.1c-.58.3-1.2.42-1.88.47-.65.05-1.45.05-2.41.05H12.3c-.97 0-1.76 0-2.41-.05-.67-.06-1.29-.17-1.88-.47a4.8 4.8 0 0 1-2.1-2.1c-.3-.58-.42-1.2-.47-1.88-.05-.65-.05-1.45-.05-2.41v-5.03l-.33-2.33a4.796 4.796 0 0 1 4.09-5.42l11.88-1.67ZM7.78 16.8v2.94c0 1.03 0 1.73.05 2.27.04.53.12.8.22.98.23.45.6.82 1.05 1.05.19.1.46.17.98.22.54.04 1.24.05 2.27.05h7.68c1.03 0 1.73 0 2.27-.05.53-.04.8-.12.98-.22.45-.23.82-.6 1.05-1.05.1-.19.17-.46.22-.98.04-.54.04-1.24.04-2.27V16.8H7.79Z" style="fill-rule:evenodd;stroke-width:0"/></svg>`,
+    {
+        monochrome: true,
+        fallback: 'movie'
+    }
+);
+
+const LIGHTFLOW_SHADER_GRAPH_ICON = lightManagerIconsApi.registerSVG(
+    'lightflow:shader_graph',
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="32" height="32" shape-rendering="crispEdges"><path fill="currentColor" d="M1 2h2v7H1zm2 0h5v2H3zm6 0h2v2H9zM6 4h6v2H6zm4 2h2v1h-2zM3 7h2v2H3zm3 0h2v10H6zm2 0h8v2H8zm9 0h2v7h-2zm-8 3h4v4H9zm5-1h2v5h-2zm-6 6h5v2H8zm2 2h2v3h-2zm2 1h2v2h-2zm2-3h2v7h-2zm2 0h5v2h-5zm3 2h2v3h-2zm-3 3h5v2h-5zm6-5h2v7h-2z"/></svg>`,
     {
         monochrome: true,
         fallback: 'movie'
@@ -2354,7 +2998,7 @@ function createLightflowLifecycleRuntime() {
         if (project && !model && (project.save_path || project.path)) {
             model = await readProjectModel(project);
         }
-        if (disposed || runGeneration !== generation || project !== activeProject) return;
+        if (disposed || hydrators.get(entry.id) !== entry || runGeneration !== generation || project !== activeProject) return;
         const startedAt = lifecycleNow();
         try {
             await entry.callback({
@@ -2396,7 +3040,9 @@ function createLightflowLifecycleRuntime() {
             shader_architect: 1,
             lightflow_environment: 2,
             lightflow_atmosphere: 3,
-            studio_render: 4
+            studio_render: 4,
+            studio_render_scene_text: 5,
+            lightflow_scene_links: 6
         };
         return priorities[entry?.id] ?? 10;
     };
@@ -2564,26 +3210,60 @@ function createLightflowLifecycleRuntime() {
         };
     };
 
-    const restoreCustomElements = (model, type, ElementType) => {
+    const restoreCustomElements = (model, type, ElementType, { preserveLive = true, onlyFallbacks = false } = {}) => {
         if (!model || !Array.isArray(model.elements) || !ElementType || !window.Outliner) {
             return { restored: 0, updated: 0 };
         }
         let restored = 0;
         let updated = 0;
-        model.elements.filter(template => template?.type === type && template.uuid).forEach(template => {
-            const existing = (Outliner.elements || []).find(element => element?.uuid === template.uuid);
+        const templates = model.elements.filter(template => template?.type === type && template.uuid);
+        if (!templates.length) return { restored, updated };
+        const elementsById = new Map((Outliner.elements || []).map(element => [element.uuid, element]));
+        const replacements = templates.filter(template => {
+            const existing = elementsById.get(template.uuid);
             if (existing instanceof ElementType) {
-                existing.extend?.(template);
-                updated += 1;
-                return;
+                if (!preserveLive) { existing.extend?.(template); updated += 1; }
+                return false;
             }
-
-            const parent = existing?.parent || 'root';
+            return !onlyFallbacks || existing?.type === 'cube';
+        });
+        if (!replacements.length) return { restored, updated };
+        // Native Blockbench falls back to Cube for unknown element types. A
+        // parent-like foreign element can also interrupt Outliner.loadJSON,
+        // leaving later nodes at the root. Index the original hierarchy, but
+        // only use it to repair nodes that are still stranded there.
+        const hierarchy = new Map();
+        const indexHierarchy = (nodes, parentId) => {
+            if (!Array.isArray(nodes)) return;
+            for (let i = 0; i < nodes.length; i++) {
+                const node = nodes[i];
+                const id = typeof node === 'string' ? node : node?.uuid;
+                if (typeof id !== 'string' || hierarchy.has(id)) continue;
+                const children = typeof node === 'object' && (node.children || node.content);
+                hierarchy.set(id, { parentId, index: i, children, isOpen: node?.isOpen });
+                if (children) indexHierarchy(children, id);
+            }
+        };
+        indexHierarchy(model.outliner, null);
+        const reattach = (node, target, index) => {
+            if (!target || node === target || !Array.isArray(target.children) || target.children.includes(node)) return;
+            for (let ancestor = target; ancestor && ancestor !== 'root'; ancestor = ancestor.parent) {
+                if (ancestor === node) return;
+            }
+            node.addTo(target, index);
+            node.preview_controller?.updateTransform?.(node);
+        };
+        replacements.forEach(template => {
+            const existing = elementsById.get(template.uuid);
+            const record = hierarchy.get(template.uuid);
+            const expectedParent = record?.parentId && OutlinerNode.uuids[record.parentId];
+            const oldParent = existing?.parent || 'root';
+            const parent = oldParent === 'root' && Array.isArray(expectedParent?.children) ? expectedParent : oldParent;
             const parentArray = existing?.getParentArray?.() || (parent === 'root' ? Outliner.root : parent?.children);
-            const index = Array.isArray(parentArray) ? parentArray.indexOf(existing) : -1;
+            const index = parent !== oldParent ? record.index : (Array.isArray(parentArray) ? parentArray.indexOf(existing) : -1);
             const wasSelected = !!existing?.selected;
             const children = Array.isArray(existing?.children) ? existing.children.slice() : [];
-            const isOpen = existing?.isOpen;
+            const isOpen = existing?.isOpen ?? record?.isOpen;
             // Replacing a custom parent during hydration must not destroy its
             // already restored children through native recursive remove().
             if (children.length) existing.children.length = 0;
@@ -2593,6 +3273,10 @@ function createLightflowLifecycleRuntime() {
             replacement.addTo(parent, index >= 0 ? index : -1);
             if (Array.isArray(replacement.children)) {
                 for (const child of children) child.addTo(replacement);
+                for (const [childIndex, entry] of (Array.isArray(record?.children) ? record.children : []).entries()) {
+                    const child = OutlinerNode.uuids[typeof entry === 'string' ? entry : entry?.uuid];
+                    if (child?.parent === 'root') reattach(child, replacement, childIndex);
+                }
                 if (isOpen !== undefined) replacement.isOpen = isOpen;
             }
             replacement.preview_controller?.updateTransform?.(replacement);
@@ -2719,8 +3403,49 @@ function createLightflowLifecycleRuntime() {
         if (window.LightflowLifecycle === runtimeApi) delete window.LightflowLifecycle;
     };
 
+    // Desktop may finish opening before its plugin catalog arrives. It then
+    // replays the list of local files, including ones installed in that gap.
+    // Coalesce only that startup pass; never suppress Reload, enable or updates.
+    const pendingCatalog = globalThis.Plugins?.loading_promise;
+    let startupFiles = null;
+    if (pendingCatalog?.then) {
+        startupFiles = new Map();
+        const remember = ({plugin}) => {
+            if (plugin?.source === 'file' && plugin.path) startupFiles?.set(plugin.id, plugin);
+        };
+        const forget = ({plugin}) => {
+            if (startupFiles?.get(plugin?.id) === plugin) startupFiles?.delete(plugin.id);
+        };
+        const loaded = Blockbench.on('loaded_plugin', remember);
+        const unloaded = Blockbench.on('unloaded_plugin', forget);
+        const finish = () => {
+            startupFiles = null;
+            loaded?.delete?.();
+            unloaded?.delete?.();
+        };
+        listeners.push({delete: () => { if (startupFiles) finish(); }});
+        // Blockbench subscribed first and starts all file loaders synchronously.
+        pendingCatalog.then(finish, finish);
+    }
+    function reuseStartupFile(id) {
+        const current = startupFiles?.get(id);
+        const host = globalThis.Plugins;
+        const copy = host?.registered?.[id];
+        if (host?.loading_promise || !current?.installed || current.disabled || !copy || copy === current ||
+            copy.disabled || copy.installed || copy.source !== 'file' || copy.path !== current.path ||
+            !Array.isArray(host.all) || !host.all.includes(current)) return false;
+        // loadFromFile records version/dependencies from its temporary object
+        // after evaluating the file. Preserve that metadata and the live editor.
+        copy.version = current.version;
+        copy.dependencies = current.dependencies?.slice() || [];
+        host.registered[id] = current;
+        const index = host.all.indexOf(copy);
+        if (index !== -1) host.all.splice(index, 1);
+        return true;
+    }
     runtimeApi = {
         apiVersion: 1,
+        reuseStartupFile,
         get disposed() { return disposed; },
         get hydratorCount() { return hydrators.size; },
         get generation() { return generation; },
@@ -2901,6 +3626,7 @@ const LIGHT_MANAGER_SHADOW_STATE = {
     dirtyLightUuids: new Set(),
     shadowSignatures: null,
     dirtyRenderers: new Set(),
+    pendingShadowLights: new WeakMap(),
     configuredRenderers: new Set(),
     previousRendererShadowSettings: new WeakMap(),
     rendererLimits: new WeakMap(),
@@ -3059,6 +3785,7 @@ function resetLightManagerShadowState() {
     LIGHT_MANAGER_SHADOW_STATE.dirtyLightUuids.clear();
     LIGHT_MANAGER_SHADOW_STATE.shadowSignatures = null;
     LIGHT_MANAGER_SHADOW_STATE.dirtyRenderers = new Set();
+    LIGHT_MANAGER_SHADOW_STATE.pendingShadowLights = new WeakMap();
     LIGHT_MANAGER_SHADOW_STATE.configuredRenderers = new Set();
     LIGHT_MANAGER_SHADOW_STATE.previousRendererShadowSettings = new WeakMap();
     LIGHT_MANAGER_SHADOW_DEBUG_STATE.lastLogs.clear();
@@ -3123,8 +3850,17 @@ function lightManagerHasActiveShadowLights() {
     });
 }
 
+let lightManagerProbeMode = null;
+
 function isLightManagerElementHierarchyVisible(element) {
-    if (!element || element.visibility === false) return false;
+    if(!element)return false;
+    const look=window.LightManagerStudioRenderSession ? window.LightManagerStudioLightVisibility : window.LightflowCinematic?.previewLightVisibility;
+    const visible=look&&Object.hasOwn(look,element.uuid) ? look[element.uuid] : element.visibility;
+    if(visible===false)return false;
+    if (lightManagerProbeMode&&lightManagerProbeMode.project===window.Project&&!window.LightManagerStudioRenderSession&&element.type==='light') {
+        const selected=element.uuid===lightManagerProbeMode.uuid;
+        if(lightManagerProbeMode.solo!==selected)return false;
+    }
     const visited = new Set();
     let parent = element.parent;
     while (parent && parent !== 'root' && typeof parent === 'object') {
@@ -3361,6 +4097,7 @@ function forgetLightManagerRendererShadowSettings(renderer) {
     LIGHT_MANAGER_SHADOW_STATE.previousRendererShadowSettings.delete(renderer);
     LIGHT_MANAGER_SHADOW_STATE.configuredRenderers.delete(renderer);
     LIGHT_MANAGER_SHADOW_STATE.dirtyRenderers.delete(renderer);
+    LIGHT_MANAGER_SHADOW_STATE.pendingShadowLights?.delete(renderer);
 }
 
 function restoreLightManagerRendererShadowSettings() {
@@ -3647,9 +4384,11 @@ const LightManagerUtils = {
         const studioResolution = studio
             ? this.studioShadowResolution(element && element.studio_shadow_resolution)
             : 0;
-        const requestedResolution = studioResolution > 0
+        const authoredResolution = studioResolution > 0
             ? studioResolution
             : this.shadowResolution(element && element.shadow_resolution);
+        const previewScale = studio || window.LightManagerStudioRenderSession ? 1 : window.LightflowFrameBudget?.getShadowScale?.() || 1;
+        const requestedResolution = Math.round(authoredResolution * previewScale);
         const preview = options?.preview || (
             studio ? window.LightManagerStudioRenderPreview : null
         );
@@ -3832,6 +4571,8 @@ const LightManagerUtils = {
         element.key_light_enabled = this.bool(element.key_light_enabled, true) && element.key_light_weight > 0;
         element.art_mode = element.art_mode === 'direction' ? 'direction' : 'point';
         element.art_glow_texture_mix = this.num(element.art_glow_texture_mix, 50, 0, 100);
+            element.art_edge_mode = element.art_edge_mode === 'continuous' ? 'continuous' : 'legacy';
+            element.art_glow_width = this.num(element.art_glow_width, 100, 10, 400);
         element.art_glow_color_source = ['texture', 'mix'].includes(element.art_glow_color_source) ? element.art_glow_color_source : 'light';
         element.art_scope = element.art_scope === 'include' ? 'include' : 'box';
         element.art_include = Array.isArray(element.art_include) ? element.art_include.filter(Boolean) : [];
@@ -4028,8 +4769,15 @@ window.LightManagerArtKeys = {
         // An empty receiver scope is not an empty scene: suppress the implicit
         // artistic fallback when authored keys exist elsewhere in the project.
         if (uniforms.uArtKeySceneCount) uniforms.uArtKeySceneCount.value = this.active().length;
+        if (uniforms.uArtKeyMaxWidth) uniforms.uArtKeyMaxWidth.value = 1;
         uniforms.uArtKeyCount.value = keys.length;
         keys.forEach((key, index) => {
+            // Sign packs edge mode, magnitude stays in profile-width units.
+            if (uniforms.uArtKeyWidth) {
+                const width = LightManagerUtils.num(key.element.art_glow_width, 100, 10, 400) / 100;
+                uniforms.uArtKeyWidth.value[index] = key.element.art_edge_mode === 'continuous' ? -width : width;
+                if (uniforms.uArtKeyMaxWidth && width > uniforms.uArtKeyMaxWidth.value) uniforms.uArtKeyMaxWidth.value = width;
+            }
             uniforms.uArtKeyVector.value[index].copy(key.vector);
             if (uniforms.uArtKeyTextureMix) uniforms.uArtKeyTextureMix.value[index] = key.element.art_glow_color_source === 'texture' ? 1
                 : key.element.art_glow_color_source === 'mix' ? LightManagerUtils.num(key.element.art_glow_texture_mix, 50, 0, 100) / 100 : 0;
@@ -4054,6 +4802,7 @@ const LightManagerCameraShadows = {
     // Copied callbacks can outlive their donor's material registration. Weak
     // metadata identifies our own hooks without retaining disposed materials.
     materialHookOrigins: new WeakMap(),
+    coverageForwarders: new WeakMap(),
     revision: 0,
     // Changing caster positions changes depth targets, not receiver programs.
     // Keep a separate generation for receiver discovery/structural materials;
@@ -4791,9 +5540,65 @@ float lfNativePointPixelShadow(float style, sampler2D map, vec2 size, float bias
                 .forEach(material => {
                     if (!material || prepared.has(material)) return;
                     prepared.add(material);
+                    if (object.userData?.saOpaqueCoveragePass && this.coverageForwarders?.get(material)?.()) return;
                     this.patchMaterial(material);
                 });
         });
+    },
+    // r129 computes a distinct program owner for front, back and cutout policy.
+    // A renderer-owned GLSL prefix need not describe unused state. Collapse the
+    // browser's binary, never material.side, depth/shadow policy or Three owners.
+    // Bail out for third-party chunks or an explicit use of either macro.
+    canonicalizeRendercraftPrefix(shader, renderer) {
+        if (String(THREE.REVISION) !== '129' || !renderer?.capabilities?.isWebGL2 ||
+            !shader.fragmentShader.includes('#define LF_RC_PACKET_COVERAGE 1') ||
+            !shader.fragmentShader.includes('// SA_RENDERCRAFT_SURFACE_EXPORT') ||
+            !shader.fragmentShader.includes('#define RC_DYNAMIC_LIGHT_LOOP 1') ||
+            !shader.fragmentShader.includes('// SA_RUNTIME_COVERAGE') ||
+            shader.isRawShaderMaterial || shader.flipSided) return false;
+        const seen = new Set(), expandedUsesState = text => {
+            if (!text || /\b(?:DOUBLE_SIDED|ALPHATEST|FLIP_SIDED)\b/.test(text)) return true;
+            for (const [, name] of text.matchAll(/#include\s+<([^>]+)>/g)) {
+                if (seen.has(name)) continue;
+                seen.add(name);
+                if (expandedUsesState(THREE.ShaderChunk?.[name])) return true;
+            }
+            return false;
+        };
+        if (expandedUsesState(shader.vertexShader) || expandedUsesState(shader.fragmentShader)) return false;
+        shader.doubleSided = false;
+        shader.alphaTest = 0;
+        return true;
+    },
+    // One UV instruction stream for the live 2D skin and the atlas draw.
+    // An explicit zero column count means ordinary texture2D (no quantization).
+    normalizeRcSkinIO(shader, material, renderer) {
+        const v = shader.vertexShader, f = shader.fragmentShader;
+        if (f.includes('lfRcInputSize') || !renderer?.capabilities?.isWebGL2 || renderer.capabilities.maxAttributes < 16 ||
+            String(THREE.REVISION) !== '129' || !window.ShaderEngine?.buildRenderBatchAtlasShader ||
+            !f.includes('#define LF_RC_PACKET_COVERAGE 1') || !f.includes('// SA_RUNTIME_COVERAGE') ||
+            /\b(?:lightflowSurfaceAo|bedrockBlockAo|bedrockTileUv)\b/.test(v) ||
+            shader.isRawShaderMaterial || shader.instancing || shader.skinning || shader.morphTargets ||
+            shader.morphNormals || shader.instancingColor || !shader.uniforms?.map) return;
+        const atlas = v.includes('attribute float saBatchTextureSlot;');
+        const direct = !atlas && v.includes('uniform vec2 TEXTURE_SIZE;') && f.includes('uniform vec2 TEXTURE_SIZE;') && shader.uniforms.TEXTURE_SIZE;
+        if (!(atlas || direct)) return;
+        const code = atlas ? {vertexSource:v,fragmentSource:f} : window.ShaderEngine.buildRenderBatchAtlasShader(material,v,f);
+        const header = '#define TEXTURE_SIZE saBatchTextureSize';
+        const sample = 'vec4 saBatchSampleMap(highp vec2 sourceUv) {';
+        if (!code.fragmentSource.includes(header) || !code.fragmentSource.includes(sample) ||
+            !code.vertexSource.includes('#define TEXTURE_SIZE saBatchSourceSize') ||
+            code.vertexSource.split('TEXTURE_SIZE').length !== 2) return;
+        const neutral = {value:new THREE.Vector2(1,1)};
+        shader.vertexShader = code.vertexSource;
+        shader.fragmentShader = code.fragmentSource
+            .replace(header, 'uniform highp vec2 lfRcInputSize;\n#define TEXTURE_SIZE (saBatchAtlasColumns > 0.0 ? saBatchTextureSize : lfRcInputSize)')
+            .replace(sample,sample+'\n    if (saBatchAtlasColumns < 0.5) return texture2D(map, sourceUv);');
+        shader.uniforms = {
+            ...shader.uniforms, lfRcInputSize:atlas ? neutral : shader.uniforms.TEXTURE_SIZE,
+            ...(atlas ? {} : {saBatchAtlasSize:neutral, saBatchTileSize:neutral,
+                saBatchAtlasColumns:{value:0}, saBatchWrap:{value:new THREE.Vector2(0,0)}})
+        };
     },
     patchMaterial(material) {
         if (!material || material.isRawShaderMaterial || material.isMeshDepthMaterial || material.isMeshDistanceMaterial) return;
@@ -4854,6 +5659,10 @@ float lfNativePointPixelShadow(float style, sampler2D map, vec2 size, float bias
                     !/\blfCameraShadowWorldPosition\s*=/.test(vertex)) return;
                 shader.vertexShader = vertex;
                 shader.fragmentShader = fragment;
+                if (shader.fragmentShader.includes("#define LF_RC_PACKET_COVERAGE 1")) {
+                    manager.canonicalizeRendercraftPrefix(shader, renderer);
+                    manager.normalizeRcSkinIO(shader, material, renderer);
+                }
                 // Do not put manager-owned textures in ShaderMaterial.uniforms:
                 // UniformsUtils.clone would duplicate them when SA builds slots.
                 shader.uniforms = { ...shader.uniforms, ...manager.getUniforms() };
@@ -5431,9 +6240,11 @@ function getLightManagerMeshShadowPolicy(element, object) {
         cast: !suppressAllShadows &&
             element?.sa_cast_shadow !== false &&
             userData.lightflowSourceElement?.sa_cast_shadow !== false &&
-            userData.lightflowNoCastShadow !== true,
+            userData.lightflowNoCastShadow !== true &&
+            userData.saMaterialNoCastShadow !== true,
         receive: !suppressAllShadows &&
-            userData.lightflowNoReceiveShadow !== true
+            userData.lightflowNoReceiveShadow !== true &&
+            userData.saMaterialNoReceiveShadow !== true
     };
 }
 
@@ -6544,21 +7355,24 @@ function invalidateLightManagerShadowMaps(options = {}) {
 
     if (!lightManagerHasActiveShadowLights()) {
         LIGHT_MANAGER_SHADOW_STATE.dirty = false;
+        LIGHT_MANAGER_SHADOW_STATE.pendingShadowLights = new WeakMap();
         LIGHT_MANAGER_SHADOW_STATE.dirtyRenderers.clear();
         LIGHT_MANAGER_SHADOW_STATE.allLightsDirty = false;
         LIGHT_MANAGER_SHADOW_STATE.dirtyLightUuids.clear();
         return false;
     }
 
-    const invalidateDirtyLights = () => {
-        const invalidateAll = force || LIGHT_MANAGER_SHADOW_STATE.allLightsDirty;
+    const state = LIGHT_MANAGER_SHADOW_STATE;
+    const pending = state.pendingShadowLights ||= new WeakMap();
+    const invalidateDirtyLights = (previous) => {
+        const invalidateAll = force || state.allLightsDirty || previous === true;
         const elementsByUuid = new Map(
             (window.LightElement && Array.isArray(LightElement.all) ? LightElement.all : [])
                 .filter(element => element?.uuid)
                 .map(element => [element.uuid, element])
         );
         Object.keys(window.three_lights || {}).forEach(uuid => {
-            if (!invalidateAll && !LIGHT_MANAGER_SHADOW_STATE.dirtyLightUuids.has(uuid)) return;
+            if (!invalidateAll && !state.dirtyLightUuids.has(uuid) && !previous?.has(uuid)) return;
             const light = window.three_lights[uuid];
             const element = elementsByUuid.get(uuid);
             const inactiveEnvironmentShadow = !!(
@@ -6586,7 +7400,26 @@ function invalidateLightManagerShadowMaps(options = {}) {
             return false;
         }
 
-        invalidateDirtyLights();
+        // The active preview can finish a full refresh while MediaPreview
+        // is idle for hours. Keep the outstanding scope for each other
+        // renderer, or the next single-light edit replays that full refresh.
+        invalidateDirtyLights(pending.get(preview.renderer));
+        pending.delete(preview.renderer);
+        if (state.allLightsDirty || state.dirtyLightUuids.size) {
+            for (const other of state.dirtyRenderers) {
+                if (other === preview.renderer || pending.get(other) === true) continue;
+                if (state.allLightsDirty) {
+                    pending.set(other, true);
+                    continue;
+                }
+                const ids = pending.get(other) || new Set();
+                for (const uuid of state.dirtyLightUuids) ids.add(uuid);
+                // Bound the history of removed lights on inactive contexts.
+                pending.set(other, ids.size > 256 ? true : ids);
+            }
+            state.allLightsDirty = false;
+            state.dirtyLightUuids.clear();
+        }
 
         preview.renderer.shadowMap.needsUpdate = true;
         LIGHT_MANAGER_SHADOW_STATE.dirtyRenderers.delete(preview.renderer);
@@ -7373,7 +8206,7 @@ window.LightManagerAreaGizmos = {
 
     setEnabled(enabled, options = {}) {
         this.enabled = !!enabled;
-        lightManagerSafeSet(LIGHT_MANAGER_STORAGE_KEYS.areaGizmos, this.enabled ? 'true' : 'false');
+        if (options.persist !== false) lightManagerSafeSet(LIGHT_MANAGER_STORAGE_KEYS.areaGizmos, this.enabled ? 'true' : 'false');
         if (this.enabled) this.updateAll();
         else this.clear();
         window.LightManagerViewportControls?.updateAll();
@@ -9423,6 +10256,23 @@ const lightManagerStaticWindowBindings = new Map([
  * @description Adds animatable point, spot, directional lights, and render-only Art Keys to the Blockbench outliner.
  */
 
+function lightflowOutlinerSemanticType(node) {
+    if (node?.type === 'art_key' || (node?.type === 'light' && node.light_type === 'art_key')) return 'key';
+    if (node?.type === 'light') return ['spot', 'directional'].includes(node.light_type) ? node.light_type : 'point';
+    return ({lightflow_god_ray:'ray',lightflow_particle_effect:'particle',lightflow_volume:'volume'})[node?.type];
+}
+function createLightflowOutlinerNodeIcon(node, markerInk) {
+    const id=typeof node?.icon==='string'?node.icon.replace('fa ','').replace(/ /g,'.'):node?'deployed_code':'link_off';
+    const icon=Blockbench.getIconNode(id);
+    const semantic=lightflowOutlinerSemanticType(node);
+    const palette=globalThis.markerColors;
+    const marker=typeof settings!=='undefined'&&settings.outliner_colors?.value&&node?.color>=0&&palette?.length?
+        palette[node.color%palette.length]:null;
+    icon.style.color=semantic?'var(--lf-outliner-'+semantic+', var(--color-text))':
+        (marker&&(markerInk?.(marker)||marker.pastel))||'var(--color-text)';
+    icon.setAttribute('aria-hidden','true');
+    return icon;
+}
 function installLightflowOutlinerColors() {
     // Semantic inks are independent of Blockbench marker colors and light emission.
     const palette = {
@@ -9434,13 +10284,8 @@ function installLightflowOutlinerColors() {
         particle: ['#D7B4CE', '#80516F'],
         volume: ['#B4CFB4', '#4D6B4D']
     };
-    const semanticType = node => {
-        if (node?.type === 'art_key' || (node?.type === 'light' && node.light_type === 'art_key')) return 'key';
-        if (node?.type === 'light') return palette[node.light_type] ? node.light_type : 'point';
-        return ({ lightflow_god_ray: 'ray', lightflow_particle_effect: 'particle', lightflow_volume: 'volume' })[node?.type];
-    };
     const event = Blockbench.on('get_outliner_node_classes', ({ node, classes }) => {
-        const type = semanticType(node);
+        const type = lightflowOutlinerSemanticType(node);
         if (type) classes.push('lightflow-semantic-' + type);
     });
     const css = Blockbench.addCSS(Object.keys(palette).map(type => `
@@ -9482,8 +10327,13 @@ function installLightflowOutlinerColors() {
         style.textContent = ':root{' + Object.entries(palette).map(([type, pair]) => `--lf-outliner-${type}:${ink(pair, parse(background))};--lf-outliner-${type}-selected:${ink(pair, parse(selected))};`).join('') + '}';
     };
     sync();
-    const timer = setInterval(sync, 500);
-    return { delete() { clearInterval(timer); event.delete(); css.delete(); style.remove(); } };
+    // Blockbench rewrites its theme stylesheet for both theme switches and edits.
+    // Do not periodically force style resolution during workspace changes.
+    const themeStyle = document.getElementById('theme_css');
+    const observer = themeStyle ? new MutationObserver(sync) : null;
+    observer?.observe(themeStyle,{childList:true,characterData:true,subtree:true});
+    const fallback = !observer ? setInterval(sync,500) : null;
+    return { delete() { observer?.disconnect(); if(fallback!==null)clearInterval(fallback); event.delete(); css.delete(); style.remove(); } };
 }
 
 // Portable pose data uses the same bone-name/rotation/offset convention as Codecs.skin_model.
@@ -10416,12 +11266,17 @@ function installLightflowScalarChannels() {
                 Object.values(animator.channels).some(channel => channel.lightflowScalar);
             const animator = hasScalarTracks(Timeline.selected_animator) ? Timeline.selected_animator : Animation.selected?.animators.effects;
             const particleAction = BarItems.lightflow_particle_property_key;
+            const linkAction = BarItems.lightflow_scene_link_property_key;
+            const linkProperties=window.LightflowSceneLinks?.propertyKeyItems?.()||[];
             const materials = materialPickerItems();
             const anchor = event?.currentTarget || event?.target || action.nodes[0];
             const menu = propertyMenu = new Menu('lightflow_scalar_property_menu', [
                 {id: 'lightflow_particle_key_option', name: 'lightflow_atmosphere.ui.particle_add_property_key', icon: 'ac_unit',
                     condition: () => !!particleAction && Condition(particleAction.condition),
                     click: () => particleAction.trigger()},
+                {id: 'lightflow_scene_link_key_option', name: linkAction?.name || 'Scene Link property', icon: 'kid_star',
+                    condition: () => linkProperties.length>0,
+                    searchable: linkProperties.length>8,children: linkProperties},
                 {id: 'lightflow_global_key_option', name: 'light_manager.scalar_animation.global_key', icon: 'functions', click: openGlobalPicker},
                 {id: 'lightflow_uniform_key_option', name: 'light_manager.scalar_animation.uniform_key', icon: 'tune',
                     condition: () => materials.length > 0,
@@ -10433,11 +11288,11 @@ function installLightflowScalarChannels() {
             ], {onClose() { if (propertyMenu === menu) propertyMenu = null; }});
             menu.open(anchor);
             window.LightManagerUI.prepareScrollableMenu(menu);
-            const materialSubmenu = menu.node.querySelector('li[menu_item="lightflow_uniform_key_option"] > ul');
-            materialSubmenu?.addEventListener('keydown', event => {
+            const searchableSubmenus = menu.node.querySelectorAll('li:is([menu_item="lightflow_uniform_key_option"],[menu_item="lightflow_scene_link_key_option"]) > ul');
+            for(const submenu of searchableSubmenus)submenu.addEventListener('keydown', event => {
                 if (event.key !== 'Enter' || event.isComposing || !event.target.matches('.menu_search_bar input')) return;
-                const row = materialSubmenu.querySelector(':scope > li[menu_item].focused') ||
-                    materialSubmenu.querySelector(':scope > li[menu_item]');
+                const row = submenu.querySelector(':scope > li[menu_item].focused') ||
+                    submenu.querySelector(':scope > li[menu_item]');
                 if (!row) return;
                 event.preventDefault();
                 event.stopPropagation();
@@ -10512,7 +11367,15 @@ function initializeLightManagerPlugin() {
         'light_manager.ui.filter_label': 'Filter settings',
         'light_manager.ui.filter_empty': 'No matching settings. Clear the search or choose All.',
         'light_manager.ui.search': 'Find setting',
+        'light_manager.ui.search_short': 'Search',
         'light_manager.ui.value': 'value',
+        'light_manager.picker.color': 'Color',
+        'light_manager.picker.recent': 'Recent',
+        'light_manager.picker.palette': 'Palette',
+        'light_manager.picker.active_palette': 'Active palette',
+        'light_manager.picker.format': 'Color format',
+        'light_manager.picker.palette_choice': 'Choose a Blockbench palette',
+        'light_manager.picker.empty': 'No colors in this palette',
         'light_manager.ui.fine_adjustment': 'Fine adjustment',
         'light_manager.ui.paint_stroke': 'Paint stroke',
         'light_manager.ui.add_selection': 'Add to selection',
@@ -10527,13 +11390,20 @@ function initializeLightManagerPlugin() {
         'light_manager.ui.loading': 'Loading preview…',
         'light_manager.ui.search_shortcut': 'Find setting · Ctrl+Shift+F',
         'light_manager.ui.viewport_tools': 'Lightflow scene tools',
+        'light_manager.ui.customize_scene_rail': 'Customize scene toolbar',
+        'light_manager.ui.customize_world_rail': 'Customize world toolbar',
+        'light_manager.ui.rail_action_world_brightness': 'Brightness',
+        'light_manager.ui.rail_action_project_fov': 'Field of view',
+        'light_manager.ui.rail_action_camera_lens': 'Camera lens',
+        'light_manager.ui.rail_action_camera_focus': 'Camera focus',
         'light_manager.ui.edit_selection': 'Edit model',
         'light_manager.ui.edit_selection_desc': 'Switch to Edit mode to change geometry or UVs.',
         'light_manager.ui.inspect_material': 'Inspect material',
-        'light_manager.ui.inspect_material_desc': 'Open the selected model in the Render material inspector.',
+        'light_manager.ui.inspect_material_desc': 'Open the Material panel for the selected model in Render mode.',
         'light_manager.ui.scene_links': 'Scene Links',
         'light_manager.ui.links_tab': 'Links',
         'light_manager.ui.camera_view': 'Look through camera',
+        'light_manager.ui.camera_leave': 'Leave camera view',
         'light_manager.ui.camera_keyframe': 'Keyframe camera at playhead',
         'light_manager.ui.camera_fly': 'Fly camera · Enter saves, Esc cancels',
         'light_manager.ui.camera_monitor': 'Camera monitor',
@@ -10576,6 +11446,9 @@ function initializeLightManagerPlugin() {
         'light_manager.ui.layout': 'Lightflow workspace layout',
         'light_manager.ui.layout_apply': 'Apply layout',
         'light_manager.ui.layout_restore': 'Restore layout',
+        'light_manager.ui.layout_edit_recommended': 'Use recommended layout',
+        'light_manager.ui.layout_edit_previous': 'Restore previous layout',
+        'light_manager.ui.layout_edit_suggest': 'Need more room for Lightflow controls? Click to use the recommended Edit layout.',
         'light_manager.ui.layout_description': 'Material and scene settings on the left; lights and volumes on the right. Your previous layout can be restored.',
         'light_manager.ui.wide_canvas': 'Wide canvas',
         'light_manager.ui.wide_canvas_desc': 'Collapse left controls into a rail. The Outliner stays available, and the inspector appears when needed.',
@@ -10628,7 +11501,7 @@ function initializeLightManagerPlugin() {
         'light_manager.ui.art_source_section': 'Source & reach',
         'light_manager.ui.art_scope_section': 'Influence & targets',
         'light_manager.ui.key_light_section': 'Key Light',
-        'light_manager.ui.shadow_details_section': 'Shadow bounds & quality',
+        'light_manager.ui.shadow_details_section': 'Detail',
         'light_manager.ui.add_light': 'Add light',
         'light_manager.animation_json.title': 'Lightflow Animation JSON',
         'light_manager.scalar_animation.title': 'Animated Properties',
@@ -10655,7 +11528,14 @@ function initializeLightManagerPlugin() {
         'light_manager.ui.create': 'Add to scene',
         'mode.render': 'Render',
         'mode.render.desc': 'Render the scene with lights and shadows.',
-        'dialog.preview_options.show_light_area_gizmos': 'Show Light Area Gizmos',
+        'light_manager.preference.light_bounds': 'Show light bounds',
+        'light_manager.viewport_stats.name': 'Viewport statistics',
+        'light_manager.viewport_stats.description': 'Show live triangle and draw-call counts in the active viewport. Available terrain faces and scene batches are listed separately. Not part of renders or screenshots.',
+        'light_manager.viewport_stats.triangles': 'Triangles',
+        'light_manager.viewport_stats.draw_calls': 'Draw calls',
+        'light_manager.viewport_stats.terrain_faces': 'Terrain faces',
+        'light_manager.viewport_stats.scene_batches': 'Scene batches',
+        'light_manager.preference.light_bounds.desc': 'Show the area and falloff guides for lights in the viewport. This does not change the lights or the render.',
         'panel.light_properties': 'LIGHT',
         'property.light_settings': 'Light Settings',
         'property.shadow_settings': 'Shadow Settings',
@@ -10669,6 +11549,9 @@ function initializeLightManagerPlugin() {
         'property.light_type': 'Light Type',
         'light_manager.ui.shadow_clip_managed': 'Shadow clipping is controlled by the fitted or locked directional shadow region. Disable that mode to edit these values.',
         'light_manager.art.name': 'Art Key',
+        'light_manager.art.preview_off': 'Art Key preview is off in Classic.',
+        'light_manager.art.preview_preferences': 'Preferences',
+        'light_manager.art.preview_preferences_desc': 'Open the Key Lights and Glow Rim preview preference.',
         'light_manager.art.add': 'Add Art Key',
         'light_manager.art.edit': 'Edit Art Key',
         'light_manager.art.hint': 'Affects Glow / Rim only. The box targets object centers; Include adds objects outside it. Drag handles with Edit light gizmos. Up to 8 keys per object.',
@@ -10678,11 +11561,17 @@ function initializeLightManagerPlugin() {
         'light_manager.art.glow_color_light': 'Light color',
         'light_manager.art.glow_color_texture': 'Texture / HSV',
         'light_manager.art.glow_color_mix': 'Mix both',
+        'light_manager.art.edge_mode': 'Edge lighting',
+        'light_manager.art.edge_mode.legacy': 'Classic',
+        'light_manager.art.edge_mode.continuous': 'Continuous',
+        'light_manager.art.edge_mode.desc': 'Light a shared edge from a single angle on both faces. Point keys still use their radius. This does not add ray-traced shadows.',
+        'light_manager.art.glow_width': 'Rim width (%)',
+        'light_manager.art.glow_width.desc': 'Width of this Art Key in Rendercraft and Classic preview. 100% uses the material width. Radius and brightness stay independent.',
         'light_manager.art.glow_texture_mix': 'Texture mix',
         'light_manager.art.glow_texture_mix.desc': '0% uses the key color; 100% uses the texture with HSV adjustments.',
         'light_manager.art.point': 'Glow point',
         'light_manager.art.direction': 'Direction',
-        'light_manager.art.radius': 'Point radius',
+        'light_manager.art.radius': 'Radius',
         'light_manager.art.radius.desc': 'Extends Glow / Rim around the point. The wire sphere shows its reach.',
         'light_manager.art.transform_hint': 'Move: Glow point · Rotate: direction · Scale: influence box',
         'light_manager.art.size': 'Box size',
@@ -10696,6 +11585,7 @@ function initializeLightManagerPlugin() {
         'light_manager.art.include': 'Include',
         'light_manager.art.exclude': 'Exclude',
         'light_manager.art.strength': 'Glow / Rim strength',
+        'light_manager.art.strength.short': 'Strength',
         'property.light_type.point': 'Point',
         'property.light_type.directional': 'Directional',
         'property.light_directional_settings.disabled.desc': 'Only for directional lights.',
@@ -10718,13 +11608,13 @@ function initializeLightManagerPlugin() {
         'property.shadow_near': 'Shadow Near',
         'property.shadow_far': 'Shadow Far',
         'property.shadow_bounds': 'Shadow Bounds',
-        'property.shadow_camera_quality': 'Camera Shadow Detail',
+        'property.shadow_camera_quality': 'Detail',
         'property.shadow_scene_fit': 'Fit shadows to scene',
         'property.shadow_scene_fit.desc': 'Directional shadows cover visible scene geometry, including Scene Links. Camera detail maps keep nearby shadows sharp.',
         'property.shadow_region_locked': 'Lock shadow region',
         'property.shadow_region_locked.desc': 'Keep the same world region when the directional light moves or rotates.',
         'property.shadow_camera_quality.desc': 'Two detail maps follow the camera for the principal directional light. Environment takes priority when its sun is active.',
-        'property.shadow_camera_distance': 'Camera Detail Range',
+        'property.shadow_camera_distance': 'Range',
         'property.shadow_camera_distance.desc': 'Lower values sharpen nearby shadows. Empty space is skipped; distant shadows keep their original coverage.',
         'property.camera_shadow.off': 'Off',
         'property.camera_shadow.balanced': 'Balanced',
@@ -10781,6 +11671,8 @@ function initializeLightManagerPlugin() {
         'light_manager.target.create': 'Create aim target',
         'light_manager.target.move': 'Aim target · drag freely or constrain with X / Y / Z; Shift / Ctrl adjust the grid',
         'light_manager.target.hint': 'Fixed world position. The light keeps looking here when it moves. Release the target to use manual rotation.',
+        'light_manager.anchor.link': 'Link to Selected Bone',
+        'light_manager.anchor.missing': 'Missing light anchor',
         'light_manager.target.release': 'Release aim target',
         'light_manager.target.position': 'Aim target position',
         'light_manager.target.fixed': 'Fixed aim target',
@@ -10970,6 +11862,9 @@ function initializeLightManagerPlugin() {
         "light_manager.ui.reset_value": "Reset value",
         "light_manager.menu.perspective_matching": "Perspective matching",
         "light_manager.menu.terrain_preview": "Terrain preview",
+        "light_manager.menu.viewport": "Lightflow viewport",
+        "light_manager.menu.resources": "Resources",
+        "light_manager.menu.diagnostics": "Diagnostics",
         "light_manager.menu.terrain": "Terrain",
         "light_manager.menu.developer_tools": "Developer tools",
         "light_manager.menu.ui_tests": "UI tests",
@@ -11014,7 +11909,15 @@ function initializeLightManagerPlugin() {
         'light_manager.ui.filter_label': 'Filtrar ajustes',
         'light_manager.ui.filter_empty': 'No hay ajustes coincidentes. Limpia la búsqueda o elige Todos.',
         'light_manager.ui.search': 'Buscar ajuste',
+        'light_manager.ui.search_short': 'Buscar',
         'light_manager.ui.value': 'valor',
+        'light_manager.picker.color': 'Color',
+        'light_manager.picker.recent': 'Recientes',
+        'light_manager.picker.palette': 'Paleta',
+        'light_manager.picker.active_palette': 'Paleta activa',
+        'light_manager.picker.format': 'Formato de color',
+        'light_manager.picker.palette_choice': 'Elige una paleta de Blockbench',
+        'light_manager.picker.empty': 'No hay colores en esta paleta',
         'light_manager.ui.fine_adjustment': 'Ajuste fino',
         'light_manager.ui.paint_stroke': 'Pintar trazo',
         'light_manager.ui.add_selection': 'Añadir a selección',
@@ -11029,13 +11932,20 @@ function initializeLightManagerPlugin() {
         'light_manager.ui.loading': 'Cargando vista previa…',
         'light_manager.ui.search_shortcut': 'Buscar ajuste · Ctrl+Shift+F',
         'light_manager.ui.viewport_tools': 'Herramientas de escena Lightflow',
+        'light_manager.ui.customize_scene_rail': 'Editar barra de escena',
+        'light_manager.ui.customize_world_rail': 'Editar barra de mundo',
+        'light_manager.ui.rail_action_world_brightness': 'Brillo',
+        'light_manager.ui.rail_action_project_fov': 'Campo de visión',
+        'light_manager.ui.rail_action_camera_lens': 'Lente de cámara',
+        'light_manager.ui.rail_action_camera_focus': 'Enfoque de cámara',
         'light_manager.ui.edit_selection': 'Editar modelo',
         'light_manager.ui.edit_selection_desc': 'Vuelve al modo Editar para modificar geometría o UV.',
         'light_manager.ui.inspect_material': 'Inspeccionar material',
-        'light_manager.ui.inspect_material_desc': 'Abre el modelo seleccionado en el inspector de materiales de Render.',
+        'light_manager.ui.inspect_material_desc': 'Abre el panel Material del modelo seleccionado en el modo Render.',
         'light_manager.ui.scene_links': 'Escenas vinculadas',
         'light_manager.ui.links_tab': 'Vínculos',
         'light_manager.ui.camera_view': 'Mirar por la cámara',
+        'light_manager.ui.camera_leave': 'Salir de la vista de cámara',
         'light_manager.ui.camera_keyframe': 'Crear clave de cámara aquí',
         'light_manager.ui.camera_fly': 'Volar cámara · Enter guarda, Esc cancela',
         'light_manager.ui.camera_monitor': 'Monitor de cámara',
@@ -11075,9 +11985,12 @@ function initializeLightManagerPlugin() {
         'light_manager.ui.view_options': 'Opciones de vista',
         'light_manager.ui.scene_hint': 'Selecciona un objeto en la vista o el Outliner para editar sus propiedades.',
         'light_manager.ui.camera_hint': 'Usa la vista actual, guarda una cámara o configura la salida en Studio Render.',
-        'light_manager.ui.layout': 'Layout del espacio Lightflow',
+        'light_manager.ui.layout': 'Distribución de Lightflow',
         'light_manager.ui.layout_apply': 'Aplicar distribución',
         'light_manager.ui.layout_restore': 'Restaurar distribución',
+        'light_manager.ui.layout_edit_recommended': 'Usar distribución recomendada',
+        'light_manager.ui.layout_edit_previous': 'Restaurar distribución anterior',
+        'light_manager.ui.layout_edit_suggest': '¿Más espacio para los controles de Lightflow? Haz clic para usar la distribución recomendada de Editar.',
         'light_manager.ui.layout_description': 'Material y escena a la izquierda; luces y volúmenes a la derecha. Puedes restaurar la distribución anterior.',
         'light_manager.ui.wide_canvas': 'Lienzo ancho',
         'light_manager.ui.wide_canvas_desc': 'Reduce los controles izquierdos a una barra. El Outliner sigue disponible y el inspector aparece cuando hace falta.',
@@ -11130,7 +12043,7 @@ function initializeLightManagerPlugin() {
         'light_manager.ui.art_source_section': 'Origen y alcance',
         'light_manager.ui.art_scope_section': 'Influencia y objetos',
         'light_manager.ui.key_light_section': 'Key Light',
-        'light_manager.ui.shadow_details_section': 'Límites y calidad de sombras',
+        'light_manager.ui.shadow_details_section': 'Detalle',
         'light_manager.ui.add_light': 'Añadir luz',
         'light_manager.ui.keyframe_color': 'Color',
         'light_manager.animation_json.title': 'Animaciones JSON de Lightflow',
@@ -11157,7 +12070,14 @@ function initializeLightManagerPlugin() {
         'light_manager.ui.create': 'Añadir a la escena',
         'mode.render': 'Renderizar',
         'mode.render.desc': 'Renderiza la escena con luces y sombras.',
-        'dialog.preview_options.show_light_area_gizmos': 'Mostrar gizmos de area de luz',
+        'light_manager.preference.light_bounds': 'Mostrar límites de las luces',
+        'light_manager.viewport_stats.name': 'Estadísticas del visor',
+        'light_manager.viewport_stats.description': 'Muestra triángulos y llamadas de dibujo del visor activo. Las caras del terreno y los lotes de escena disponibles se indican por separado. No aparecen en renders ni capturas.',
+        'light_manager.viewport_stats.triangles': 'Triángulos',
+        'light_manager.viewport_stats.draw_calls': 'Llamadas de dibujo',
+        'light_manager.viewport_stats.terrain_faces': 'Caras del terreno',
+        'light_manager.viewport_stats.scene_batches': 'Lotes de escena',
+        'light_manager.preference.light_bounds.desc': 'Muestra las guías de alcance y atenuación de las luces en el visor. No cambia las luces ni el render.',
         'panel.light_properties': 'LUZ',
         'property.light_settings': 'Ajustes de luz',
         'property.shadow_settings': 'Ajustes de sombras',
@@ -11171,6 +12091,9 @@ function initializeLightManagerPlugin() {
         'property.light_type': 'Tipo de luz',
         'light_manager.ui.shadow_clip_managed': 'El recorte de sombras lo controla la región direccional ajustada o bloqueada. Desactiva ese modo para editar estos valores.',
         'light_manager.art.name': 'Key artística',
+        'light_manager.art.preview_off': 'Vista previa de Art Keys desactivada en Classic.',
+        'light_manager.art.preview_preferences': 'Preferencias',
+        'light_manager.art.preview_preferences_desc': 'Abre el ajuste de vista previa de Key Lights y Glow Rim.',
         'light_manager.art.add': 'Añadir Key artística',
         'light_manager.art.edit': 'Editar Key artística',
         'light_manager.art.hint': 'Solo afecta a Glow / Rim. La caja incluye centros de objetos; Incluir permite añadir otros fuera. Arrastra los tiradores con Editar gizmos. Hasta 8 keys por objeto.',
@@ -11180,11 +12103,17 @@ function initializeLightManagerPlugin() {
         'light_manager.art.glow_color_light': 'Color de luz',
         'light_manager.art.glow_color_texture': 'Textura / HSV',
         'light_manager.art.glow_color_mix': 'Mezcla',
+        'light_manager.art.edge_mode': 'Iluminación de borde',
+        'light_manager.art.edge_mode.legacy': 'Clásica',
+        'light_manager.art.edge_mode.continuous': 'Continua',
+        'light_manager.art.edge_mode.desc': 'Calcula un ángulo común para las dos caras de una arista. La luz puntual conserva su radio. No añade sombras por trazado de rayos.',
+        'light_manager.art.glow_width': 'Grosor del rim (%)',
+        'light_manager.art.glow_width.desc': 'Grosor de esta Art Key en Rendercraft y su vista previa en Classic. 100% usa el grosor del material. El radio y el brillo son independientes.',
         'light_manager.art.glow_texture_mix': 'Mezcla de textura',
         'light_manager.art.glow_texture_mix.desc': '0% usa el color de la key; 100% usa la textura con los ajustes HSV.',
         'light_manager.art.point': 'Punto de Glow',
         'light_manager.art.direction': 'Dirección',
-        'light_manager.art.radius': 'Radio del punto',
+        'light_manager.art.radius': 'Radio',
         'light_manager.art.radius.desc': 'Extiende Glow / Rim alrededor del punto. La esfera muestra el alcance.',
         'light_manager.art.transform_hint': 'Mover: punto de Glow · Rotar: dirección · Escalar: caja de influencia',
         'light_manager.art.size': 'Tamaño de caja',
@@ -11198,6 +12127,7 @@ function initializeLightManagerPlugin() {
         'light_manager.art.include': 'Incluir',
         'light_manager.art.exclude': 'Excluir',
         'light_manager.art.strength': 'Fuerza Glow / Rim',
+        'light_manager.art.strength.short': 'Fuerza',
         'property.light_type.point': 'Punto',
         'property.light_type.directional': 'Direccional',
         'property.light_directional_settings.disabled.desc': 'Solo disponible para luces direccionales.',
@@ -11220,13 +12150,13 @@ function initializeLightManagerPlugin() {
         'property.shadow_near': 'Recorte cercano',
         'property.shadow_far': 'Recorte lejano',
         'property.shadow_bounds': 'Área de sombras',
-        'property.shadow_camera_quality': 'Detalle de sombras',
+        'property.shadow_camera_quality': 'Detalle',
         'property.shadow_scene_fit': 'Ajustar sombras a la escena',
         'property.shadow_scene_fit.desc': 'Las sombras direccionales cubren la geometría visible, incluidos Scene Links. Los mapas de cámara conservan el detalle cercano.',
         'property.shadow_region_locked': 'Bloquear región de sombras',
         'property.shadow_region_locked.desc': 'Conserva la región del mundo al mover o girar la luz direccional.',
         'property.shadow_camera_quality.desc': 'Dos mapas siguen la cámara para la luz direccional principal. Environment tiene prioridad cuando su sol está activo.',
-        'property.shadow_camera_distance': 'Alcance de detalle',
+        'property.shadow_camera_distance': 'Alcance',
         'property.shadow_camera_distance.desc': 'Un valor menor afina las sombras cercanas. Se omite el espacio vacío y se conserva la cobertura lejana.',
         'property.camera_shadow.off': 'Desactivado',
         'property.camera_shadow.balanced': 'Equilibrado',
@@ -11259,11 +12189,11 @@ function initializeLightManagerPlugin() {
         'action.fit_light_bounds_to_selection': 'Ajustar luces a seleccion',
         'light_manager.plugin.title': 'Light Manager',
         'light_manager.plugin.description': 'Crea y anima luces puntuales, spot y direccionales, con sombras, Art Keys y controles en la vista.',
-        'light_manager.action.add_point': 'Agregar luz de punto',
+        'light_manager.action.add_point': 'Añadir luz puntual',
         'light_manager.action.add_point.desc': 'Agrega una luz de punto suave con sombras balanceadas.',
-        'light_manager.action.add_spot': 'Agregar luz spot',
+        'light_manager.action.add_spot': 'Añadir foco',
         'light_manager.action.add_spot.desc': 'Agrega una luz de cono orientable para luz principal.',
-        'light_manager.action.add_directional': 'Agregar luz direccional',
+        'light_manager.action.add_directional': 'Añadir luz direccional',
         'light_manager.action.add_directional.desc': 'Agrega una luz tipo sol para iluminacion amplia de escena.',
         'light_manager.action.show_area_gizmos': 'Mostrar límites',
         'light_manager.action.hide_area_gizmos': 'Ocultar límites',
@@ -11283,6 +12213,8 @@ function initializeLightManagerPlugin() {
         'light_manager.target.create': 'Crear objetivo de luz',
         'light_manager.target.move': 'Objetivo · arrastra libremente o limita con X / Y / Z; Shift / Ctrl ajustan la cuadrícula',
         'light_manager.target.hint': 'Posición fija en el mundo. La luz sigue mirando aquí al moverse. Libera el objetivo para usar la rotación manual.',
+        'light_manager.anchor.link': 'Vincular al hueso seleccionado',
+        'light_manager.anchor.missing': 'Falta el ancla de la luz',
         'light_manager.target.release': 'Liberar objetivo de luz',
         'light_manager.target.position': 'Posición del objetivo',
         'light_manager.target.fixed': 'Objetivo fijo',
@@ -11373,7 +12305,7 @@ function initializeLightManagerPlugin() {
         'light_manager.option.shadow_balanced': 'Balanceada',
         'light_manager.option.shadow_crisp': 'Nitida - mas pesada',
         'light_manager.option.shadow_minecraft': 'Optimizada para Minecraft',
-        'light_manager.option.shadow_same_preview': 'Igual que preview',
+        'light_manager.option.shadow_same_preview': 'Igual que la vista',
         'light_manager.generic.reset_value': 'Reiniciar valor',
         'light_manager.generic.reset': 'Reiniciar',
         'light_manager.gradient.add_stop': 'Agregar punto de color',
@@ -11402,9 +12334,9 @@ function initializeLightManagerPlugin() {
         'light_manager.gradient.interpolation.smooth': 'Suavizado',
         'light_manager.gradient.interpolation.quadratic': 'Cuadrático',
         'light_manager.gradient.interpolation.hard': 'Cortes duros',
-        'light_manager.undo.add_point': 'Agregar luz de punto',
-        'light_manager.undo.add_spot': 'Agregar luz spot',
-        'light_manager.undo.add_directional': 'Agregar luz direccional',
+        'light_manager.undo.add_point': 'Añadir luz puntual',
+        'light_manager.undo.add_spot': 'Añadir foco',
+        'light_manager.undo.add_directional': 'Añadir luz direccional',
         'light_manager.undo.aim_light': 'Apuntar luz',
         'light_manager.undo.free_move': 'Mover seleccion libre',
         'light_manager.undo.adjust_range': 'Ajustar rango de luz',
@@ -11472,6 +12404,9 @@ function initializeLightManagerPlugin() {
         "light_manager.ui.reset_value": "Restablecer valor",
         "light_manager.menu.perspective_matching": "Ajustar perspectiva",
         "light_manager.menu.terrain_preview": "Vista de terreno",
+        "light_manager.menu.viewport": "Visor de Lightflow",
+        "light_manager.menu.resources": "Recursos",
+        "light_manager.menu.diagnostics": "Diagnóstico",
         "light_manager.menu.terrain": "Terreno",
         "light_manager.menu.developer_tools": "Herramientas de desarrollo",
         "light_manager.menu.ui_tests": "Pruebas de interfaz",
@@ -11566,6 +12501,15 @@ function initializeLightManagerPlugin() {
 
     function invalidateLightManagerParentedLightCache() {
         parentedLightCacheDirty = true;
+    }
+
+    function lightManagerBoneOffset(light, bone) {
+        const position = bone.mesh.worldToLocal(light.mesh.getWorldPosition(new THREE.Vector3()));
+        if (Format.bone_rig && bone.getTypeBehavior?.('use_absolute_position')) position.add(new THREE.Vector3().fromArray(bone.origin));
+        const rotation = bone.mesh.getWorldQuaternion(new THREE.Quaternion()).invert()
+            .multiply(light.mesh.getWorldQuaternion(new THREE.Quaternion()));
+        const angles = new THREE.Euler().setFromQuaternion(rotation, light.mesh.rotation.order);
+        return {position:position.toArray(),rotation:[angles.x,angles.y,angles.z].map(THREE.MathUtils.radToDeg)};
     }
 
     function queueLightManagerAnimatedLight(light) {
@@ -12596,9 +13540,13 @@ function initializeLightManagerPlugin() {
         const groupedRows = new Set();
 
         const syncGroupedRowVisibility = () => {
+            for (const config of groups) {
+                if (!config.disclosure_header) continue;
+                form.form_data?.[config.disclosure_header]?.syncDisclosureAvailability?.();
+            }
             groupedRows.forEach(row => {
-                const bars = [...row.children].filter(child => child.classList?.contains('dialog_bar'));
-                const hasVisibleControl = bars.some(bar => !bar.hidden && bar.style.display !== 'none');
+                const bars = row.querySelectorAll(':scope > .dialog_bar, :scope > .lf-form-subgroup > .dialog_bar');
+                const hasVisibleControl = Array.from(bars).some(bar => !bar.hidden && bar.style.display !== 'none');
                 row.style.display = hasVisibleControl ? 'flex' : 'none';
             });
         };
@@ -12624,7 +13572,8 @@ function initializeLightManagerPlugin() {
                     flex = {},
                     divider_color = 'var(--color-elevated)',
                     class_name = '',
-                    aria_label = ''
+                    aria_label = '',
+                    subgroup
                 } = config;
 
                 if (!elements || elements.length === 0) return;
@@ -12662,10 +13611,21 @@ function initializeLightManagerPlugin() {
                 if (aria_label) row.setAttribute('aria-label', aria_label);
                 groupedRows.add(row);
 
+                // Nested disclosures keep their native bars, conditions and values.
+                let container = row;
+                const nested = subgroup && (row.querySelector(':scope > .lf-form-subgroup') || document.createElement('div'));
                 // Move elements and separators into the row
                 elements.forEach(id => {
+                    if (nested && id === subgroup.start) {
+                        nested.className = 'lf-form-subgroup lf-subsection-guide';
+                        nested.setAttribute('role', 'group');
+                        nested.setAttribute('aria-label', subgroup.aria_label);
+                        row.appendChild(nested);
+                        container = nested;
+                    }
                     // Check if the item is a separator/spacer
                     if (isSeparator(id)) {
+                        if (container !== row) return; // Nested fields are stacked by their container.
                         let char = id.substring(0, 1);
                         let sep = document.createElement('div');
 
@@ -12714,13 +13674,16 @@ function initializeLightManagerPlugin() {
                         bar.style.border = 'none';
                         bar.style.minHeight = '0';
                         bar.style.flex = flex[id] !== undefined ? flex[id] : '1 1 auto';
-                        row.appendChild(bar);
+                        container.appendChild(bar);
                     }
                 });
             });
             syncGroupedRowVisibility();
         };
 
+        // Fast panel search changes the individual bar visibility without a native
+        // form update. Its wrappers must follow those same bars.
+        form.refreshLightflowGroupedRows = syncGroupedRowVisibility;
         // Apply the initial group state before the form becomes interactive.
         groupElements();
 
@@ -12740,6 +13703,99 @@ function initializeLightManagerPlugin() {
             syncGroupedRowVisibility();
             return response;
         };
+    }
+
+    // Adopt actual FormElement rows; the host keeps their conditions, handlers and Undo.
+    // Unwrap before a native rebuild so Blockbench can replace or reuse those bars.
+    const lightflowDisclosureOwners = new WeakSet();
+    function installLightflowDisclosureCards(form, prefix = '') {
+        if (!form || lightflowDisclosureOwners.has(form)) return null;
+        lightflowDisclosureOwners.add(form);
+        const originalBuild = form.buildForm;
+        const mounted = [];
+        const branches = [];
+        const unwrap = node => {
+            if (!node.parentNode) return;
+            while (node.firstChild) node.parentNode.insertBefore(node.firstChild, node);
+            node.remove();
+        };
+        const clear = () => {
+            branches.splice(0).forEach(unwrap);
+            for (const {card, header} of mounted.splice(0)) {
+                header.classList.remove('lf-disclosure-card-heading');
+                unwrap(card);
+            }
+        };
+        const mount = () => {
+            const root = form.node;
+            if (!root) return;
+            const topBar = field => {
+                const bar = field?.bar;
+                if (bar?.parentElement === root) return bar;
+                const row = bar?.parentElement;
+                return row?.parentElement === root && row.classList.contains('form_row_group') ? row : null;
+            };
+            const fields = Object.values(form.form_data || {});
+            for (let i = 0; i < fields.length; i++) {
+                const field = fields[i];
+                if (field.options?.variant !== 'group' || field.isStaticHeading || !field.id.startsWith(prefix)) continue;
+                const header = topBar(field);
+                if (!header || !field.node?.hasAttribute('aria-expanded')) continue;
+                const rows = new Set([header]);
+                let j = i + 1;
+                // A form footer can return to the root without a dummy heading.
+                for (; j < fields.length && fields[j].options?.variant !== 'group' && !fields[j].options?.ends_group; j++) {
+                    const row = topBar(fields[j]);
+                    if (row) rows.add(row);
+                }
+                if (rows.size > 1) {
+                    const ordered = [...root.children].filter(row => rows.has(row));
+                    if (!ordered.every((row, k) => k === 0 || ordered[k - 1].nextElementSibling === row)) continue;
+                    const card = document.createElement('div');
+                    card.className = 'lf-disclosure-card';
+                    card.classList.toggle('lf-disclosure-quiet', field.options.quiet_disclosure === true);
+                    card.setAttribute('role', 'group');
+                    const label = field.node.getAttribute('aria-label');
+                    if (label) card.setAttribute('aria-label', label);
+                    header.classList.add('lf-disclosure-card-heading');
+                    root.insertBefore(card, ordered[0]);
+                    card.append(...ordered);
+                    mounted.push({card, header});
+                }
+                i = j - 1;
+            }
+            // A subsection is only a branch of the existing surface, even
+            // when its parent is a static heading rather than a card.
+            for (let i = 0; i < fields.length; i++) {
+                const field = fields[i];
+                if (field.options?.variant !== 'subsection') continue;
+                const heading = field.bar;
+                const parent = heading?.parentElement;
+                if (!parent || (parent !== root && !parent.classList.contains('lf-disclosure-card'))) continue;
+                const rows = [heading];
+                for (let j = i + 1; j < fields.length; j++) {
+                    const next = fields[j];
+                    if (next.options?.ends_group || ['group', 'subsection'].includes(next.options?.variant) || next.bar?.parentElement !== parent ||
+                        rows[rows.length - 1].nextElementSibling !== next.bar) break;
+                    rows.push(next.bar);
+                }
+                if (rows.length <= 1) continue;
+                const branch = document.createElement('div');
+                branch.className = 'lf-disclosure-branch lf-subsection-guide';
+                parent.insertBefore(branch, heading);
+                branch.append(...rows);
+                branches.push(branch);
+                i += rows.length - 1;
+            }
+        };
+        form.buildForm = function (...args) {
+            clear();
+            const result = originalBuild.apply(this, args);
+            mount();
+            return result;
+        };
+        mount();
+        return {delete() { clear(); form.buildForm = originalBuild; lightflowDisclosureOwners.delete(form); }};
     }
 
     const LIGHT_MANAGER_UI_MARKER_PRESETS = Object.freeze([
@@ -12794,7 +13850,7 @@ function initializeLightManagerPlugin() {
             return Math.min(count, Math.max(minColumns, Math.min(maxColumns, Math.ceil(Math.sqrt(count)))));
         }
 
-        static iconItems(editors, {id, options, value, label, color, apply, includeRegistered = false}) {
+        static iconItems(editors, {id, options, value, label, color, apply, validate, includeRegistered = false}) {
             const registered = (includeRegistered ? window.LightManagerIcons?.list?.() || [] : [])
                 .filter(icon => icon.startsWith('lightflow:') && !icon.startsWith('lightflow:aspect-'))
                 .map(icon => ({id: 'registered_' + icon.slice('lightflow:'.length), icon, label: icon}));
@@ -12807,11 +13863,11 @@ function initializeLightManagerPlugin() {
                 click: () => apply(option.icon)
             }));
             const editorId = id + '_custom';
-            editors.set(editorId, {value, label, color, apply, customValue: !tiles.some(tile => tile.marked)});
+            editors.set(editorId, {value, label, color, apply, validate, customValue: !tiles.some(tile => tile.marked)});
             return [...tiles, {id: editorId, name: label, icon: 'edit', click() {}}];
         }
 
-        addIconEditor(item, {value, label, color, apply, customValue}) {
+        addIconEditor(item, {value, label, color, apply, validate, customValue}) {
             const {row, input} = createNativeMenuSearch(label, 'text', item);
             row.classList.add('light_manager_grid_icon_editor');
             row.removeAttribute('title');
@@ -12831,6 +13887,7 @@ function initializeLightManagerPlugin() {
                 const icon = input.value.trim();
                 let glyph;
                 try {
+                    if (icon && validate && !validate(icon)) throw new Error('Invalid icon');
                     glyph = Blockbench.getIconNode(icon || value, color);
                     input.removeAttribute('aria-invalid');
                 } catch {
@@ -13000,9 +14057,10 @@ function initializeLightManagerPlugin() {
     function addLightManagerSharedPanelSearchStyles() {
         if (typeof Blockbench?.addCSS !== 'function') return null;
         return Blockbench.addCSS(`
+            :is(.light_manager_panel_search,.lf-search-toolbar) {
+                --lf-search-size:32px; --lf-search-radius:8px;
+            }
             .light_manager_panel_search {
-                --lf-search-size: 32px;
-                --lf-search-radius: 8px;
                 display: grid;
                 grid-template-columns: minmax(0,1fr) minmax(0,80px) var(--lf-search-size);
                 align-items: center;
@@ -13028,11 +14086,8 @@ function initializeLightManagerPlugin() {
             .light_manager_panel_search_icon_toolbar > .light_manager_panel_search_input { grid-column: 1 !important; }
             .light_manager_panel_search_icon_toolbar > .light_manager_panel_search_active { grid-column: 2 !important; }
             .light_manager_panel_search_icon_toolbar > .light_manager_panel_search_collapse { grid-column: 3 !important; }
-            .light_manager_panel_search :is(
-                .light_manager_panel_search_input,
-                .light_manager_panel_search_active,
-                .light_manager_panel_search_collapse
-            ) {
+            :is(.light_manager_panel_search :is(.light_manager_panel_search_input,.light_manager_panel_search_active,.light_manager_panel_search_collapse),
+                .lf-search-toolbar .lf-search-toolbar-action) {
                 display: flex;
                 align-items: center;
                 min-width: 0;
@@ -13212,13 +14267,13 @@ function initializeLightManagerPlugin() {
                 outline: 2px solid var(--color-accent);
                 outline-offset: -2px;
             }
-            /* Right-side inspector: preserve the label at normal widths and
+            /* Edit and Render inspectors: preserve the label at normal widths and
                switch to the shared icon geometry only in a narrow container. */
             @container (max-width: 260px) {
-                #right_bar .lightflow-right-inspector .light_manager_panel_search:not(.light_manager_panel_search_compact):not(.light_manager_panel_search_icon_toolbar) {
+                :is(#right_bar .lightflow-right-inspector,#left_bar .lf-edit-inspector-host) .light_manager_panel_search:not(.light_manager_panel_search_compact):not(.light_manager_panel_search_icon_toolbar) {
                     grid-template-columns: minmax(0,1fr) repeat(2,var(--lf-search-size));
                 }
-                #right_bar .lightflow-right-inspector .light_manager_panel_search_active.bb-select {
+                :is(#right_bar .lightflow-right-inspector,#left_bar .lf-edit-inspector-host) .light_manager_panel_search_active.bb-select {
                     position: relative;
                     width: var(--lf-search-size) !important;
                     min-width: var(--lf-search-size) !important;
@@ -13227,10 +14282,10 @@ function initializeLightManagerPlugin() {
                     font-size: 0 !important;
                     justify-content: center !important;
                 }
-                #right_bar .lightflow-right-inspector .light_manager_panel_search_active.bb-select > :is(span,i) {
+                :is(#right_bar .lightflow-right-inspector,#left_bar .lf-edit-inspector-host) .light_manager_panel_search_active.bb-select > :is(span,i) {
                     display: none !important;
                 }
-                #right_bar .lightflow-right-inspector .light_manager_panel_search_active.bb-select::before {
+                :is(#right_bar .lightflow-right-inspector,#left_bar .lf-edit-inspector-host) .light_manager_panel_search_active.bb-select::before {
                     content: 'filter_list';
                     position: absolute !important;
                     top: 50% !important;
@@ -13248,6 +14303,16 @@ function initializeLightManagerPlugin() {
                     pointer-events: none;
                 }
             }
+            /* Keep the row transparent while masking the scrolling layer. */
+            :is(#panel_light_properties,
+                #left_bar :is(#panel_lightflow_environment_panel,#panel_material_properties,#panel_lightflow_scene_composer_panel),
+                #right_bar.lightflow-right-workspace .lightflow-right-inspector
+            ) .light_manager_panel_search_bar:not(.lf-advanced-search > .light_manager_panel_search_bar)::before,
+            #left_bar :is(#panel_lightflow_environment_panel,#panel_material_properties,#panel_lightflow_scene_composer_panel) .lf-advanced-search::before {
+                content:''; position:absolute; z-index:-1; pointer-events:none;
+                /* Reach the form padding, never the reserved scrollbar gutter. */
+                    inset:-6px -4px -3px -8px; background:var(--color-ui);
+            }
             .light_manager_panel_filter_hidden { display: none !important; }
         `);
     }
@@ -13258,7 +14323,7 @@ function initializeLightManagerPlugin() {
         const selector = options.lab === true ? '.lf-ui-lab-fixture' : `#panel_${safeId}`;
         const scrollbarWidth = Math.max(3, Math.min(8, Number(options.scrollbar_width) || 4));
         const rowPadding = options.row_padding || '3px 4px';
-        return Blockbench.addCSS(`
+        const style = Blockbench.addCSS(`
             ${selector} {
                 overflow-x: hidden;
                 background: var(--color-ui);
@@ -13278,6 +14343,8 @@ function initializeLightManagerPlugin() {
                 overflow-y: auto !important;
                 overflow-x: hidden;
                 scrollbar-gutter: stable;
+                scrollbar-width: auto;
+                scrollbar-color: auto;
                 padding: 4px !important;
                 box-sizing: border-box;
             }
@@ -13428,6 +14495,9 @@ function initializeLightManagerPlugin() {
             ${selector} .light_manager_panel_search_bar {
                 margin: 0 0 3px !important;
             }
+            ${selector} :is(.lf-advanced-search, .lf-effect-heading) > .dialog_bar {
+                margin: 0 !important; padding: 0 !important;
+            }
             /* panel_search geometry is owned by addLightManagerSharedPanelSearchStyles. */
             ${selector} .lightflow_search_empty,
             ${selector} .lightflow_disabled_reason {
@@ -13456,15 +14526,23 @@ function initializeLightManagerPlugin() {
                 flex: 0 0 7px;
                 border-radius: 50%;
                 background: var(--color-accent);
-                box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-ui) 68%, transparent);
+                box-shadow: none;
             }
             ${selector} .dialog_bar.light_manager_property_pinned {
-                box-shadow: inset 2px 0 0 color-mix(in srgb, var(--color-accent) 68%, transparent);
+                --lf-pin-color: color-mix(in srgb, var(--color-accent) 68%, transparent);
+                background-image: linear-gradient(var(--lf-pin-color),var(--lf-pin-color)) !important;
+                background-repeat: no-repeat !important;
+                background-size: 2px 100% !important;
             }
             ${selector} .dialog_bar.light_manager_property_pinned:hover {
-                box-shadow: inset 2px 0 0 var(--color-accent);
+                --lf-pin-color: var(--color-accent);
             }
         `);
+        // Designed panels adopt the shared disclosure grammar by default. An
+        // existing owner can still supply its own grouping or prefix.
+        const disclosure = options.lab || options.disclosure === false ? null :
+            installLightflowDisclosureCards(window.Panels?.[safeId]?.form);
+        return {delete() { disclosure?.delete(); style.delete(); }};
     }
 
     /* LIGHTFLOW_UI_STATE_CORE_START */
@@ -13498,10 +14576,15 @@ function initializeLightManagerPlugin() {
             const visible = new Set();
             rows.forEach(row => {
                 if (row.applicable === false) return;
-                const parent = groups.get(row.parent);
-                if (stateMatch(row) && (textMatch(row) || (parent && textMatch(parent)))) {
+                const ancestors = [];
+                const seen = new Set([row.id]);
+                for (let parent = groups.get(row.parent); parent && !seen.has(parent.id); parent = groups.get(parent.parent)) {
+                    seen.add(parent.id);
+                    ancestors.push(parent);
+                }
+                if (stateMatch(row) && (textMatch(row) || ancestors.some(textMatch))) {
                     visible.add(row.id);
-                    if (parent && parent.applicable !== false) visible.add(parent.id);
+                    ancestors.filter(parent => parent.applicable !== false).forEach(parent => visible.add(parent.id));
                 }
             });
             return visible;
@@ -13590,6 +14673,48 @@ function initializeLightManagerPlugin() {
 
     // Called explicitly at Lightflow form boundaries, including rebuilds. Never
     // replace host FormElement types or change forms belonging to other plugins.
+    function mountLightflowResponseCurve(host, {label, caption} = {}) {
+        const root = document.createElement('figure');
+        root.className = 'lf-response-curve';
+        const svgNS = 'http://www.w3.org/2000/svg';
+        const make = (tag, attributes) => {
+            const element = document.createElementNS(svgNS, tag);
+            for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, value);
+            return element;
+        };
+        const svg = make('svg', {viewBox:'0 0 240 64', preserveAspectRatio:'none', role:'img',
+            'aria-label':label || caption || 'Response curve'});
+        const grid = make('path', {class:'lf-response-curve-grid', d:'M2 2H238V62H2ZM2 32H238M61 2V62M120 2V62M179 2V62'});
+        const path = make('path', {class:'lf-response-curve-line'});
+        svg.append(grid, path);
+        if (caption) {
+            const heading = document.createElement('figcaption');
+            heading.textContent = caption;
+            root.append(heading);
+        }
+        root.append(svg);
+        host.append(root);
+        const clamp01 = value => Math.max(0, Math.min(1, value));
+        let lastPath;
+        return {
+            node: root,
+            draw(samples) {
+                let drawing = false;
+                const shape = samples.map(sample => {
+                    const [x, y] = sample || [];
+                    if (!Number.isFinite(x) || !Number.isFinite(y)) {drawing = false; return '';}
+                    const cmd = drawing ? 'L' : 'M';
+                    drawing = true;
+                    return cmd + (2 + 236 * clamp01(x)).toFixed(2) + ' ' + (62 - 60 * clamp01(y)).toFixed(2);
+                }).join('');
+                if (lastPath !== shape) {
+                    path.setAttribute('d', shape);
+                    lastPath = shape;
+                }
+            }
+        };
+    }
+
     function prepareLightflowForm(source) {
         if (!source || typeof source !== 'object') return source;
         return Object.fromEntries(Object.entries(source).map(([key, field]) => {
@@ -13695,14 +14820,31 @@ function initializeLightManagerPlugin() {
                 variant: 'panel_search'
             }, options);
         },
+        effectHeading(group, toggle, className = '') {
+            return {
+                elements: [group, toggle], gap: '5px', class_name: 'lf-effect-heading ' + className,
+                disclosure_header: group,
+                flex: {[group]: '1 1 0', [toggle]: '0 0 36px'}
+            };
+        },
+        advancedSearchToggle(options = {}) {
+            return this.checkbox({
+                label_icon: 'tune', search_ignore: true, icon_size: '20px', layout: 'space_between',
+                icon_on: 'check_box', icon_off: 'check_box_outline_blank',
+                icon_color_on: 'var(--color-accent)', icon_color_off: 'var(--color-subtle_text)',
+                padding: '2px 8px', ...options
+            });
+        },
         subsection(options = {}) {
             return Object.assign({
                 type: 'bar_display',
                 variant: 'subsection',
                 color: 'var(--color-text)',
                 font_size: '13px',
-                font_weight: 500,
+                font_weight: 600,
+                icon_color: 'var(--color-subtle_text)',
                 separator: true,
+                separator_color: 'var(--color-border)',
                 separator_thickness: '1px',
                 leading_line_width: '6px'
             }, options);
@@ -13711,7 +14853,7 @@ function initializeLightManagerPlugin() {
             return Object.assign({ type: 'enum_select' }, options);
         },
         color(options = {}) {
-            return Object.assign({ type: 'advanced_color', expand_control: true }, options);
+            return Object.assign({ type: 'advanced_color', expand_control: true, inline_label: true }, options);
         },
         texture(options = {}) {
             return Object.assign({ type: 'texture_source' }, options);
@@ -13830,11 +14972,11 @@ function initializeLightManagerPlugin() {
     function createLightflowViewportScrubber({preview, id, icon, unit, getControl, isVisible}) {
         const node = document.createElement('button'); node.type = 'button';
         node.className = 'tool lightflow_viewport_tool lightflow_viewport_scrubber';
-        node.dataset.lightflowAction = id; node.setAttribute('role','slider'); node.setAttribute('aria-orientation','horizontal'); node.setAttribute('aria-haspopup','menu');
+        node.dataset.lightflowAction = id; node.dataset.lightflowIcon = icon; node.setAttribute('role','slider'); node.setAttribute('aria-orientation','horizontal'); node.setAttribute('aria-haspopup','menu');
         const iconNode = Blockbench.getIconNode(icon); iconNode.setAttribute('aria-hidden','true'); node.append(iconNode);
         const hud = document.createElement('div'); hud.className = 'lightflow_scrubber_hud'; hud.hidden = true;
         preview.node.append(hud);
-        let gesture = null, frame = null, disposed = false, resetMenu = null, lastTap = 0, hovering = false;
+        let gesture = null, frame = null, disposed = false, resetMenu = null, lastTap = 0, hovering = false, toolbarHidden = false;
         const modifierHints = bindLightflowModifierHints(node, {shift:translateLightManager('light_manager.ui.fine_adjustment')});
         const control = () => getControl?getControl():window.Panels?.global_renderer_properties?.form?.form_data?.[id];
         const label = () => tl(control()?.options?.label || id);
@@ -13857,7 +14999,7 @@ function initializeLightManagerPlugin() {
         };
         const sync = () => {
             const field = control();
-            node.hidden = (isVisible?!isVisible():window.Project?.mode !== 'render') || !field || (id==='project_fov'&&!!window.LightflowCinematic?.viewportCameraState?.looking);
+            node.hidden = toolbarHidden || (isVisible?!isVisible():window.Project?.mode !== 'render') || !field || (id==='project_fov'&&!!window.LightflowCinematic?.viewportCameraState?.looking);
             if (gesture && (!valid(gesture) || node.hidden)) finish(false);
             if (!field) return;
             const {min,max} = limits(), value = Number(field.getValue());
@@ -13929,6 +15071,8 @@ function initializeLightManagerPlugin() {
         node.addEventListener('pointerleave', () => {hovering = false; if (!gesture) hud.hidden = true;});
         node.addEventListener('wheel', event => {
             if (gesture || node.hidden || !control() || !event.deltaY) return;
+            // Leave unmodified wheel to the rail; Shift+wheel still nudges values.
+            if (!event.shiftKey && node.parentElement?.classList.contains('lightflow-rail-scroll')) return;
             event.preventDefault(); event.stopPropagation();
             write(Number(control().getValue()) + (event.deltaY < 0 ? 1 : -1) * (event.shiftKey ? 1 : 2));
         }, {passive:false});
@@ -13947,14 +15091,581 @@ function initializeLightManagerPlugin() {
             write(event.key === 'Home' ? min : event.key === 'End' ? max : Number(control()?.getValue()) + (['ArrowRight','ArrowUp','PageUp'].includes(event.key) ? step : -step));
         });
         document.addEventListener('pointerlockchange',lockChanged);
-        return {node,sync,delete() {disposed = true; modifierHints.delete(); finish(false); if (resetMenu && resetMenu === Menu.open) resetMenu.hide(); document.removeEventListener('pointerlockchange',lockChanged); node.remove(); hud.remove();}};
+        return {node,sync,setToolbarHidden(value) { toolbarHidden = value; if (value) {hovering = false; hud.hidden = true;} sync(); },delete() {disposed = true; modifierHints.delete(); finish(false); if (resetMenu && resetMenu === Menu.open) resetMenu.hide(); document.removeEventListener('pointerlockchange',lockChanged); node.remove(); hud.remove();}};
     }
+
+    // Keep the customizable presentation separate from registered actions,
+    // conditions, and project values. Unknown IDs from a different version
+    // never create controls; new actions keep their factory defaults.
+    function normalizeLightflowViewportRailLayout(value, defaults) {
+        const allowed = new Set(defaults);
+        const ids = entries => Array.isArray(entries) ? [...new Set(entries.filter(id => allowed.has(id)))] : [];
+        const saved = ids(value?.order);
+        if (Array.isArray(value?.items)) {
+            const seen = new Set();
+            const items = value.items.filter(id => typeof id === 'string' &&
+                (allowed.has(id) || /^@[\w.-]+$/.test(id) || /^[_+#][\w-]+$/.test(id)) &&
+                !seen.has(id) && seen.add(id));
+            return {items, order: items.filter(id => allowed.has(id)), hidden: defaults.filter(id => !seen.has(id))};
+        }
+        return {
+            order: saved.length ? [...saved, ...defaults.filter(id => !saved.includes(id))] : null,
+            hidden: ids(value?.hidden),
+        };
+    }
+
+    // Native toolbar items describe the rail here; the live Lightflow controls
+    // retain their own HUD, pointer lock, project conditions and per-preview nodes.
+    function isLightflowRailNativeItem(item) {
+        // Single-node widgets such as a native NumSlider cannot be mounted
+        // twice without stealing the original. The regular toolbar keeps it.
+        return !!item && !item.uniqueNode && typeof item.getNode === 'function' && !!item.id;
+    }
+
+    function lightflowLayoutFromNativeToolbar(children, defaults) {
+        const items = children.map(item => typeof item === 'string' ? item :
+            defaults.includes(item?.id) && !isLightflowRailNativeItem(item) ? item.id :
+                isLightflowRailNativeItem(item) ? '@' + item.id : '');
+        return normalizeLightflowViewportRailLayout({items}, defaults);
+    }
+
+    function openLightflowNativeToolbarEditor(actions, layout, onChange, onClose) {
+        const bars = window.BARS;
+        const dialog = bars?.dialog;
+        const editMenu = window.Toolbar?.prototype?.editMenu;
+        if (!dialog?.show || !dialog?.hide || typeof editMenu !== 'function') return null;
+        const previousBar = bars.editing_bar;
+        const byId = new Map(actions.map(item => [item.id, item]));
+        const defaults = actions.map(item => item.id);
+        const hidden = new Set(layout.hidden);
+        const unavailable = [];
+        const bar = {
+            children: (layout.items || (layout.order || defaults).filter(id => !hidden.has(id)))
+                .map((id, index) => {
+                    if (/^[_+#]/.test(id)) return id;
+                    if (!id.startsWith('@')) return byId.get(id);
+                    const item = window.BarItems?.[id.slice(1)];
+                    if (isLightflowRailNativeItem(item)) return item;
+                    unavailable.push({id, index});
+                }).filter(Boolean),
+            add(item) {
+                if (typeof item === 'string' && /^[_+#]$/.test(item)) {
+                    this.children.push(item + (typeof guid === 'function' ? guid() : Date.now() + '-' + this.children.length));
+                } else if ((byId.get(item?.id) === item || isLightflowRailNativeItem(item)) && item && !this.children.includes(item)) {
+                    this.children.push(item);
+                } else return this;
+                return this.update().save();
+            },
+            update() { return this; },
+            save() {
+                const layout = lightflowLayoutFromNativeToolbar(this.children, defaults);
+                for (const {id, index} of unavailable) layout.items.splice(index, 0, id);
+                onChange(layout);
+                return this;
+            },
+        };
+        editMenu.call(bar);
+        const vue = dialog.content_vue;
+        const watcher = vue?._computedWatchers?.searchedBarItems;
+        if (!watcher || typeof watcher.getter !== 'function') {
+            bars.editing_bar = previousBar;
+            dialog.hide();
+            return null;
+        }
+        const originalGetter = watcher.getter;
+        const originalGetIcon = vue.getIconNode;
+        // The native dialog cached its icon renderer before Lightflow installed
+        // the SVG bridge. Use the live renderer only inside these two sessions.
+        vue.getIconNode = (...args) => Blockbench.getIconNode(...args);
+        const originalHide = dialog.hide;
+        const list = dialog.object.querySelector('#bar_items_current');
+        const sortableKey = list && Object.keys(list).find(key => /^Sortable\d+$/.test(key) && typeof list[key]?.option === 'function');
+        const sortable = sortableKey ? list[sortableKey] : null;
+        const originalDrop = sortable?.option('onEnd');
+        const oldSearch = vue.search_term;
+        const sidebar = dialog.sidebar;
+        const previousPage = sidebar?.page;
+        const lightflowPage = 'lightflow_viewport_shortcuts';
+        const lightflowPageNode = sidebar?.page_menu && document.createElement('li');
+        if (lightflowPageNode) {
+            lightflowPageNode.setAttribute('page', lightflowPage);
+            lightflowPageNode.textContent = 'Lightflow';
+            lightflowPageNode.addEventListener('click', () => sidebar.setPage(lightflowPage));
+            sidebar.page_menu[lightflowPage] = lightflowPageNode;
+            sidebar.node.querySelector('.dialog_sidebar_pages').prepend(lightflowPageNode);
+        }
+        let closed = false;
+        let nextDrop;
+        // Only this session owns the catalogue; normal Blockbench toolbars use
+        // their untouched getter. Do not put proxy items into global BarItems.
+        watcher.getter = function (...args) {
+            if (bars.editing_bar !== bar) return originalGetter.apply(this, args);
+            const current = this.currentBar;
+            const query = this.search_term.trim().toLocaleLowerCase();
+            const scoped = this.open_category === lightflowPage || query || !lightflowPageNode
+                ? actions.filter(item => !current.includes(item) &&
+                    (!query || item.name.toLocaleLowerCase().includes(query) || item.id.includes(query))) : [];
+            const native = originalGetter.apply(this, args).filter(item =>
+                item.type === 'separator' || isLightflowRailNativeItem(item));
+            return [...scoped, ...native];
+        };
+        // Match Blockbench's drag-out gesture, but bind its delayed check to the
+        // current toolbar so closing/switching cannot remove from another toolbar.
+        if (sortable) sortable.option('onEnd', event => {
+            list?.querySelectorAll('.tooltip').forEach(node => { node.style.display = ''; });
+            clearTimeout(nextDrop);
+            const item = bar.children[event.newIndex];
+            nextDrop = setTimeout(() => {
+                if (closed || bars.editing_bar !== bar || !item || list?.matches(':hover') || Blockbench.isTouch) return;
+                const index = bar.children.indexOf(item);
+                if (index >= 0) { bar.children.splice(index, 1); bar.save(); }
+            }, 30);
+        });
+        const close = () => { if (!closed && bars.editing_bar === bar) dialog.hide(); };
+        const scopedHide = function (...args) {
+            closed = true;
+            clearTimeout(nextDrop);
+            watcher.getter = originalGetter;
+            watcher.dirty = true;
+            vue.getIconNode = originalGetIcon;
+            if (sortable) sortable.option('onEnd', originalDrop);
+            if (bars.editing_bar === bar) {
+                bars.editing_bar = previousBar;
+                vue.currentBar = previousBar?.children || [];
+            }
+            if (lightflowPageNode) {
+                lightflowPageNode.remove();
+                delete sidebar.page_menu[lightflowPage];
+                sidebar.setPage(previousPage);
+            }
+            vue.search_term = oldSearch;
+            dialog.object.classList.remove('lightflow_native_rail_dialog');
+            dialog.hide = originalHide;
+            try { return originalHide.apply(this, args); } finally { onClose(); }
+        };
+        dialog.hide = scopedHide;
+        dialog.object.classList.add('lightflow_native_rail_dialog');
+        watcher.dirty = true;
+        if (lightflowPageNode) sidebar.setPage('separators');
+        vue.search_term = '';
+        vue.$forceUpdate();
+        return {close};
+    }
+
+    function createLightflowViewportRailEditor({node, key, t, getActions, getLayout, setLayout}) {
+        const trigger = document.createElement('button');
+        trigger.type = 'button';
+        trigger.className = 'tool lightflow_viewport_tool lightflow_rail_customize';
+        trigger.dataset.lightflowRailEdit = key;
+        const heading = t(key === 'scene' ? 'customize_scene_rail' : 'customize_world_rail');
+        trigger.title = heading; trigger.setAttribute('aria-label', heading);
+        trigger.setAttribute('aria-haspopup', 'dialog'); trigger.setAttribute('aria-expanded', 'false');
+        const triggerIcon = Blockbench.getIconNode('edit');
+        triggerIcon.setAttribute('aria-hidden', 'true');
+        trigger.append(triggerIcon);
+        node.append(trigger);
+        trigger.hidden = !window.BARS?.dialog || typeof window.Toolbar?.prototype?.editMenu !== 'function';
+
+        let session = null, timer = null, frame = null, disposed = false;
+        const cancelReturn = () => {
+            if (timer !== null) clearTimeout(timer);
+            if (frame !== null) cancelAnimationFrame(frame);
+            timer = frame = null;
+        };
+        const occupied = () => !!session || node.contains(document.activeElement) ||
+            node.contains(document.pointerLockElement) || !!node.querySelector('.scrubbing');
+        const scheduleReturn = (onlyAfterReveal = true) => {
+            if (timer !== null) clearTimeout(timer);
+            if (disposed || node.hidden || node.scrollTop < 1 || occupied()) return;
+            if (onlyAfterReveal && node.scrollTop + node.clientHeight < node.scrollHeight - 4) return;
+            timer = setTimeout(() => {
+                timer = null;
+                if (disposed || node.hidden || occupied() || trigger.matches(':hover')) return;
+                const from = node.scrollTop;
+                if (window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) { node.scrollTop = 0; return; }
+                let start = null;
+                const settle = now => {
+                    frame = null;
+                    if (disposed || node.hidden || occupied()) return;
+                    if (start === null) start = now;
+                    const elapsed = now - start;
+                    // Ease to the start, rebound by at most two screen pixels.
+                    node.scrollTop = elapsed < 190
+                        ? from * (1 - elapsed / 190) ** 3
+                        : 2 * Math.max(0, 1 - Math.abs(elapsed - 218) / 28);
+                    if (elapsed < 246) frame = requestAnimationFrame(settle);
+                    else node.scrollTop = 0;
+                };
+                frame = requestAnimationFrame(settle);
+            }, onlyAfterReveal ? 1250 : 320);
+        };
+        const leave = () => scheduleReturn(false);
+        const onScroll = () => { if (frame === null) scheduleReturn(); };
+        const close = () => session?.close();
+        const open = event => {
+            event?.stopPropagation?.();
+            if (session) return;
+            cancelReturn();
+            const layout = getLayout();
+            const items = getActions().map(item => {
+                const id = item.dataset.lightflowAction;
+                return {id, icon: item.dataset.lightflowIcon || 'tune',
+                    condition: () => (!item.hidden && !item.hasAttribute('data-lf-rail-user-hidden')) || layout.hidden.includes(id),
+                    name: item.getAttribute('aria-label') || item.title || t('rail_action_' + id)};
+            });
+            session = openLightflowNativeToolbarEditor(items, layout, setLayout, () => {
+                session = null;
+                trigger.setAttribute('aria-expanded', 'false');
+                scheduleReturn(false);
+            });
+            if (session) trigger.setAttribute('aria-expanded', 'true');
+        };
+        trigger.addEventListener('click', open);
+        trigger.addEventListener('contextmenu', event => {
+            event.preventDefault();
+            event.stopPropagation();
+            new Menu([
+                {name:'menu.toolbar.edit', icon:'edit', click:open},
+                {name:'menu.toolbar.reset', icon:'refresh', click:() => setLayout({order:null, hidden:[]})}
+            ]).open(event);
+        });
+        node.addEventListener('scroll', onScroll, {passive:true});
+        node.addEventListener('pointerenter', cancelReturn);
+        node.addEventListener('pointerdown', cancelReturn);
+        node.addEventListener('pointerleave', leave);
+        node.addEventListener('wheel', event => {
+            cancelReturn();
+            event.stopPropagation();
+            if (!event.deltaY || node.scrollHeight <= node.clientHeight) return;
+            // Blockbench's viewport can consume the default wheel scroll.
+            // Move only this rail; scrubbers still intercept Shift+wheel.
+            event.preventDefault();
+            const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? node.clientHeight : 1;
+            node.scrollTop += event.deltaY * unit;
+        }, {passive:false});
+        node.addEventListener('touchstart', cancelReturn, {passive:true});
+        node.addEventListener('focusout', event => { if (!node.contains(event.relatedTarget)) setTimeout(leave, 0); });
+        return {
+            trigger,
+            close,
+            resetScroll() { cancelReturn(); node.scrollTop = 0; },
+            delete() { disposed = true; close(); cancelReturn(); trigger.remove(); },
+        };
+    }
+
+    const removeRailExtra = extra => {
+        const {node, item, control} = extra;
+        if (control && Array.isArray(item.nodes)) {
+            const index = item.nodes.indexOf(control);
+            if (index >= 0) item.nodes.splice(index, 1);
+        }
+        node.remove();
+    };
+    const disposeRailExtras = map => { for (const extra of map.values()) removeRailExtra(extra); map.clear(); };
+    const mountRailExtra = (id, map) => {
+        const action = id.startsWith('@') && window.BarItems?.[id.slice(1)];
+        const existing = map.get(id);
+        if (existing && existing.item === action) return existing.node;
+        if (existing) { removeRailExtra(existing); map.delete(id); }
+        if (action && isLightflowRailNativeItem(action)) {
+            const slot = document.createElement('div');
+            slot.className = 'lightflow_rail_native_slot';
+            slot.dataset.lightflowNativeAction = action.id;
+            // Always clone; never transplant a native toolbar's live node.
+            const control = action.getNode(true);
+            if (!control || control === action.node) return null;
+            slot.append(control);
+            if (typeof window.Action === 'function' && action instanceof window.Action &&
+                control.tagName !== 'BUTTON' && !control.hasAttribute('tabindex')) {
+                control.tabIndex = 0;
+                control.setAttribute('role', 'button');
+                control.setAttribute('aria-label', action.name);
+                control.addEventListener('keydown', event => {
+                    if (event.key === 'Enter' || event.key === ' ') {
+                        event.preventDefault(); event.stopPropagation(); control.click();
+                    }
+                });
+            }
+            map.set(id, {node:slot, item:action, control});
+            return slot;
+        }
+        if (id.startsWith('@')) return null;
+        const node = document.createElement('div');
+        node.className = 'lightflow_rail_extra_separator' + (id.startsWith('+') ? ' space' : '');
+        node.setAttribute('role', 'separator');
+        node.dataset.lightflowRailSeparator = id[0];
+        map.set(id, {node, item:action});
+        return node;
+    };
+    const positionRailColumns = (railNode, trigger) => {
+        const entries = [...railNode.children];
+        let column = 1, row = 1, deepest = 1, wrapping = false;
+        for (const entry of entries) {
+            if (entry === trigger) continue;
+            if (entry.dataset.lightflowRailSeparator === '#') {
+                entry.hidden = true;
+                // Ignore empty leading/consecutive breaks, and breaks
+                // before an invisible tail.
+                if (row > 1 && entries.slice(entries.indexOf(entry)+1).some(next =>
+                    next !== trigger && !next.hidden && !next.hasAttribute('data-lf-rail-user-hidden') && next.dataset.lightflowRailSeparator !== '#')) {
+                    column++;
+                    row = 1;
+                    wrapping = true;
+                }
+                continue;
+            }
+            entry.style.setProperty('--lf-rail-col', column);
+            entry.style.setProperty('--lf-rail-row', row);
+            if (!entry.hidden && !entry.hasAttribute('data-lf-rail-user-hidden')) deepest = Math.max(deepest, row++);
+        }
+        trigger.style.setProperty('--lf-rail-col', 1);
+        trigger.style.setProperty('--lf-rail-row', deepest + 1);
+        railNode.classList.toggle('lightflow-rail-columns', wrapping);
+    };
+    function createLightflowExtensionRail({node, key, label, getOrder}) {
+        const prefix='lightflow_viewport_rail_v1_'+key;
+        let saved;
+        try { saved=JSON.parse(lightManagerSafeGet(prefix,'{}')); } catch {}
+        const extras=new Map();
+        const getActions=()=>getOrder().filter(item=>item.dataset.lightflowAction);
+        const getLayout=()=>normalizeLightflowViewportRailLayout(saved,getActions().map(item=>item.dataset.lightflowAction));
+        let previousSignature='';
+        const sync=()=>{
+            const order=getOrder(), actions=getActions(), layout=getLayout();
+            const ids=layout.items || layout.order;
+            const signature=JSON.stringify([actions.map(item=>item.dataset.lightflowAction),ids]);
+            if(previousSignature!==signature || actions.some(item=>item.parentNode!==node)){
+                previousSignature=signature;
+                for(const [id,extra] of extras)if(!ids?.includes(id)){removeRailExtra(extra);extras.delete(id);}
+                const byId=new Map(actions.map(item=>[item.dataset.lightflowAction,item]));
+                if(ids){
+                    for(const item of order)if(!ids.includes(item.dataset.lightflowAction))node.append(item);
+                    for(const id of ids){const item=byId.get(id)||mountRailExtra(id,extras);if(item)node.append(item);}
+                } else for(const item of order)node.append(item);
+                node.append(editor.trigger);
+            }
+            for(const [id,extra] of extras)if(extra.item){
+                if(window.BarItems?.[extra.item.id]!==extra.item){
+                    removeRailExtra(extra);extras.delete(id);
+                    const item=mountRailExtra(id,extras); if(item)node.insertBefore(item,editor.trigger);
+                }else extra.node.hidden=!Condition(extra.item.condition);
+            }
+            const hidden=new Set(layout.hidden);
+            actions.forEach(item=>item.toggleAttribute('data-lf-rail-user-hidden',hidden.has(item.dataset.lightflowAction)));
+            for(const entry of order)if(entry.getAttribute('role')==='separator')entry.hidden=!!ids;
+            if(ids?.some(id=>id.startsWith('#'))||node.classList.contains('lightflow-rail-columns'))positionRailColumns(node,editor.trigger);
+            if(node.hidden){editor.close();editor.resetScroll();return;}
+            if(editor.trigger.hidden)return;
+            node.classList.toggle('lightflow-rail-only-editor',![...node.children].some(item=>
+                item!==editor.trigger&&!item.hidden&&!item.hasAttribute('data-lf-rail-user-hidden')));
+            const next=Math.max(12,editor.trigger.offsetTop)+'px';
+            if(node.style.getPropertyValue('--lf-rail-rest-height')!==next)node.style.setProperty('--lf-rail-rest-height',next);
+        };
+        const editor=createLightflowViewportRailEditor({node,key,t:()=>label,getActions,getLayout,
+            setLayout:value=>{saved=value;lightManagerSafeSet(prefix,JSON.stringify(value));sync();}});
+        return {sync,delete(){editor.delete();disposeRailExtras(extras);}};
+    }
+
+    function installLightflowViewportStatistics(category) {
+        const id = 'lightflow_viewport_statistics';
+        const tr = key => translateLightManager('light_manager.viewport_stats.' + key);
+        const dialog = window.ViewOptionsDialog;
+        const formatter = new Intl.NumberFormat(String(window.Language?.code || 'en').startsWith('es') ? 'es' : 'en', {
+            maximumFractionDigits: 0
+        });
+        const config = { type:'checkbox', style:'toggle_switch', label:tr('name'), value:false };
+        let preference, frameListener, formListener, boundForm, overlay, rows;
+        let lastSample = -Infinity, disposed = false;
+        const field = () => dialog?.form?.form_data?.[id];
+        const eligible = preview => preview?.canvas?.isConnected && !preview.offscreen &&
+            !preview.sa_studio_render_active && preview.node?.isConnected && !!preview.node.closest('#preview');
+        const measured = value => Number.isFinite(value) && value >= 0;
+        function clear() {
+            overlay?.remove();
+            overlay = rows = null;
+        }
+        function readFrame() {
+            const now = performance.now();
+            // render_frame already runs after all visible previews. No extra RAF,
+            // frame traversal, diagnostics, queries or GL reads.
+            if (now - lastSample < 250) return;
+            lastSample = now;
+            const project = window.Project, selected = window.Preview?.selected;
+            const preview = eligible(selected) ? selected : window.main_preview;
+            if (!project || window.LightManagerStudioRenderSession || !eligible(preview)) {
+                clear();
+                return;
+            }
+            const renderer = preview.renderer?.info;
+            const native = renderer?.render;
+            const cached = window.LightflowFrameProfiler?.peekViewportFrame?.(preview);
+            const counters = cached || (renderer?.autoReset && native?.frame > 0 && native.calls > 0 ? native : null);
+            if (!counters || !measured(counters.triangles) || !measured(counters.calls)) {
+                clear();
+                return;
+            }
+            const shader = window.ShaderEngine;
+            const batches = (shader?.renderBatches?.size || 0) + (shader?.dynamicInstanceBatches?.size || 0);
+            const terrain = project.format?.id === 'bedrock_structure' && project.mcstructure_optimized_preview
+                ? window.LightflowTerrainRender?.getOptimizedPreviewStats?.() : null;
+            // Generic Blockbench meshes do not expose a cached logical face count.
+            // Terrain's emitted faces are actual mesher output, not triangles / 2.
+            const faces = terrain && !terrain.pendingChunks && terrain.chunks > 0 ? terrain.emittedFaces : null;
+            if (!overlay) {
+                overlay = document.createElement('dl');
+                overlay.className = 'lightflow_viewport_statistics';
+                overlay.setAttribute('aria-label', tr('name'));
+                // A screen-only DOM layer, never painted into screenshot/export canvases.
+                rows = ['triangles', 'draw_calls', 'terrain_faces', 'scene_batches'].map(key => {
+                    const row = document.createElement('div');
+                    const title = document.createElement('dt'), value = document.createElement('dd');
+                    title.textContent = tr(key);
+                    row.append(title,value);
+                    overlay.append(row);
+                    return {row,value,shown:undefined,sample:undefined};
+                });
+            }
+            [counters.triangles,counters.calls,faces,batches > 0 ? batches : null].forEach((sample,i)=>{
+                const row=rows[i], shown=measured(sample);
+                if (row.shown!==shown) { row.row.hidden=!shown; row.shown=shown; }
+                if (shown && row.sample!==sample) { row.value.textContent=formatter.format(sample); row.sample=sample; }
+            });
+            if (overlay.parentNode!==preview.node) preview.node.append(overlay);
+        }
+        function sync(value) {
+            const enabled = value === true;
+            config.value = enabled;
+            field()?.setValue(enabled);
+            if (enabled && !frameListener) {
+                lastSample = -Infinity;
+                frameListener=Blockbench.on('render_frame',readFrame);
+            } else if (!enabled && frameListener) {
+                frameListener.delete();
+                frameListener=null;
+                clear();
+            }
+        }
+        function set(value) {
+            if (value === preference.value) return;
+            const profile = window.SettingsProfile?.all.find(profile => profile.isActive() && profile.settings[id] !== undefined);
+            if (profile) {
+                profile.settings[id] = value;
+                preference.onChange(value);
+                Settings.saveLocalStorages();
+            } else preference.set(value);
+        }
+        const previousOpen = dialog?.onOpen;
+        function attachForm() {
+            const form = dialog.form;
+            if (disposed || !form?.form_data) return;
+            form.form_config[id] = config;
+            if (!form.form_data[id]) {
+                // Support installing after the native dialog has already built a form.
+                const input = new FormElement.types.checkbox(id,config,form);
+                const bar = document.createElement('div');
+                bar.className = 'dialog_bar bar form_bar form_bar_' + id;
+                form.form_data[id] = input;
+                input.build(bar); input.setup();
+                form.node.append(bar);
+                form.updateLabelWidth();
+            }
+            if (boundForm!==form) {
+                formListener?.delete();
+                boundForm=form;
+                formListener=form.on('input', ({result,changed_keys})=>{
+                    if(changed_keys?.includes(id) && typeof result[id]==='boolean') set(result[id]);
+                });
+            }
+            form.form_data[id].setValue(preference.value === true);
+        }
+        function onOpen(...args) {
+            const result = previousOpen?.apply(this,args);
+            attachForm();
+            return result;
+        }
+        preference = new Setting(id, {
+            category, type:'toggle', value:false, name:tr('name'), description:tr('description'),
+            onChange(value) {
+                Settings.stored[id]={value:preference.master_value};
+                sync(value);
+            }
+        });
+        if (dialog?.form_config && FormElement.types.checkbox) {
+            dialog.form_config[id]=config;
+            dialog.onOpen=onOpen;
+            if (dialog.form) attachForm();
+        }
+        sync(preference.value);
+        const style = Blockbench.addCSS(`
+            .lightflow_viewport_statistics {
+                --lf-stats-inset:8px; position:absolute; top:8px; left:var(--lf-stats-inset); z-index:11;
+                display:grid; gap:1px; margin:0; padding:4px 7px; box-sizing:border-box;
+                max-width:calc(100% - var(--lf-stats-inset) - 8px); pointer-events:none; user-select:none;
+                border-radius:var(--lf-radius-control,8px); color:var(--color-text);
+                background:color-mix(in srgb,var(--color-ui) 88%,transparent);
+                font-size:11px; line-height:1.35; font-variant-numeric:tabular-nums;
+            }
+            .preview:has(> :is(.lightflow_world_tools,.bedrock_structure_viewport_tools.is-left):not([hidden])) > .lightflow_viewport_statistics { --lf-stats-inset:46px; }
+            .lightflow_viewport_statistics > div { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:baseline; gap:8px; }
+            .lightflow_viewport_statistics > div[hidden] { display:none; }
+            .lightflow_viewport_statistics :is(dt,dd) { margin:0; }
+            .lightflow_viewport_statistics dt { color:var(--color-subtle_text); overflow-wrap:anywhere; min-width:0; }
+            .lightflow_viewport_statistics dd { text-align:right; }
+            body.is_mobile .lightflow_viewport_statistics { top:36px; }
+        `);
+        return { delete() {
+            disposed=true;
+            sync(false);
+            formListener?.delete();
+            if (dialog?.onOpen === onOpen) dialog.onOpen=previousOpen;
+            if (dialog?.form_config?.[id] === config) delete dialog.form_config[id];
+            if (boundForm?.form_config?.[id] === config) delete boundForm.form_config[id];
+            if (boundForm?.form_data?.[id]?.options === config) {
+                boundForm.form_data[id].bar?.remove();
+                delete boundForm.form_data[id];
+                boundForm.updateLabelWidth();
+            }
+            style.delete();
+            // Settings.stored is read by a plugin reloaded in this same session.
+            Settings.stored[id]={value:preference.master_value};
+            if (Settings.structure[category]?.items[id] === preference) preference.delete();
+        }};
+    }
+
 
     function createLightflowViewportTools(workspace) {
         const rails = new Map();
         let railResize;
         const t = key => translateLightManager('light_manager.ui.' + key);
         const worldControls = () => Panels.global_renderer_properties?.form?.form_data;
+        const layouts = {};
+        for (const key of ['scene', 'world']) {
+            let value;
+            try { value = JSON.parse(lightManagerSafeGet('lightflow_viewport_rail_v1_' + key, '{}')); } catch (_) {}
+            layouts[key] = {value, revision: 0};
+        }
+        // Keep dedicated camera commands optional, but let animators explicitly
+        // add them via the same editor rather than changing their default rail.
+        const optionalCamera = ['camera_keyframe', 'camera_fly', 'camera_monitor'];
+        const availableRailActions = children => children.filter(item => !!item.dataset.lightflowAction);
+        const getRailLayout = (key, actions) => {
+            let value = layouts[key].value;
+            if (key === 'world' && Array.isArray(value?.items) && !value.terrainFeatureMigrated &&
+                !value.items.includes('terrain_place_feature')) {
+                value = {...value,items:[...value.items,'terrain_place_feature']};
+            }
+            if (key === 'scene' && !Array.isArray(value?.items)) {
+                value = {...value, hidden:[...(Array.isArray(value?.hidden) ? value.hidden : []),...optionalCamera]};
+            }
+            return normalizeLightflowViewportRailLayout(value, actions.map(item => item.dataset.lightflowAction));
+        };
+        const setRailLayout = (key, value) => {
+            if (key === 'world' && Array.isArray(value.items)) value = {...value,terrainFeatureMigrated:true};
+            layouts[key].value = value;
+            layouts[key].revision++;
+            lightManagerSafeSet('lightflow_viewport_rail_v1_' + key, JSON.stringify(value));
+            sync();
+        };
         const worldLabels = {
             world_shading: 'shader_architect.world.shading',
             world_ssao: 'shader_architect.world.ao',
@@ -14156,6 +15867,7 @@ function initializeLightManagerPlugin() {
                         button.type = 'button';
                         button.className = 'tool lightflow_viewport_tool';
                         button.dataset.lightflowAction = id;
+                        button.dataset.lightflowIcon = icon;
                         button.title = label;
                         button.setAttribute('aria-label', label);
                         if (menu) button.setAttribute('aria-haspopup', 'menu');
@@ -14247,6 +15959,7 @@ function initializeLightManagerPlugin() {
                         button.type = 'button';
                         button.className = 'tool lightflow_viewport_tool';
                         button.dataset.lightflowAction = id;
+                        button.dataset.lightflowIcon = icon;
                         const label = tl(key);
                         button.title = label;
                         button.setAttribute('aria-label', label);
@@ -14259,6 +15972,7 @@ function initializeLightManagerPlugin() {
                         button.append(tooltip);
                         button.addEventListener('click', event => {
                             if (id === 'cinematic_sequence') { window.LightflowCinematic?.openViewportSequenceMenu?.(event); sync(); return; }
+                            if (id === 'terrain_place_feature') { window.BedrockStructureStudio?.activateViewportFeature?.(); sync(); return; }
                             worldControls()?.[id]?.node?.click();
                             sync();
                         });
@@ -14293,25 +16007,45 @@ function initializeLightManagerPlugin() {
                     });
                     const sequenceDivider = divider.cloneNode(); worldNode.append(sequenceDivider);
                     addWorld('cinematic_sequence', 'theaters', 'light_manager.ui.cinematic_sequences');
+                    addWorld('terrain_place_feature', 'forest', 'Place Feature');
                     worldNode.addEventListener('pointerdown', event => event.stopPropagation());
                     worldNode.addEventListener('dblclick', event => event.stopPropagation());
                     worldNode.addEventListener('keydown', navigateRail);
                     preview.node.append(worldNode);
-                    rails.set(preview, { node, buttons, divider, worldNode, worldButtons, worldDivider, sequenceDivider, scrubbers, renderOrder: [...node.children] });
+                    const renderOrder = [...node.children], worldOrder = [...worldNode.children];
+                    const animationOrder = ['cinematic_frame', 'output', 'camera_view', 'camera_fly', 'camera_keyframe', 'camera_monitor'].map(id => buttons[id])
+                        .concat(scrubbers.filter(control => control.node.dataset.lightflowAction.startsWith('camera_')).map(control => control.node), [divider, buttons.focus]);
+                    const getSceneOrder = () => Project?.mode === 'animate'
+                        ? animationOrder.concat(renderOrder.filter(child => !animationOrder.includes(child))) : renderOrder;
+                    const getWorldOrder = () => worldOrder;
+                    const bindEditor = (key, railNode, getOrder) => {
+                        const getActions = () => availableRailActions(getOrder());
+                        return createLightflowViewportRailEditor({node:railNode, key, t, getActions,
+                            getLayout:() => getRailLayout(key, getActions()),
+                            setLayout:layout => setRailLayout(key, layout)});
+                    };
+                    const sceneEditor = bindEditor('scene', node, getSceneOrder);
+                    const worldEditor = bindEditor('world', worldNode, getWorldOrder);
+                    rails.set(preview, { node, buttons, divider, worldNode, worldButtons, worldDivider, sequenceDivider, scrubbers,
+                        getSceneOrder, getWorldOrder, sceneEditor, worldEditor, seen: {}, extras:{scene:new Map(),world:new Map()} });
                     railResize?.observe(preview.node);
                 }
-                const { node, buttons, divider, worldNode, worldButtons, worldDivider, sequenceDivider } = rails.get(preview);
-                rails.get(preview).scrubbers.forEach(scrubber => scrubber.sync());
-                if (node.dataset.lightflowMode !== Project?.mode) {
-                    node.dataset.lightflowMode = Project?.mode || '';
-                    const renderOrder = rails.get(preview).renderOrder.filter(child => child !== buttons.helpers);
-                    const animationOrder = ['cinematic_frame', 'output', 'camera_view', 'camera_fly', 'camera_keyframe', 'camera_monitor'].map(id => buttons[id]).concat(rails.get(preview).scrubbers.filter(control=>control.node.dataset.lightflowAction.startsWith('camera_')).map(control=>control.node),[divider, buttons.focus]);
-                    const order = animating ? animationOrder.concat(renderOrder.filter(child => !animationOrder.includes(child))) : renderOrder;
-                    order.forEach(child => node.append(child));
-                }
+                const { node, buttons, divider, worldNode, worldButtons, worldDivider, sequenceDivider, scrubbers,
+                    getSceneOrder, getWorldOrder, sceneEditor, worldEditor, seen, extras } = rails.get(preview);
+                const hiddenSceneShortcuts = getRailLayout('scene', availableRailActions(getSceneOrder())).hidden;
+                scrubbers.forEach(scrubber => scrubber.setToolbarHidden(hiddenSceneShortcuts.includes(scrubber.node.dataset.lightflowAction)));
                 const controls = worldControls();
                 worldNode.hidden = !window.Project;
                 worldDivider.hidden = false;
+                const feature = window.BarItems?.bedrock_structure_feature_brush;
+                const terrainFeature = worldButtons.terrain_place_feature;
+                terrainFeature.hidden = Project?.mode !== 'bedrock_structure' || !feature ||
+                    !window.BedrockStructureStudio?.activateViewportFeature;
+                terrainFeature.disabled = !!feature && !Condition(feature.condition);
+                if (feature) syncRailLabel(terrainFeature, tl(feature.name));
+                const selectingFeature = !!feature && Toolbox.selected === feature;
+                terrainFeature.classList.toggle('selected',selectingFeature);
+                terrainFeature.setAttribute('aria-pressed',String(selectingFeature));
                 worldButtons.cinematic_sequence.hidden = !animating || !window.LightflowCinematic?.openViewportSequenceMenu;
                 sequenceDivider.hidden = worldButtons.cinematic_sequence.hidden;
                 worldButtons.cinematic_sequence.disabled = !!window.LightflowCinematic?.activeJob;
@@ -14358,6 +16092,8 @@ function initializeLightManagerPlugin() {
                 buttons.helpers.setAttribute('aria-pressed', String(clean));
                 buttons.gizmos.classList.toggle('selected', contextual && Toolbox.selected?.id === (light ? 'light_manager_edit_tool' : type === 'lightflow_god_ray' ? 'lightflow_god_ray_gizmos' : type === 'lightflow_particle_effect' ? 'move_tool' : 'resize_tool'));
                 buttons.gizmos.setAttribute('aria-pressed', String(buttons.gizmos.classList.contains('selected')));
+                buttons.output.hidden = false;
+                buttons.helpers.hidden = false;
                 buttons.output.disabled = !window.BarItems?.studio_render_toggle_frame;
                 const frameVisible = !!window.BarItems?.studio_render_toggle_frame?.value && window.StudioRender?.frameOwner !== 'lightflow_cinematic';
                 buttons.output.classList.toggle('selected', frameVisible);
@@ -14366,10 +16102,12 @@ function initializeLightManagerPlugin() {
                 const recordingAction = window.BarItems?.lightflow_cinematic_record_frame;
                 const recordingFrame = window.StudioRender?.frameOwner === 'lightflow_cinematic';
                 const cameraState = cinematic?.getViewportCameraState?.(preview) || cinematic?.viewportCameraState;
+                syncRailLabel(buttons.camera_view, t(cameraState?.looking ? 'camera_leave' : 'camera_view'));
                 if(cameraState?.looking){buttons.focus.hidden=true;divider.hidden=true;}
                 node.classList.toggle('lightflow-camera-rail-compact',preview.node.clientHeight<360&&!!(cameraState?.selected||cameraState?.looking));
                 for (const id of ['camera_view', 'camera_keyframe', 'camera_fly', 'camera_monitor']) {
-                    buttons[id].hidden = id!=='camera_view' || !active || (!cameraState?.selected&&!cameraState?.looking);
+                    const hasCamera = !!(cameraState?.selected || cameraState?.looking);
+                    buttons[id].hidden = !active || !hasCamera || (id !== 'camera_view' && (!animating || !cinematic));
                     buttons[id].disabled = !!cinematic?.activeJob;
                 }
                 for (const [id, pressed] of [['camera_view', cameraState?.looking], ['camera_fly', cameraState?.flying], ['camera_monitor', cameraState?.monitorEnabled]]) {
@@ -14389,21 +16127,86 @@ function initializeLightManagerPlugin() {
                     const enabled = !!Panels.light_properties?.form?.form_data?.[field]?.value;
                     buttons[key].classList.toggle('selected', enabled); buttons[key].setAttribute('aria-pressed', String(enabled));
                 }
-                for (const railNode of [node, worldNode]) {
-                    const children=[...railNode.children];
-                    const hasAction=items=>items.some(item=>!item.hidden&&item.matches('button'));
-                    for(const separator of children.filter(item=>item.getAttribute('role')==='separator')) {
-                        const index=children.indexOf(separator);
-                        separator.hidden=separator.hidden||!hasAction(children.slice(0,index))||!hasAction(children.slice(index+1));
+                for (const [key, railNode, factoryOrder, editor] of [
+                    ['scene', node, getSceneOrder(), sceneEditor], ['world', worldNode, getWorldOrder(), worldEditor]
+                ]) {
+                    const actions = availableRailActions(factoryOrder);
+                    const layout = getRailLayout(key, actions);
+                    const map = extras[key];
+                    const found = (layout.items || []).filter(id => id.startsWith('@'))
+                        .map(id => window.BarItems?.[id.slice(1)]).filter(isLightflowRailNativeItem);
+                    const nativeChanged = found.length !== map.natives?.length ||
+                        found.some((item, i) => item !== map.natives[i]);
+                    const signature = (key === 'scene' ? Project?.mode : '') + ':' + layouts[key].revision;
+                    if (seen[key] !== signature || nativeChanged) {
+                        seen[key] = signature;
+                        map.natives = found;
+                        for (const [id, extra] of map) if (!layout.items?.includes(id)) {
+                            removeRailExtra(extra); map.delete(id);
+                        }
+                        if (layout.items) {
+                            const byId = new Map(actions.map(item => [item.dataset.lightflowAction, item]));
+                            for (const item of factoryOrder) if (!layout.items.includes(item.dataset.lightflowAction)) railNode.append(item);
+                            for (const id of layout.items) {
+                                const item = byId.get(id) || mountRailExtra(id, map);
+                                if (item) railNode.append(item);
+                            }
+                        } else if (layout.order) {
+                            const byId = new Map(actions.map(item => [item.dataset.lightflowAction, item]));
+                            factoryOrder.filter(item => !item.dataset.lightflowAction).forEach(item => railNode.append(item));
+                            layout.order.forEach(id => { if (byId.has(id)) railNode.append(byId.get(id)); });
+                        } else factoryOrder.forEach(item => railNode.append(item));
+                        railNode.append(editor.trigger);
                     }
-                    const viewIndex=children.indexOf(buttons.camera_view);
-                    if(viewIndex>=0)buttons.camera_view.classList.toggle('lightflow-no-leading-divider',!hasAction(children.slice(0,viewIndex)));
+                    for (const extra of map.values()) if (extra.item) {
+                        extra.node.hidden = window.BarItems?.[extra.item.id] !== extra.item || !Condition(extra.item.condition);
+                    }
+                    const hidden = new Set(layout.hidden);
+                    actions.forEach(item => { if (hidden.has(item.dataset.lightflowAction)) item.hidden = true; });
+                    const children = [...railNode.children];
+                    const hasAction = items => items.some(item => !item.hidden && !!item.dataset.lightflowAction);
+                    for (const separator of children.filter(item => item.getAttribute('role') === 'separator' && !item.dataset.lightflowRailSeparator)) {
+                        const index = children.indexOf(separator);
+                        separator.hidden = !!layout.order || separator.hidden ||
+                            !hasAction(children.slice(0,index)) || !hasAction(children.slice(index+1));
+                    }
+                    const viewIndex = children.indexOf(buttons.camera_view);
+                    if (viewIndex >= 0) buttons.camera_view.classList.toggle('lightflow-no-leading-divider',
+                        !!layout.order || !hasAction(children.slice(0,viewIndex)));
+                    if (layout.items?.some(id=>id.startsWith('#')) || railNode.classList.contains('lightflow-rail-columns')) {
+                        positionRailColumns(railNode, editor.trigger);
+                    }
+                    if (railNode.hidden) { editor.close(); editor.resetScroll(); }
+                    else if (!editor.trigger.hidden) {
+                        const controls = children.some(child => child !== editor.trigger && !child.hidden);
+                        railNode.classList.toggle('lightflow-rail-only-editor', !controls);
+                        // Size the visible rail to the actions before the editor, even
+                        // in a tall viewport where nothing would otherwise scroll.
+                        const rest = Math.max(12, editor.trigger.offsetTop);
+                        const height = rest + 'px';
+                        if (railNode.style.getPropertyValue('--lf-rail-rest-height') !== height) {
+                            railNode.style.setProperty('--lf-rail-rest-height', height);
+                        }
+                    }
                     railNode.classList.toggle('lightflow-rail-scroll', !railNode.hidden && railNode.scrollHeight > railNode.clientHeight + 1);
                 }
             }
-            Panels.global_renderer_properties?.node?.classList?.toggle('lightflow_world_has_rail', rendering && !!worldControls());
+            const panel = Panels.global_renderer_properties?.node;
+            const hasWorldControls = rendering && !!worldControls();
+            const omitted = (key, ids) => Array.isArray(layouts[key].value?.hidden) &&
+                ids.some(id => layouts[key].value.hidden.includes(id));
+            panel?.classList?.toggle('lightflow_world_has_rail', hasWorldControls);
+            panel?.classList?.toggle('lightflow_rail_show_values', omitted('scene', ['world_brightness', 'project_fov']));
+            panel?.classList?.toggle('lightflow_rail_show_appearance', omitted('world', ['world_shading', 'world_ssao']));
+            panel?.classList?.toggle('lightflow_rail_show_guides', omitted('world', ['world_ground']));
             for (const [preview, rail] of rails) {
-                if (!preview.node?.isConnected) { rail.scrubbers.forEach(scrubber => scrubber.delete()); rail.node.remove(); rail.worldNode.remove(); rails.delete(preview); }
+                if (!preview.node?.isConnected) {
+                    if (preview.node) railResize?.unobserve(preview.node);
+                    rail.sceneEditor.delete(); rail.worldEditor.delete();
+                    disposeRailExtras(rail.extras.scene); disposeRailExtras(rail.extras.world);
+                    rail.scrubbers.forEach(scrubber => scrubber.delete());
+                    rail.node.remove(); rail.worldNode.remove(); rails.delete(preview);
+                }
             }
         };
         const events = ['lightflow_block_snap_changed', 'lightflow_aim_target_changed', 'update_selection', 'select_tool', 'select_mode', 'select_project', 'unselect_project', 'close_project', 'update_interface', 'update_view', 'update_scene_shading', 'shader_architect_ambient_occlusion_changed', 'lightflow_world_controls_changed', 'lightflow_environment_changed', 'lightflow_left_section_changed', 'studio_render_frame_visibility', 'lightflow_cinematic_ui_changed', 'lightflow_cinematic_render_started', 'lightflow_cinematic_render_complete'];
@@ -14419,7 +16222,8 @@ function initializeLightManagerPlugin() {
         window.addEventListener('lightflow_gizmo_visibility_changed', sync);
         const style = Blockbench.addCSS(`
             .lightflow_viewport_tools { position: absolute; top: 46px; right: 8px; z-index: 12; display: flex; flex-direction: column; gap: 2px; padding: 0px; border: 1px solid var(--color-border); border-radius: 8px; background: var(--color-checkerboard); max-height: calc(100% - 130px); }
-            .lightflow_viewport_tools {container-type:normal;overflow-y:auto;scrollbar-width:none;overscroll-behavior:contain;}
+            .lightflow_viewport_tools {container-type:normal;overflow-y:auto;scrollbar-width:none;overscroll-behavior:contain;max-height:min(calc(100% - 130px), var(--lf-rail-rest-height, 9999px)); }
+            .lightflow-rail-only-editor::before { content:''; display:block; min-height:12px; flex:none; }
             .lightflow_viewport_tools::-webkit-scrollbar {display:none;}
             .lightflow_viewport_tools .lightflow_viewport_tool {flex-shrink:0;}
             .lightflow_viewport_tools.lightflow-camera-rail-compact {display:grid;grid-template-columns:repeat(2,30px);align-content:start;}
@@ -14428,7 +16232,7 @@ function initializeLightManagerPlugin() {
             .lightflow-camera-rail-compact>.lightflow_viewport_tool[data-lightflow-action="camera_view"]::before {display:none;}
             .lightflow_viewport_tool.lightflow-no-leading-divider {margin-top:0;}
             .lightflow_viewport_tool.lightflow-no-leading-divider::before {display:none;}
-            .lightflow_viewport_tools[hidden], .lightflow_viewport_tools > [hidden] { display: none !important; }
+            .lightflow_viewport_tools[hidden], .lightflow_viewport_tools > :is([hidden],[data-lf-rail-user-hidden]) { display: none !important; }
             .lightflow_viewport_tool { position: relative; display: grid; place-items: center; width: 30px !important; min-width: 30px !important; height: 30px; min-height: 30px; padding: 0; margin: 0; border: 0; border-radius: 8px; background: transparent; color: var(--color-text); }
             .lightflow_viewport_tool > .material-icons { font-size: 20px; }
             .lightflow_viewport_tool > .light_manager_custom_icon_svg { width: 20px !important; height: 20px !important; min-width: 20px !important; min-height: 20px !important; }
@@ -14450,10 +16254,26 @@ function initializeLightManagerPlugin() {
             .lightflow_viewport_scrubber:hover::before, .lightflow_viewport_scrubber:focus-visible::before, .lightflow_viewport_scrubber.scrubbing::before { background:linear-gradient(to top,color-mix(in srgb,var(--color-accent_text) 20%,transparent) 0 var(--lightflow-scrub-fill,0%),transparent var(--lightflow-scrub-fill,0%) 100%); opacity:1; }
             .lightflow_scrubber_hud { position:absolute; z-index:18; pointer-events:none; white-space:nowrap; padding:5px 9px; border:1px solid var(--color-border); border-radius:8px; color:var(--color-text); background:var(--color-ui); font-size:13px; }
             .lightflow_scrubber_hud[hidden] { display:none; }
-            #panel_global_renderer_properties.lightflow_world_has_rail .world_values_row { display:none!important; }
-            #panel_global_renderer_properties.lightflow_world_has_rail .world_appearance_row,
-            #panel_global_renderer_properties.lightflow_world_has_rail .world_guides_row { display: none !important; }
-            .lightflow_viewport_tools_divider { height: 1px; margin: 3px 2px; background: var(--color-grid); }
+            #panel_global_renderer_properties.lightflow_world_has_rail:not(.lightflow_rail_show_values) .world_values_row { display:none!important; }
+            #panel_global_renderer_properties.lightflow_world_has_rail:not(.lightflow_rail_show_appearance) .world_appearance_row,
+            #panel_global_renderer_properties.lightflow_world_has_rail:not(.lightflow_rail_show_guides) .world_guides_row { display: none !important; }
+            .lightflow_viewport_tools_divider { height: 1px; flex-shrink: 0; margin: 3px 2px; background: var(--color-grid); }
+            .lightflow_viewport_tool.lightflow_rail_customize { color: var(--color-subtle_text); }
+            .lightflow_viewport_tool.lightflow_rail_customize > .material-icons { font-size: 17px; }
+            .lightflow_viewport_tool.lightflow_rail_customize[aria-expanded="true"] { background: var(--color-selected); color: var(--color-accent); }
+            .lightflow-camera-rail-compact > .lightflow_rail_customize { grid-column: 1; }
+            /* The native editor gives its glyphs 22px; Lightflow assets size in em. */
+            .lightflow_native_rail_dialog #bar_items_current .light_manager_custom_icon,
+            .lightflow_native_rail_dialog #bar_item_list .light_manager_custom_icon {
+                font-size: 22px;
+                vertical-align: middle;
+            }
+            .lightflow_viewport_tools > .lightflow_rail_native_slot { display:flex; align-items:center; justify-content:center; min-height:30px; min-width:30px; }
+            .lightflow_rail_native_slot > .tool { margin:0; }
+            .lightflow_rail_extra_separator { height:1px; min-width:18px; margin:2px 6px; background:var(--color-border); flex:none; }
+            .lightflow_rail_extra_separator.space { height:10px; margin:0; background:none; }
+            .lightflow_viewport_tools.lightflow-rail-columns { display:grid; grid-auto-columns:max-content; grid-auto-rows:max-content; align-content:start; max-width:calc(100% - 32px); overflow-x:auto; }
+            .lightflow_viewport_tools.lightflow-rail-columns > * { grid-row:var(--lf-rail-row); grid-column:var(--lf-rail-col); }
             @media (max-height: 600px) { .lightflow_viewport_tools { top: 40px; gap: 0; } .lightflow_viewport_tool { height: 26px; min-height: 26px; } }
         `);
         sync();
@@ -14463,8 +16283,14 @@ function initializeLightManagerPlugin() {
                 if (pendingSync !== null) cancelAnimationFrame(pendingSync);
                 railResize?.disconnect();
                 window.removeEventListener('lightflow_gizmo_visibility_changed', sync);
-                rails.forEach(rail => { rail.scrubbers.forEach(scrubber => scrubber.delete()); rail.node.remove(); rail.worldNode.remove(); });
-                Panels.global_renderer_properties?.node?.classList?.remove('lightflow_world_has_rail');
+                rails.forEach(rail => {
+                    rail.sceneEditor.delete(); rail.worldEditor.delete();
+                    disposeRailExtras(rail.extras.scene); disposeRailExtras(rail.extras.world);
+                    rail.scrubbers.forEach(scrubber => scrubber.delete());
+                    rail.node.remove(); rail.worldNode.remove();
+                });
+                Panels.global_renderer_properties?.node?.classList?.remove('lightflow_world_has_rail',
+                    'lightflow_rail_show_values', 'lightflow_rail_show_appearance', 'lightflow_rail_show_guides');
                 rails.clear();
                 findAction.delete();
                 nativeTools.forEach(tool => tool.delete());
@@ -14485,7 +16311,7 @@ function initializeLightManagerPlugin() {
         const tick = time => { frame = null; if (disposed) return; if (time - lastTick >= 80) { lastTick = time; update(time); } else frame = requestAnimationFrame(tick); };
         const update = time => {
             frame = null; if (disposed) return;
-            const state = api()?.state(), active = !!window.Project && !!Modes?.render && !!state;
+            const state = api()?.state(), active = !!window.Project && !!(Modes?.edit || Modes?.render) && !!state;
             for (const preview of window.Preview?.all || []) {
                 if (!preview.node?.isConnected || !preview.node.querySelector('.preview_menu')) continue;
                 if (!players.has(preview)) {
@@ -14532,7 +16358,7 @@ function initializeLightManagerPlugin() {
         const listeners = ['update_selection', 'select_mode', 'select_project', 'update_view', 'undo', 'redo', 'finished_edit'].map(event => Blockbench.on(event, schedule));
         window.addEventListener('lightflow_particle_transport_changed', schedule);
         const style = Blockbench.addCSS(`
-            .lightflow_particle_player { position:absolute; left:12px; bottom:12px; z-index:12; display:flex; align-items:center; gap:4px; width:min(400px,calc(100% - 24px)); padding:0px 0px; box-sizing:border-box; border:1px solid var(--color-border); border-radius:8px; background:var(--color-ui); color:var(--color-text); box-shadow:0 2px 6px #0003; transition:width .15s ease; min-height: 30px; padding-right: 8px; }
+            .lightflow_particle_player { position:absolute; left:12px; bottom:12px; z-index:12; display:flex; align-items:center; gap:4px; width:min(400px,calc(100% - 24px)); padding:0px 0px; box-sizing:border-box; border:1px solid var(--color-border); border-radius:8px; background:var(--color-ui); color:var(--color-text); transition:width .15s ease; min-height: 30px; padding-right: 8px; }
             .lightflow_particle_player[hidden] { display:none !important; }
             .lightflow_particle_player button { display:grid; place-items:center; width:30px; height:30px; min-width:30px; padding:0; margin:0; border:0; border-radius:8px; background:transparent; color:var(--color-text); }
             .lightflow_particle_player button > .icon { display:flex; align-items:center; justify-content:center; width:20px; height:20px; margin:0; font-size:20px; line-height:1; }
@@ -14667,14 +16493,38 @@ function initializeLightManagerPlugin() {
         const style = Blockbench.addCSS(`
             .lightflow-workspace-enabled #left_bar :is(#panel_lightflow_environment_panel, #panel_material_properties, #panel_lightflow_scene_composer_panel).attached { min-height: 0 !important; }
             .lightflow-workspace-enabled #left_bar .panel_tab_bar:has(> .lightflow-left-navigation) { align-items: stretch; padding: 0; gap: 0; height: 32px !important; min-height: 32px; flex-shrink: 0; }
-            .lightflow-workspace-enabled #left_bar .lightflow-left-navigation { display: flex; flex-wrap: nowrap; gap: 0; flex: 1 1 0; min-width: 0; height: 32px !important; overflow: hidden; }
-            .lightflow-workspace-enabled #left_bar .lightflow-left-navigation > .panel_handle { display:flex; align-items:center; justify-content:center; flex:0 0 32px; gap:4px; min-width:0; height:32px; padding:0 5px; border-radius:0; overflow:hidden; }
-            .lightflow-workspace-enabled #left_bar .lightflow-left-navigation > .panel_handle.selected { flex:1 1 0; justify-content:flex-start; }
-            .lightflow-workspace-enabled #left_bar .lightflow-left-navigation > .panel_handle:not(.selected) > :is(span,.panel_menu_button) { display:none; }
-            .lightflow-workspace-enabled #left_bar .lightflow-left-navigation > .panel_handle > span { min-width: 0; flex: 1 1 auto; white-space: nowrap; }
+            .lightflow-workspace-enabled #left_bar .lightflow-left-navigation { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 0; flex: 1 1 0; min-width: 0; height: 32px !important; overflow: hidden; }
+            .lightflow-workspace-enabled #left_bar .lightflow-left-navigation > .panel_handle { position:relative; box-sizing:border-box; display:flex; align-items:center; justify-content:center; flex:1 1 0; gap:4px; min-width:0; height:32px; padding:0 5px; border-radius:0; overflow:hidden; }
+            .lightflow-workspace-enabled #left_bar .lightflow-left-navigation > .panel_handle:not(.selected) > .panel_menu_button { display:none; }
+            .lightflow-workspace-enabled #left_bar .lightflow-left-navigation > .panel_handle > span {
+                display:block; min-width:0; max-width:100%; flex:0 1 auto; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+                font-size:13px; text-transform:none;
+            }
+            @container (min-width: 425px) {
+                .lightflow-workspace-enabled #left_bar .lightflow-left-navigation > .panel_handle.selected { padding-inline:18px; }
+            }
+            @container (max-width: 424px) {
+                .lightflow-workspace-enabled #left_bar .panel_tab_bar:has(> .lightflow-left-navigation) { position:relative; }
+                .lightflow-workspace-enabled #left_bar .lightflow-left-navigation {
+                    position:static; display:flex; flex-wrap:nowrap; overflow:visible;
+                }
+                .lightflow-workspace-enabled #left_bar .lightflow-left-navigation:has(> .panel_handle.selected > .panel_menu_button) {
+                    margin-inline-end:18px;
+                }
+                .lightflow-workspace-enabled #left_bar .lightflow-left-navigation > .panel_handle {
+                    position:static; flex:1 1 auto; flex-direction:row; gap:2px !important; padding-inline:2px;
+                }
+                .lightflow-workspace-enabled #left_bar .lightflow-left-navigation > .panel_handle > span { font-size:12px; line-height:16px; }
+                .lightflow-workspace-enabled #left_bar .lightflow-left-navigation .lightflow-left-tab-icon {
+                    font-size:14px; width:14px; flex-basis:14px;
+                }
+                .lightflow-workspace-enabled #left_bar .lightflow-left-navigation .panel_menu_button {
+                    inset-inline-end:19px; inset-block-start:50%; transform:translateY(-50%);
+                }
+            }
             .lightflow-workspace-enabled #left_bar .lightflow-left-navigation > .panel_handle:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
             #left_bar .lightflow-left-navigation .lightflow-left-tab-icon { font-size: 17px; width: 18px; flex: 0 0 18px; text-align: center; }
-            #left_bar .lightflow-left-navigation .panel_menu_button { width: 16px; min-width: 16px; flex: 0 0 16px; margin: 0; }
+            #left_bar .lightflow-left-navigation .panel_menu_button { position:absolute; inset-inline-end:2px; width:16px; min-width:16px; margin:0; }
             #left_bar .lightflow-left-navigation .panel_menu_button > .material-icons { font-size: 16px; }
             #left_bar .panel_tab_bar:has(> .lightflow-left-navigation) > .panel_folding_button { align-self: center; width: 18px; min-width: 18px; }
             #left_bar .panel_container[panel_id="lightflow_environment_panel"] { container-type: inline-size; }
@@ -14698,20 +16548,22 @@ function initializeLightManagerPlugin() {
             #left_bar :is(#panel_lightflow_environment_panel, #panel_material_properties, #panel_lightflow_scene_composer_panel) .full_width_dialog_bar > .tool.widget > span:first-child { text-align: left; }
             #left_bar .form_row_group > :is(.form_bar__environment_preset_identity, .form_bar__sa_properties_info_label_) { flex: 1 1 0 !important; min-width: 0; }
             #left_bar #panel_lightflow_environment_panel .form_bar__environment_region { display: none !important; }
-            #left_bar :is(#panel_lightflow_environment_panel, #panel_material_properties, #panel_lightflow_scene_composer_panel) .light_manager_panel_search_bar { position: sticky; top: 0; z-index: 4; background: var(--color-ui) !important; padding-top: 6px !important; padding-bottom: 6px !important; }
+            #left_bar :is(#panel_lightflow_environment_panel, #panel_material_properties, #panel_lightflow_scene_composer_panel) :is(.lf-advanced-search,.light_manager_panel_search_bar:not(.lf-advanced-search > .light_manager_panel_search_bar)) { position: sticky; top: 0; z-index: 4; background: transparent !important; padding-top: 6px !important; padding-bottom: 6px !important; }
+            #left_bar :is(#panel_lightflow_environment_panel, #panel_material_properties, #panel_lightflow_scene_composer_panel) .lf-advanced-search > .light_manager_panel_search_bar {position:static;z-index:auto;padding:0!important;}
+            #left_bar :is(#panel_lightflow_environment_panel, #panel_material_properties, #panel_lightflow_scene_composer_panel) .lf-advanced-search::before {inset-block-start:0;}
             @container (max-width: 320px) {
-                #left_bar .light_manager_panel_search:not(.light_manager_panel_search_icon_toolbar):not(.light_manager_panel_search_compact) {
+                #left_bar .light_manager_panel_search:not(.lf-edit-inspector-host *):not(.light_manager_panel_search_icon_toolbar):not(.light_manager_panel_search_compact) {
                     grid-template-columns: minmax(0, 1fr) var(--lf-search-size);
                 }
-                #left_bar .light_manager_panel_search:not(.light_manager_panel_search_icon_toolbar):not(.light_manager_panel_search_compact) > .light_manager_panel_search_input {
+                #left_bar .light_manager_panel_search:not(.lf-edit-inspector-host *):not(.light_manager_panel_search_icon_toolbar):not(.light_manager_panel_search_compact) > .light_manager_panel_search_input {
                     grid-column: 1 / -1;
                 }
-                #left_bar .light_manager_panel_search:not(.light_manager_panel_search_icon_toolbar):not(.light_manager_panel_search_compact) > .light_manager_panel_search_active {
+                #left_bar .light_manager_panel_search:not(.lf-edit-inspector-host *):not(.light_manager_panel_search_icon_toolbar):not(.light_manager_panel_search_compact) > .light_manager_panel_search_active {
                     grid-column: 1;
                     grid-row: 2;
                     width: 100% !important;
                 }
-                #left_bar .light_manager_panel_search:not(.light_manager_panel_search_icon_toolbar):not(.light_manager_panel_search_compact) > .light_manager_panel_search_collapse {
+                #left_bar .light_manager_panel_search:not(.lf-edit-inspector-host *):not(.light_manager_panel_search_icon_toolbar):not(.light_manager_panel_search_compact) > .light_manager_panel_search_collapse {
                     grid-column: 2;
                     grid-row: 2;
                 }
@@ -15056,7 +16908,7 @@ function initializeLightManagerPlugin() {
             #right_bar.lightflow-right-workspace .lightflow-outliner-filters button > span { min-width: 0; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
             #right_bar.lightflow-right-workspace .lightflow-outliner-filters button.selected { background: var(--color-selected); color: var(--color-text); }
             #right_bar.lightflow-right-workspace .lightflow-outliner-filters button:hover { background: var(--color-button); color: var(--color-text); }
-            #right_bar.lightflow-right-workspace .lightflow-right-inspector .light_manager_panel_search_bar { position: sticky; top: 0; z-index: 4; /*background: var(--color-ui) !important;*/ padding: 4px !important; }
+            #right_bar.lightflow-right-workspace .lightflow-right-inspector .light_manager_panel_search_bar { position: sticky; top: 0; z-index: 4; padding: 4px !important; }
             #right_bar.lightflow-right-workspace .lightflow-right-inspector .name_space_left { white-space: normal; line-height: 1.3; }
             #right_bar.lightflow-right-workspace .lightflow-right-inspector .light_manager_form_variant_group .custom_checkbox { min-height: 32px; height: auto !important; }
             #right_bar.lightflow-right-workspace .lightflow-right-inspector .light_manager_form_variant_group .custom_checkbox > span > span:first-of-type { white-space: normal !important; text-align: left; }
@@ -15075,7 +16927,7 @@ function initializeLightManagerPlugin() {
             :is(#left_bar :is(#panel_lightflow_environment_panel, #panel_material_properties, #panel_lightflow_scene_composer_panel), #right_bar.lightflow-right-workspace .lightflow-right-inspector, .lf-ui-lab) .dialog_bar[form_type="enum_select"] > .light_manager_enum_reset { grid-column: 2; width: 30px; height: 30px; display: flex; align-items: center; justify-content: center; }
             #right_bar.lightflow-right-workspace .lightflow-right-inspector .light_manager_form_variant_panel_tabs { position: static !important; }
             #right_bar.lightflow-right-workspace :is(#panel_lightflow_atmosphere_properties,#panel_lightflow_god_ray_properties) .light_manager_form_variant_panel_tabs,
-            #right_bar.lightflow-right-workspace .lf-particle-tabs-row { position: sticky !important; top: 0; z-index: 5; background: var(--color-ui) !important; box-shadow: 0 4px 0 var(--color-ui); }
+            #right_bar.lightflow-right-workspace .lf-particle-tabs-row { position: sticky !important; top: 0; z-index: 5; background: var(--color-ui) !important; box-shadow: none; }
             #right_bar.lightflow-right-workspace :is(#panel_lightflow_atmosphere_properties,#panel_lightflow_god_ray_properties,#panel_lightflow_particle_properties) .light_manager_panel_search_bar { top: 36px !important; z-index: 4; }
             #right_bar.lightflow-right-workspace .lightflow_volume_overview_row > .form_bar_summary { min-width: 0 !important; }
             #right_bar.lightflow-right-workspace .lightflow_volume_overview_row .bar_display_main { flex: 1 1 0 !important; min-width: 0; }
@@ -15148,15 +17000,8 @@ function initializeLightManagerPlugin() {
             left: Number.isFinite(Number(storedWidths.left)) ? Number(storedWidths.left) : preferredWidths.left,
             right: Number.isFinite(Number(storedWidths.right)) ? Number(storedWidths.right) : preferredWidths.right
         };
-        // Older Lightflow builds also wrote Render widths into Interface.data.
-        // That is the fallback for a mode which has not been opened yet, so a
-        // fresh Edit tab could inherit Render's compact columns after reset.
-        if (Interface?.data && Interface?.default_data) {
-            if (Interface.data.left_bar_width === sidebarWidths.left && Interface.data.right_bar_width === sidebarWidths.right) {
-                Interface.data.left_bar_width = Interface.default_data.left_bar_width;
-                Interface.data.right_bar_width = Interface.default_data.right_bar_width;
-            }
-        }
+        // Never infer ownership of the user's native widths by comparing numbers.
+        // Workspace resizing only writes the explicit Render mode data.
         // Withdrawn from the artist workspace. Ignore saved opt-ins as well as
         // legacy external calls; no rail, action or form setting is exposed.
         let wideCanvas = false;
@@ -15388,21 +17233,55 @@ function initializeLightManagerPlugin() {
             cleanSnapshot = null;
         };
         const modeId = () => window.Interface?.getUIMode?.() || window.Project?.mode || 'edit';
-        const editInspectorIds = ['light_properties', 'studio_render_text_properties'];
+        // Non-UV selections borrow the native UV region in the standard Edit layout.
+        const editInspectorTargets = new Map([
+            ['light', {id: 'light_properties'}],
+            ['art_key', {id: 'light_properties'}],
+            ['lightflow_scene_instance', {id: 'lightflow_scene_links_inspector', single: true}],
+            ['lightflow_pose_group', {id: 'lightflow_scene_links_inspector', single: true}],
+            ['lightflow_scene_text', {id: 'studio_render_text_properties'}],
+            ['lightflow_volume', {id: 'lightflow_atmosphere_properties'}],
+            ['lightflow_god_ray', {id: 'lightflow_god_ray_properties'}],
+            ['lightflow_particle_effect', {id: 'lightflow_particle_properties', single: true}],
+            ['lightflow_camera', {id: 'lightflow_cinematic_camera', single: true}]
+        ]);
+        const editInspectorIds = new Set(Array.from(editInspectorTargets.values(), target => target.id));
         const editInspectorPosition = {slot: 'left_bar', attached_to: 'uv', attached_index: 1, sidebar_index: 1};
         let editInspectorContext;
-        const editInspectorPanelId = () => {
-            if (modeId() !== 'edit' || !window.Project || window.Group?.selected?.length) return '';
+        const canDockEditInspector = () => {
             const uv = window.Panels?.uv;
             // Preserve a customized/detached UV workspace rather than stealing another panel's slot.
-            if (uv?.slot !== 'left_bar' || uv.attached_to || uv.getAttachedPanels().some(panel => !editInspectorIds.includes(panel.id))
-                || !Condition(uv.condition)) return '';
+            return uv?.slot === 'left_bar' && !uv.attached_to
+                && uv.getAttachedPanels().every(panel => editInspectorIds.has(panel.id)) && Condition(uv.condition);
+        };
+        const requestedEditInspectorId = () => {
+            if (modeId() !== 'edit' || !window.Project || window.Group?.selected?.length) return '';
             const selected = window.Outliner?.selected || [];
-            if (!selected.length) return '';
-            if (selected.every(element => element.type === 'lightflow_scene_text')) return 'studio_render_text_properties';
-            if (selected.every(element => element.type === 'light' || element.type === 'art_key')
-                && selected.every(element => element.type === selected[0].type)) return 'light_properties';
-            return '';
+            const type = selected[0]?.type;
+            const target = editInspectorTargets.get(type);
+            if (!target || (target.single && selected.length !== 1) || !selected.every(element => element.type === type)) return '';
+            return target.id;
+        };
+        const editInspectorPanelId = () => canDockEditInspector() ? requestedEditInspectorId() : '';
+        const editLayoutKey = 'lightflow_workspace_edit_previous_v1';
+        const editLayoutHintKey = 'lightflow_workspace_edit_hint_v1';
+        let layoutHint, shownEditLayoutHint = !!read(editLayoutHintKey, false), applyingEditLayout = false;
+        const editLayoutCandidate = () => {
+            const uv = window.Panels?.uv;
+            if (Blockbench.isMobile || modeId() !== 'edit' || !window.Project || !uv || !Condition(uv.condition)) return null;
+            // Never move another plugin's tabs just to make room for ours.
+            if (uv.getAttachedPanels().some(panel => !editInspectorIds.has(panel.id))) return null;
+            return uv.slot !== 'left_bar' || uv.attached_to || uv.folded ? uv : null;
+        };
+        const offerEditLayout = id => {
+            if (!id || !registered.has(id) || shownEditLayoutHint || !editLayoutCandidate()) return;
+            if (typeof Blockbench.showToastNotification !== 'function') return;
+            shownEditLayoutHint = true;
+            localStorage.setItem(editLayoutHintKey, 'true');
+            layoutHint = Blockbench.showToastNotification({
+                icon: 'dashboard', text: translateLightManager('light_manager.ui.layout_edit_suggest'), expire: 10000,
+                click: () => api.applyRecommendedEditLayout() || true
+            });
         };
         const clearEditInspector = () => {
             if (!editInspectorContext) return;
@@ -15411,13 +17290,30 @@ function initializeLightManagerPlugin() {
             uv.container.classList.remove('lf-edit-inspector-host');
             textures?.classList.remove('lf-edit-inspector-covered');
             if (uv.open_attached_panel === panel) uv.selectTab(uv);
+            // Panel.update measures UV before mounting its tab content again.
+            if (uv.open_attached_panel === uv && Condition(uv.condition)) uv.onResize?.();
         };
         const syncEditInspector = () => {
+            if (applyingEditLayout) return;
+            const requestedId = requestedEditInspectorId();
+            offerEditLayout(requestedId);
             const id = editInspectorPanelId();
             const panel = registered.get(id);
             const uv = window.Panels?.uv;
             if (!panel || panel.getHostPanel?.() !== uv || !Condition(panel.condition)) {
                 clearEditInspector();
+                // Blockbench persists open_tab, but our ownership context is recreated
+                // on launch. A saved inspector can still own the slot while its
+                // condition is false, leaving only the UV header visible.
+                if (modeId() === 'edit' && window.Project && canDockEditInspector()) {
+                    const staleTab = editInspectorIds.has(uv.open_attached_panel?.id);
+                    if (staleTab) uv.selectTab(uv);
+                    // Native Panel.update calls onResize before mounting the active
+                    // tab. Only repair a mounted UV body, never a folded/custom tab.
+                    if (uv.open_attached_panel === uv && !uv.folded
+                        && uv.node.parentElement === uv.container && uv.isVisible()
+                        && (staleTab || window.UVEditor?.vue?.hidden)) uv.onResize?.();
+                }
                 return;
             }
             if (!editInspectorContext || editInspectorContext.uv !== uv) {
@@ -15434,7 +17330,7 @@ function initializeLightManagerPlugin() {
             uv.selectTab(panel);
         };
         const layoutFor = (id, mode) => {
-            if (mode === 'edit' && editInspectorIds.includes(id)) return editInspectorPosition;
+            if (mode === 'edit' && editInspectorIds.has(id)) return editInspectorPosition;
             const right = { slot: 'right_bar', height: 360, fixed_height: false, folded: false, sidebar_index: 1 };
             const left = { slot: 'left_bar', height: 520, fixed_height: false, folded: false, sidebar_index: 1 };
             if (id === 'global_renderer_properties') return { ...left, height: 100, attached_to: '', sidebar_index: 0 };
@@ -15562,7 +17458,7 @@ function initializeLightManagerPlugin() {
                     }
                 }
                 appliedDefaults.set(panel, applied);
-                if (modeId() === 'edit' && editInspectorIds.includes(id)
+                if (modeId() === 'edit' && editInspectorIds.has(id) && canDockEditInspector()
                     && (panel.slot !== 'left_bar' || panel.attached_to !== 'uv')) panel.customizePosition?.(editInspectorPosition);
                 panel.updateSlot?.();
             }
@@ -15615,6 +17511,7 @@ function initializeLightManagerPlugin() {
                 localStorage.setItem(helperKey, JSON.stringify(value));
                 notifyHelpers();
             },
+            canDockEditInspector,
             isEditInspector(id) { return editInspectorPanelId() === id; },
             refreshEditInspector: syncEditInspector,
             register(panel) {
@@ -15654,6 +17551,56 @@ function initializeLightManagerPlugin() {
                     // Selection APIs reveal a drawer; only an explicit rail click toggles it.
                     if (button && activeWideDrawer?.panel !== panel) openWideDrawer(panel, 'left', button);
                 }
+            },
+            applyRecommendedEditLayout() {
+                const uv = editLayoutCandidate();
+                if (!uv || applyingEditLayout) return false;
+                layoutHint?.delete?.();
+                layoutHint = null;
+                clearEditInspector();
+                const previous = read(editLayoutKey, null) || {};
+                const snapshot = panel => ({
+                    ...panel.position_data,
+                    open_tab: panel.position_data.open_tab ?? null,
+                    attached_index: panel.position_data.attached_index ?? null
+                });
+                previous.uv ||= snapshot(uv);
+                const previousHost = uv.getHostPanel?.();
+                if (previousHost && !previous[previousHost.id]) previous[previousHost.id] = snapshot(previousHost);
+                const inspectors = [...registered.values()].filter(panel => editInspectorIds.has(panel.id) && panel.getHostPanel?.() !== uv);
+                for (const panel of inspectors) previous[panel.id] ||= snapshot(panel);
+                localStorage.setItem(editLayoutKey, JSON.stringify(previous));
+                applyingEditLayout = true;
+                try {
+                    uv.customizePosition({slot: 'left_bar', attached_to: '', folded: false});
+                    uv.updateSlot();
+                    previousHost?.update?.();
+                    for (const panel of inspectors) {
+                        panel.customizePosition(editInspectorPosition);
+                        panel.updateSlot();
+                    }
+                    window.updateInterfacePanels?.();
+                } finally {
+                    applyingEditLayout = false;
+                }
+                syncEditInspector();
+                return true;
+            },
+            restorePreviousEditLayout() {
+                const previous = read(editLayoutKey, null);
+                if (modeId() !== 'edit' || !previous?.uv || applyingEditLayout) return false;
+                clearEditInspector();
+                applyingEditLayout = true;
+                try {
+                    for (const [id, position] of Object.entries(previous)) Panels[id]?.customizePosition?.(position);
+                    for (const id of Object.keys(previous)) Panels[id]?.updateSlot?.();
+                    localStorage.removeItem(editLayoutKey);
+                    window.updateInterfacePanels?.();
+                } finally {
+                    applyingEditLayout = false;
+                }
+                syncEditInspector();
+                return true;
             },
             applyLayout() {
                 const mode = modeId();
@@ -15696,8 +17643,13 @@ function initializeLightManagerPlugin() {
             installScene() {
                 const t = key => translateLightManager('light_manager.ui.' + key);
                 const settings = new Action('lightflow_workspace_settings', {
-                    name: t('layout'), icon: 'dashboard', condition: { project: true, modes: ['render'] },
-                    children: () => [
+                    name: t('layout'), icon: 'dashboard', condition: { project: true, modes: ['edit', 'render'] },
+                    children: () => modeId() === 'edit' ? [
+                        { id: 'lightflow_edit_layout_apply', name: t('layout_edit_recommended'), icon: 'dashboard',
+                            condition: () => !!editLayoutCandidate(), click: () => api.applyRecommendedEditLayout() },
+                        { id: 'lightflow_edit_layout_restore', name: t('layout_edit_previous'), icon: 'restore',
+                            condition: () => !!read(editLayoutKey, null)?.uv, click: () => api.restorePreviousEditLayout() }
+                    ] : [
                         { name: t('helpers'), icon: 'visibility', children: ['contextual', 'all', 'clean'].map(policy => ({
                             id: 'lightflow_helpers_' + policy, name: t('helpers_' + policy),
                             icon: helperPolicy === policy ? 'radio_button_checked' : 'radio_button_unchecked',
@@ -15711,7 +17663,7 @@ function initializeLightManagerPlugin() {
                 MenuBar.addAction(settings, 'view');
                 listeners.push(settings);
                 // Reconnect surviving dependent panels when Light Manager reloads.
-                for (const id of ['global_renderer_properties', ...leftPanelOrder, 'light_properties', 'lightflow_atmosphere_properties', 'lightflow_god_ray_properties', 'lightflow_particle_properties', 'lightflow_scene_links_inspector', 'studio_render_text_properties']) {
+                for (const id of ['global_renderer_properties', ...leftPanelOrder, 'light_properties', 'lightflow_atmosphere_properties', 'lightflow_god_ray_properties', 'lightflow_particle_properties', 'lightflow_scene_links_inspector', 'studio_render_text_properties', 'lightflow_cinematic_camera']) {
                     if (Panels[id]) api.register(Panels[id]);
                 }
                 listeners.push(createLightflowLeftSidebar(api));
@@ -15723,6 +17675,8 @@ function initializeLightManagerPlugin() {
             },
             delete() {
                 clearEditInspector();
+                layoutHint?.delete?.();
+                layoutHint = null;
                 restoreCleanHelpers();
                 closeWideDrawer();
                 if (ownedOutlinerFold !== null) {
@@ -15758,7 +17712,7 @@ function initializeLightManagerPlugin() {
                 overflow: auto;
                 overscroll-behavior: contain;
             }
-            .lf-edit-inspector-host #panel_light_properties {
+            .lf-edit-inspector-host > .panel {
                 container-type: inline-size;
             }
             .lf-edit-inspector-host #panel_light_properties .lf-light-primary-row {
@@ -15794,13 +17748,23 @@ function initializeLightManagerPlugin() {
                 margin: 0 !important;
             }
             @container (max-width: 250px) {
-                .lf-edit-inspector-host #panel_light_properties .lf-light-shadows-section > :is(.form_bar_shadow_resolution,.form_bar_studio_shadow_resolution) {
-                    flex-basis: 100% !important;
+                :is(.lf-edit-inspector-host,#right_bar.lightflow-right-workspace) #panel_light_properties:not(.lf-art-key-inspector) .lf-light-primary-row:has(> .form_bar_light_type:not(.light_manager_panel_filter_hidden)) {
+                    grid-template-columns: minmax(0, 1fr) clamp(52px, 29%, 78px) !important;
+                }
+                :is(.lf-edit-inspector-host,.lightflow-right-inspector) :is(#panel_lightflow_atmosphere_properties,#panel_lightflow_god_ray_properties,#panel_lightflow_particle_properties,#panel_lightflow_cinematic_camera) .light_manager_full_track_slider > .combo_slider_label {
+                    padding-inline-start: 0 !important;
+                    margin-inline-end: 0 !important;
+                    max-width: none !important;
+                    min-width: 0;
+                    overflow-wrap: anywhere;
+                    text-align: start;
+                    font-size: 12px !important;
                 }
                 .lf-edit-inspector-host #panel_light_properties .light_manager_full_track_slider .combo_slider_label {
                     padding-inline-start: 0 !important;
                     font-size: 11px !important;
                 }
+                :is(.lf-edit-inspector-host,.lightflow-right-inspector) :is(#panel_lightflow_atmosphere_properties,#panel_lightflow_god_ray_properties,#panel_lightflow_particle_properties,#panel_lightflow_cinematic_camera) .light_manager_full_track_slider > .material-icons:first-child,
                 .lf-edit-inspector-host #panel_light_properties .light_manager_full_track_slider > .material-icons:first-child {
                     display: none !important;
                 }
@@ -15818,12 +17782,6 @@ function initializeLightManagerPlugin() {
                native inline display state only for visibility / interaction. */
             .lightflow-workspace-enabled #main_toolbar .toolbar.no_wrap > .toolbar_overflow_button { display: block !important; order: 1; }
             .lightflow-workspace-enabled #main_toolbar .toolbar.no_wrap > .toolbar_overflow_button[style*="display: none"] { visibility: hidden; pointer-events: none; }
-            #left_bar .panel_container[panel_id="lightflow_environment_panel"] > .panel_tab_bar .panel_tab_list > .panel_handle {
-                flex: 0 1 auto;
-                min-width: 0;
-                padding-left: 7px;
-                padding-right: 7px;
-            }
             .lightflow-workspace-enabled:not(.lightflow-wide-canvas) #right_bar > .panel_container.lightflow-context-idle {
                 display: flex !important;
             }
@@ -16074,7 +18032,7 @@ function initializeLightManagerPlugin() {
         // old standalone Edit position on first entry even if the plugin loaded in Render.
         listeners.push(Blockbench.on('select_mode', () => {
             if (modeId() === 'edit') {
-                for (const id of editInspectorIds) {
+                for (const id of canDockEditInspector() ? editInspectorIds : []) {
                     const panel = registered.get(id);
                     if (panel && (panel.slot !== 'left_bar' || panel.attached_to !== 'uv')) {
                         panel.customizePosition?.(editInspectorPosition);
@@ -16106,7 +18064,7 @@ function initializeLightManagerPlugin() {
         author: 'MidFord327',
         description: 'Add production-ready point, spot, and directional lights to Blockbench with viewport gizmos, animation support, shadows, and Studio Render controls. Provides the Lightflow lighting foundation for Shader Architect and Studio Render.',
         tags: ['Lightflow', 'Lighting', 'Shadows'],
-        version: '1.9.0',
+        version: '3.4.0',
         min_version: '4.9.0',
         variant: 'both',
 
@@ -16761,18 +18719,29 @@ function initializeLightManagerPlugin() {
                 ])
             );
             const enabledLightflowSelectKeys = options => Object.keys(options).filter(key => options[key] && !options[key].disabled && Condition(options[key].condition));
+            // Native scrollIntoView cannot see the sticky search field. Scroll
+            // just this list, not the panel or an ancestor menu behind it.
+            const revealMenuSearchResult = (list, header, row) => {
+                if (!row) return;
+                const box = row.getBoundingClientRect();
+                const top = header.getBoundingClientRect().bottom;
+                const bottom = list.getBoundingClientRect().bottom;
+                if (box.top < top) list.scrollTop += Math.floor(box.top - top);
+                else if (box.bottom > bottom) list.scrollTop += Math.ceil(box.bottom - bottom);
+            };
             const searchableMenuDisposers = new Set();
             deletables.push({delete(){for(const dispose of [...searchableMenuDisposers]){if(Menu.open===dispose.menu)dispose.menu.hide();else dispose();}}});
-            const retainScrollableNativeSubmenus = (menu, section) => {
+            const retainScrollableNativeSubmenus = (menu, section, searchableGroups = new Map()) => {
                 if (!menu.node) return;
                 menu._lightflowSearchDispose?.();
                 const root=menu.node, previousHover=menu.hover, previousClose=menu.onClose;
-                const styles=new Map();let disposed=false;
+                const styles=new Map(), searches=new Map();let disposed=false;
                 const position=()=>{
                     if(disposed || !root.isConnected)return;
                     for(const submenu of root.querySelectorAll('ul.contextMenu.sub')){
                         if(getComputedStyle(submenu).display==='none')continue;
                         const row=submenu.parentElement, anchorRect=row.getBoundingClientRect();
+                        const search = searches.get(submenu);
                         const parentRect=row.parentElement.getBoundingClientRect();
                         const header=row.parentElement.querySelector(':scope > .menu_search_bar')?.getBoundingClientRect().height||0;
                         if(anchorRect.bottom<=parentRect.top+header || anchorRect.top>=parentRect.bottom){
@@ -16786,9 +18755,18 @@ function initializeLightManagerPlugin() {
                         // Native rows can overflow their nominal height by a few
                         // pixels (icons/more buttons). Fit that content before
                         // enabling scrolling, rather than showing an empty track.
-                        const available=Math.max(40,innerHeight-16),contentHeight=submenu.scrollHeight;
+                        const available=Math.max(40,Math.min(innerHeight-16, search?.maxHeight || Infinity));
+                        if (search && !search.input.value) {
+                            // Compare the unfiltered items without charging space for
+                            // a search field that a short list never needs.
+                            const rowsHeight = submenu.scrollHeight - search.searchRow.offsetHeight;
+                            search.searchRow.style.display = rowsHeight > available ? 'flex' : 'none';
+                        }
+                        const contentHeight=submenu.scrollHeight;
+                        const overflowing=contentHeight>available;
                         submenu.style.height=Math.min(contentHeight,available)+'px';
-                        submenu.style.overflowY=contentHeight>available?'auto':'hidden';
+                        submenu.style.overflowY=overflowing?'auto':'hidden';
+                        if (search) submenu.style.scrollbarGutter=overflowing?'stable':'auto';
                         const rect=submenu.getBoundingClientRect();
                         const opensRight=anchorRect.right+rect.width<=innerWidth-8;
                         const overlapsButton=section===row.parentElement && row.classList.contains('hybrid_parent') && !opensRight;
@@ -16800,6 +18778,84 @@ function initializeLightManagerPlugin() {
                         submenu.style.top=Math.max(8,Math.min(y,innerHeight-rect.height-8))+'px';
                     }
                 };
+                const previousNavigate = menu.keyNavigate;
+                for (const submenu of root.querySelectorAll(':scope > li > ul.contextMenu.sub')) {
+                    const parent = submenu.parentElement;
+                    const settings = searchableGroups.get(parent.getAttribute('menu_item'));
+                    if (!settings) continue;
+                    const rows = [...submenu.children].filter(row => row.matches('li[menu_item]'));
+                    const {row: searchRow, input} = createNativeMenuSearch(settings.placeholder);
+                    searchRow.style.display = 'none';
+                    const empty = document.createElement('li');
+                    empty.className = 'disabled';
+                    empty.textContent = translateLightManager('light_manager.ui.no_options');
+                    empty.style.display = 'none';
+                    submenu.prepend(searchRow);
+                    submenu.append(empty);
+                    const maxHeight = Number(settings.height) || 244;
+                    // Cap before native hover measures the branch; its overflow
+                    // handler otherwise scrolls by moving the entire submenu.
+                    styles.set(submenu,submenu.getAttribute('style'));
+                    Object.assign(submenu.style,{maxHeight:Math.min(maxHeight,Math.max(40,innerHeight-16))+'px',overscrollBehavior:'contain'});
+                    searches.set(submenu,{input,searchRow,empty,maxHeight});
+                    const visible = () => rows.filter(row => row.style.display !== 'none' && !row.classList.contains('disabled'));
+                    input.addEventListener('input', () => {
+                        const query = input.value.trim().toLocaleLowerCase();
+                        for (const row of rows) {
+                            const label = row.querySelector(':scope > span')?.textContent || row.textContent;
+                            row.style.display = !query || label.toLocaleLowerCase().includes(query) ? '' : 'none';
+                            row.classList.remove('focused');
+                        }
+                        empty.style.display = visible().length ? 'none' : '';
+                        submenu.scrollTop = 0;
+                        position();
+                    });
+                    input.addEventListener('keydown', event => {
+                        event.stopPropagation();
+                        if (event.isComposing) return;
+                        const items = visible();
+                        const index = items.findIndex(row => row.classList.contains('focused'));
+                        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                            event.preventDefault();
+                            if (!items.length) return;
+                            const down = event.key === 'ArrowDown';
+                            const next = items[index < 0 ? (down ? 0 : items.length - 1) :
+                                (index + (down ? 1 : -1) + items.length) % items.length];
+                            rows.forEach(row => row.classList.toggle('focused', row === next));
+                            revealMenuSearchResult(submenu, searchRow, next);
+                        } else if (event.key === 'Enter') {
+                            event.preventDefault();
+                            items[index < 0 ? 0 : index]?.click();
+                        } else if (event.key === 'Escape') {
+                            event.preventDefault();
+                            menu.hide();
+                            settings.anchor?.focus?.();
+                        }
+                    });
+                }
+                const navigate = function(event) {
+                    const code = event.which || event.keyCode;
+                    const active = root.querySelector('li.focused');
+                    const branch = searches.get(active?.querySelector(':scope > ul.contextMenu.sub'));
+                    if (branch && (code === 39 || code === 13)) {
+                        menu.hover(active, {type:'keydown', target:active, stopPropagation:()=>event.stopPropagation?.()}, true);
+                        if (branch.searchRow.style.display !== 'none') {
+                            branch.input.focus({preventScroll:true});
+                            event.preventDefault?.();
+                            return true;
+                        }
+                    }
+                    return previousNavigate.call(this,event);
+                };
+                if (searches.size) menu.keyNavigate = navigate;
+                const onWheel = event => {
+                    const submenu = event.target.closest?.('ul.contextMenu.sub');
+                    if (searches.has(submenu)) event.stopImmediatePropagation();
+                    // Keep native overflow scrolling, including trackpads and
+                    // pixel deltas. Only suppress Blockbench's positional wheel.
+                };
+                const onScroll = event => { if (!searches.has(event.target)) position(); };
+                if (searches.size) root.addEventListener('wheel',onWheel,{capture:true,passive:true});
                 const hover = function(row, event, force) {
                     if (Menu.open !== menu || !root.isConnected || !root.contains(row)) return;
                     root.dataset.lightflowMenuNavigation = !event || event.type === 'keydown' ? 'keyboard' : 'pointer';
@@ -16809,8 +18865,11 @@ function initializeLightManagerPlugin() {
                 };
                 const dispose=()=>{
                     if(disposed)return;disposed=true;
-                    root.removeEventListener('scroll',position,true);window.removeEventListener('resize',position);
+                    root.removeEventListener('wheel',onWheel,true);
+                    root.removeEventListener('scroll',onScroll,true);window.removeEventListener('resize',position);
                     if(menu.hover===hover)menu.hover=previousHover;
+                    if(menu.keyNavigate===navigate)menu.keyNavigate=previousNavigate;
+                    for(const {searchRow,empty} of searches.values()){searchRow.remove();empty.remove();}
                     if(menu.onClose===close)menu.onClose=previousClose;
                     for(const [submenu,style]of styles)if(style===null)submenu.removeAttribute('style');else submenu.setAttribute('style',style);
                     searchableMenuDisposers.delete(dispose);
@@ -16818,7 +18877,7 @@ function initializeLightManagerPlugin() {
                 };
                 const close=function(...args){dispose();return previousClose?.apply(this,args);};
                 menu.hover=hover;menu.onClose=close;menu._lightflowSearchDispose=dispose;
-                root.addEventListener('scroll',position,true);window.addEventListener('resize',position);
+                root.addEventListener('scroll',onScroll,true);window.addEventListener('resize',position);
                 dispose.menu=menu;
                 searchableMenuDisposers.add(dispose);
             };
@@ -16856,7 +18915,7 @@ function initializeLightManagerPlugin() {
                     const area = document.createElement('ul');
                     area.className = 'light_manager_menu_scroll_content';
                     Object.assign(area.style, {width:'100%',minHeight:'0',overflowY:'auto',overflowX:'hidden',
-                        margin:'0',padding:'0',listStyle:'none',overscrollBehavior:'contain',scrollbarGutter:'stable'});
+                        margin:'0',padding:'0',listStyle:'none',overscrollBehavior:'contain',scrollbarGutter:'auto'});
                     root.insertBefore(section, rows[0]);
                     section.append(area);
                     rows.forEach(row => area.append(row));
@@ -17077,7 +19136,7 @@ function initializeLightManagerPlugin() {
                         const index = active < 0 ? (event.key === 'ArrowDown' ? 0 : visible.length - 1)
                             : (active + (event.key === 'ArrowDown' ? 1 : -1) + visible.length) % visible.length;
                         visible[index]?.classList.add('focused');
-                        visible[index]?.scrollIntoView({ block: 'nearest' });
+                        revealMenuSearchResult(menu.node, searchRow, visible[index]);
                     } else if (event.key === 'ArrowRight') {
                         const row=visible[active < 0 ? 0 : active];
                         if(row?.querySelector(':scope > ul.contextMenu.sub')){event.preventDefault();menu.hover(row,event,true);const first=row.querySelector(':scope > ul.contextMenu.sub > li:not(.menu_separator)');if(first){menu.hover(first,event);input.blur();}}
@@ -17095,6 +19154,145 @@ function initializeLightManagerPlugin() {
                 retainScrollableNativeSubmenus(menu);
                 input.focus();
             };
+
+            function openLightflowOutlinerPicker(anchor, config) {
+                const popup=document.createElement('div');
+                popup.className='lf-outliner-picker '+(config.appearance==='theme'?'lf-outliner-picker-theme':LIGHTFLOW_DARK_MENU_CLASS);
+                popup.setAttribute('role','dialog');popup.setAttribute('aria-label',config.label);
+                const searchRow=document.createElement('div');
+                const {input}=createNativeMenuSearch(config.placeholder,'search',searchRow);
+                const tree=document.createElement('div');
+                tree.className='lf-outliner-tree';tree.setAttribute('role','tree');tree.setAttribute('aria-label',config.label);
+                popup.append(searchRow,tree);
+                const extra=config.extra;
+                if(extra){
+                    const button=document.createElement('button');button.type='button';button.className='lf-outliner-picker-extra';
+                    button.textContent=extra.label;button.onclick=()=>choose(extra.value);popup.append(button);
+                }
+                document.body.append(popup);
+                const surface=tinycolor(getComputedStyle(popup).backgroundColor);
+                const lightMenu=config.appearance==='theme'&&surface.isLight();
+                const markerInks=new Map();
+                const markerInk=lightMenu?marker=>{
+                    if(markerInks.has(marker))return markerInks.get(marker);
+                    const base=marker.dark||marker.standard||marker.pastel;
+                    let ink=base;
+                    for(let amount=0;amount<100&&tinycolor.readability(ink,surface)<4.5;amount+=4)
+                        ink=tinycolor.mix(base,'#16181c',amount+4).toHexString();
+                    markerInks.set(marker,ink);
+                    return ink;
+                }:undefined;
+                const api=new AbortController(),opts={signal:api.signal};
+                const selected=config.selected,expanded=config.expanded||new Set();
+                const clean=s=>String(s||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLocaleLowerCase();
+                const records=[],recordsById=new Map();
+                function add(node,parent,depth){
+                    if(!node?.uuid||recordsById.has(node.uuid)||config.filter&&!config.filter(node))return;
+                    const r={node,parent,depth,path:parent?parent.path+' / '+node.name:node.name,children:[]};
+                    recordsById.set(node.uuid,r);records.push(r);parent?.children.push(r);
+                    for(const child of node.children||[])add(child,r,depth+1);
+                }
+                for(const node of config.nodes||[])add(node,null,0);
+                const current=recordsById.get(selected);
+                if(current)for(let p=current.parent;p;p=p.parent)expanded.add(p.node.uuid);
+                if(!current&&!config.initialized)for(const r of records)if(!r.parent&&r.node.isOpen&&r.children.length)expanded.add(r.node.uuid);
+                config.onInitialize?.();
+                let active=selected,rows=[];
+                const close=(restore=false)=>{
+                    if(api.signal.aborted)return;
+                    api.abort();popup.remove();config.onClose?.();
+                    if(restore&&anchor.isConnected)anchor.focus({preventScroll:true});
+                };
+                const choose=id=>{close(true);config.choose(id);};
+                function place(){
+                    if(!anchor.isConnected){close();return;}
+                    const r=anchor.getBoundingClientRect(),width=Math.min(278,innerWidth-16);
+                    const left=Math.max(8,Math.min(r.left,innerWidth-width-8)),below=innerHeight-r.bottom-8,above=r.top-8;
+                    const down=below>=Math.min(310,above);
+                    popup.style.width=width+'px';popup.style.left=left+'px';
+                    popup.style.maxHeight=Math.max(40,Math.min(310,down?below:above))+'px';
+                    popup.style.top=down?r.bottom+3+'px':'auto';
+                    popup.style.bottom=down?'auto':innerHeight-r.top+3+'px';
+                }
+                function focusRow(id){
+                    const row=rows.find(n=>n.dataset.uuid===id);
+                    if(!row)return;
+                    active=id;rows.forEach(r=>r.tabIndex=r===row?0:-1);
+                    row.focus({preventScroll:true});row.scrollIntoView({block:'nearest'});
+                }
+                function render(focus=false,searchChanged=false){
+                    const query=clean(input.value).trim(),words=query.split(/[\s/]+/).filter(Boolean),matching=new Set(),visible=new Set();
+                    for(const r of records)if(!words.length||words.every(word=>clean(r.path).includes(word))){
+                        matching.add(r.node.uuid);for(let p=r;p;p=p.parent)visible.add(p.node.uuid);
+                    }
+                    const prev=tree.scrollTop;rows=[];tree.replaceChildren();
+                    function draw(r){
+                        const {node,children,depth}=r,id=node.uuid;if(!visible.has(id))return;
+                        const branch=children.some(c=>visible.has(c.node.uuid)),open=words.length>0||expanded.has(id);
+                        const row=document.createElement('div');
+                        row.className='lf-outliner-row';row.dataset.uuid=id;
+                        row.style.setProperty('--lf-tree-indent',Math.min(depth,5)*10+'px');
+                        row.setAttribute('role','treeitem');row.setAttribute('aria-label',r.path);row.title=r.path;
+                        row.setAttribute('aria-level',depth+1);row.setAttribute('aria-selected',String(id===selected));
+                        if(branch)row.setAttribute('aria-expanded',String(open));
+                        const fold=document.createElement('button');fold.type='button';fold.tabIndex=-1;fold.disabled=!branch||!!words.length;
+                        if(branch){
+                            fold.append(Blockbench.getIconNode(open?'expand_more':'chevron_right'));
+                            fold.setAttribute('aria-label',tl(open?'light_manager.ui.collapse_group':'light_manager.ui.expand_group'));
+                            if(words.length){fold.disabled=false;fold.setAttribute('aria-disabled','true');}
+                        }
+                        const icon=createLightflowOutlinerNodeIcon(node,markerInk);
+                        icon.classList.add('lf-outliner-icon');icon.setAttribute('aria-hidden','true');
+                        const label=document.createElement('span');label.textContent=node.name;
+                        row.append(fold,icon,label);tree.append(row);rows.push(row);
+                        fold.onclick=e=>{e.stopPropagation();if(words.length)return;active=id;open?expanded.delete(id):expanded.add(id);render(true);};
+                        row.onclick=()=>choose(id);
+                        row.onkeydown=e=>{
+                            const index=rows.indexOf(row);
+                            if(e.key==='ArrowDown')focusRow(rows[Math.min(rows.length-1,index+1)].dataset.uuid);
+                            else if(e.key==='ArrowUp')focusRow(rows[Math.max(0,index-1)].dataset.uuid);
+                            else if(e.key==='Home')focusRow(rows[0].dataset.uuid);
+                            else if(e.key==='End')focusRow(rows.at(-1).dataset.uuid);
+                            else if(e.key==='ArrowRight'&&branch){
+                                if(open)focusRow(children.find(c=>visible.has(c.node.uuid))?.node.uuid);
+                                else{expanded.add(id);active=id;render(true);}
+                            }else if(e.key==='ArrowLeft'){
+                                if(branch&&open&&!words.length){expanded.delete(id);active=id;render(true);}
+                                else if(r.parent)focusRow(r.parent.node.uuid);
+                            }else if(e.key==='Enter'||e.key===' ')choose(id);
+                            else return;
+                            e.preventDefault();e.stopPropagation();
+                        };
+                        if(open)for(const child of children)draw(child);
+                    }
+                    for(const r of records)if(!r.parent)draw(r);
+                    if(!rows.length){
+                        const empty=document.createElement('div');empty.className='lf-outliner-picker-status';empty.setAttribute('role','status');
+                        empty.textContent=translateLightManager('light_manager.ui.no_options');tree.append(empty);
+                    }
+                    const best=records.find(r=>matching.has(r.node.uuid)&&clean(r.node.name)===query);
+                    const firstMatch=rows.find(r=>matching.has(r.dataset.uuid));
+                    if(searchChanged||!rows.some(r=>r.dataset.uuid===active))active=best?.node.uuid||firstMatch?.dataset.uuid||rows[0]?.dataset.uuid;
+                    rows.forEach(r=>r.tabIndex=r.dataset.uuid===active?0:-1);
+                    tree.scrollTop=searchChanged?0:prev;
+                    if(focus)focusRow(active);
+                }
+                input.oninput=()=>render(false,true);
+                input.onkeydown=e=>{
+                    if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();focusRow(e.key==='ArrowUp'?rows.at(-1)?.dataset.uuid:active);}
+                    else if(e.key==='Enter'&&active){e.preventDefault();choose(active);}
+                };
+                popup.addEventListener('keydown',e=>{
+                    if(e.key==='Escape'){e.preventDefault();close(true);}
+                    if(e.key!=='Tab')e.stopPropagation();
+                },opts);
+                document.addEventListener('pointerdown',e=>{if(!popup.contains(e.target)&&!anchor.contains(e.target))close();},{...opts,capture:true});
+                document.addEventListener('focusin',e=>{if(!popup.contains(e.target)&&!anchor.contains(e.target))close();},opts);
+                window.addEventListener('resize',place,opts);
+                window.addEventListener('scroll',e=>{if(!popup.contains(e.target instanceof Node?e.target:null))place();},{...opts,capture:true});
+                place();render();input.focus({preventScroll:true});
+                return {close};
+            }
 
             class CompactDropdownSelect extends Widget {
                 constructor(id, data) {
@@ -17155,9 +19353,7 @@ function initializeLightManagerPlugin() {
                     this.value_label.hidden = !this.show_value_text;
 
                     // Native-style dropdown arrow.
-                    this.arrow_node = document.createElement('i');
-                    this.arrow_node.className = 'fas fa-caret-down dropdown_arrow';
-                    this.arrow_node.style = 'font-size: 12px; color: var(--color-text); display: flex; align-items: center; margin-left: auto;';
+                    this.arrow_node = createLightflowMenuCaret();
 
                     button.append(this.icon_wrapper, this.value_label, this.arrow_node);
                     this.button = button;
@@ -17205,18 +19401,16 @@ function initializeLightManagerPlugin() {
                         }
                     });
 
-                    // Mouse wheel support for quick option switching.
-                    $(button).on('wheel', (event) => {
-                        if (this.is_disabled || document.activeElement !== button) return;
-                        event.preventDefault();
-                        let e = event.originalEvent;
-                        const values = enabledLightflowSelectKeys(this.options);
-                        if (!values.length) return;
-                        let index = values.indexOf(this.value);
-                        index += e.deltaY < 0 ? -1 : 1;
-                        if (index < 0) index = values.length - 1;
-                        if (index >= values.length) index = 0;
-                        this.change(values[index], e);
+                    bindLightflowDropdownWheel(button, {
+                        enabled: data.wheel_cycle, isDisabled: () => this.is_disabled,
+                        step: (direction, event) => {
+                            const values = enabledLightflowSelectKeys(this.options)
+                                .filter(key => !this.options[key]?.menu_group || !this.data.wheel_root_only);
+                            const next = adjacentLightflowDropdownValue(values, this.value, direction);
+                            if (next === undefined || next === this.value) return false;
+                            this.change(next, event);
+                            return true;
+                        }
                     });
 
                     this.nodes.push(this.node);
@@ -17256,17 +19450,17 @@ function initializeLightManagerPlugin() {
                     if (this.is_disabled) return this;
                     if (Menu.closed_in_this_click == this.id) return this;
                     let scope = this;
-                    let items = [];
+                    const items = [], groups = new Map();
 
                     for (let key in this.options) {
                         let opt = this.options[key];
                         if (opt) {
-                            items.push({
+                            const item = {
                                 id: key,
                                 name: opt.name || key,
                                 // Native Menu otherwise inserts help_outline for an
                                 // absent icon. Text-only options must be iconless.
-                                icon: opt.icon ?? null,
+                                icon: Object.hasOwn(opt,'menu_icon') ? opt.menu_icon : opt.icon ?? null,
                                 color: undefined,
                                 condition: opt.disabled ? false : opt.condition,
                                 marked: key === this.value,
@@ -17276,7 +19470,21 @@ function initializeLightManagerPlugin() {
                                     if (targetBtn) targetBtn.setAttribute('aria-expanded', 'false');
                                     scope.change(key, e);
                                 }
-                            });
+                            };
+                            const groupId = opt.menu_group;
+                            const group = groupId && this.data.menu_groups?.[groupId];
+                            if (group) {
+                                if (!groups.has(groupId)) {
+                                    const {separator_before, search, ...branch} = group;
+                                    const parent = {...branch, id:groupId, children:[]};
+                                    groups.set(groupId,parent);
+                                    if (separator_before && items.length && !Array.isArray(items.at(-1)?.children)) items.push('_');
+                                    items.push(parent);
+                                }
+                                const parent = groups.get(groupId);
+                                parent.children.push(item);
+                                if (item.marked) parent.marked = true;
+                            } else items.push(item);
                         }
                     }
 
@@ -17296,6 +19504,14 @@ function initializeLightManagerPlugin() {
                     }
 
                     menu.open(targetBtn || this.node, this);
+                    if (groups.size) {
+                        const search = new Map();
+                        for (const groupId of groups.keys()) {
+                            const settings = this.data.menu_groups[groupId].search;
+                            if (settings) search.set(groupId, {...settings, anchor:targetBtn});
+                        }
+                        retainScrollableNativeSubmenus(menu, undefined, search);
+                    }
                     if (targetBtn) targetBtn.setAttribute('aria-expanded', 'true');
 
                     // Inject custom hover and selection styles.
@@ -17380,7 +19596,7 @@ function initializeLightManagerPlugin() {
 
                         let valueLabel = btn.querySelector?.('.compact_dropdown_value');
                         if (valueLabel) {
-                            valueLabel.textContent = optName;
+                            valueLabel.textContent = opt.short_name || optName;
                             valueLabel.hidden = !this.show_value_text;
                         }
 
@@ -17864,93 +20080,201 @@ function initializeLightManagerPlugin() {
                 line-height: 18px;
                 color: var(--color-text);
             }
-    .advanced_color_ui {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        padding: 6px 8px;
-        background: var(--color-back);
-        border-top: 1px solid var(--color-border);
-        border-bottom: 1px solid var(--color-border);
-        margin-bottom: 4px;
-    }
-    .ac_mode_btn {
-        flex: 0 0 auto;
-        width: 36px;
-        height: 24px;
-        background: var(--color-button);
-        border: 1px solid var(--color-border);
-        color: var(--color-text);
-        border-radius: 2px;
-        font-size: 10px;
-        font-weight: bold;
-        cursor: pointer;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        user-select: none;
-        transition: background 0.1s;
-    }
-    .ac_mode_btn:hover {
-        background: var(--color-accent);
-        color: var(--color-light);
-        border-color: var(--color-accent);
-    }
-    .ac_screen_picker_btn {
-        width: 22px;
-        height: 22px;
-        margin: 0 5px 0 0;
-        padding: 2px;
-        color: var(--color-text);
-        text-decoration: none;
-        cursor: pointer;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        vertical-align: middle;
-        box-sizing: border-box;
-    }
-    .ac_screen_picker_btn:hover,
-    .ac_screen_picker_btn:focus-visible {
-        color: var(--color-accent);
-        outline: 2px solid var(--color-accent);
-        outline-offset: 2px;
-    }
-    .ac_screen_picker_btn.disabled {
-        opacity: 0.5;
-        cursor: wait;
-        pointer-events: none;
-    }
-    .ac_screen_picker_btn .material-icons {
-        font-size: 17px;
-    }
-    .ac_inputs {
-        display: flex;
-        flex: 1 1 auto;
-        gap: 4px;
-        min-width: 0;
-    }
-    /* Restyle inputs so four values fit in one row. */
-    .ac_inputs input {
-        flex: 1 1 0;
-        width: 100%;
-        min-width: 10px;
-        height: 24px;
-        text-align: center;
-        padding: 0;
-        font-size: 12px;
-        box-sizing: border-box;
-    }
-    /* Hide native number input steppers. */
-    .ac_inputs input[type=number]::-webkit-inner-spin-button,
-    .ac_inputs input[type=number]::-webkit-outer-spin-button {
-        -webkit-appearance: none;
-        margin: 0;
-    }
-    /* Hide Spectrum's native text input container. */
-    .lightflow-spectrum .sp-picker-container .sp-input-container {
-        display: none !important;
-    }
+            .lightflow-spectrum:not(.sp-flat) {
+                --lf-color-hover: color-mix(in srgb, var(--color-text) 8%, var(--color-button));
+                border-radius: 12px;
+                border: 0;
+                box-shadow: none !important;
+                background: color-mix(in srgb, var(--color-button) 20%, var(--color-ui));
+            }
+            .lightflow-spectrum .sp-picker-container {
+                width: 176px;
+                padding: 7px;
+                box-sizing: content-box;
+            }
+            .lightflow-spectrum .sp-picker-container .sp-input-container { display: none !important; }
+            .lightflow-spectrum .ac-tabs {
+                display: grid;
+                grid-auto-columns: minmax(0,1fr);
+                grid-auto-flow: column;
+                gap: 2px;
+                padding: 2px;
+                margin-bottom: 6px;
+                border-radius: 8px;
+                background: var(--color-back);
+            }
+            .lightflow-spectrum .ac-tabs[hidden],
+            .lightflow-spectrum .ac-library[hidden] { display: none; }
+            .lightflow-spectrum .ac-tabs button,
+            .lightflow-spectrum .ac-select {
+                min-width: 0;
+                box-sizing: border-box;
+                height: 26px;
+                padding: 2px 5px;
+                border: 0;
+                border-radius: 6px;
+                font: inherit;
+                font-size: 11px;
+                color: var(--color-text);
+                background: transparent;
+                cursor: pointer;
+            }
+            .lightflow-spectrum .ac-tabs button:hover { background: var(--lf-color-hover); }
+            .lightflow-spectrum .ac-tabs button[aria-selected="true"] {
+                background: var(--color-button);
+                font-weight: 600;
+            }
+            .lightflow-spectrum .ac-choice {
+                display: inline-flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 1px;
+                text-align: start;
+                white-space: nowrap;
+                padding-inline-end: 4px;
+                background: var(--color-button);
+            }
+            .lightflow-spectrum .ac-choice[hidden] { display: none; }
+            .lightflow-spectrum .ac-choice .ac-choice-value {
+                min-width: 0;
+                overflow: hidden;
+                text-overflow: ellipsis;
+            }
+            .lightflow-spectrum .ac-select:hover { background-color: var(--lf-color-hover); }
+            .lightflow-spectrum .sp-top { display: block; }
+            .lightflow-spectrum .sp-fill { padding-top: 0; height: 124px; }
+            .lightflow-spectrum.ac-no-sources .sp-fill { height: 160px; }
+            .lightflow-spectrum.sp-alpha-enabled .sp-top { margin-bottom: 0; }
+            .lightflow-spectrum.sp-alpha-enabled .sp-top-inner { bottom: 20px; }
+            .lightflow-spectrum.sp-alpha-enabled .sp-fill { height: 104px; }
+            .lightflow-spectrum.sp-alpha-enabled.ac-no-sources .sp-fill { height: 140px; }
+            .lightflow-spectrum.sp-alpha-enabled .sp-alpha {
+                top: 0; height: 16px; margin: 4px 0 0; border-radius: 4px;
+            }
+            .lightflow-spectrum.sp-alpha-enabled .sp-alpha-inner { border-radius: inherit; }
+            .lightflow-spectrum.sp-alpha-enabled .sp-alpha-handle {
+                top: 50%; bottom: auto; width: 10px; height: 12px; margin: 0;
+                transform: translateY(-50%); border: 0; border-radius: 3px;
+                background: #fff; outline: 1px solid #181b1f;
+            }
+            .lightflow-spectrum .sp-color,
+            .lightflow-spectrum .sp-hue { border-radius: 5px; }
+            .lightflow-spectrum .sp-color :is(.sp-sat,.sp-val) { border-radius: inherit; }
+            .lightflow-spectrum.ac-library-open .sp-top { display: none; }
+            .lightflow-spectrum .ac-library {
+                display: flex;
+                flex-direction: column;
+                gap: 6px;
+                height: 124px;
+                margin: 0;
+            }
+            .lightflow-spectrum .ac-library > .ac-select { width: 100%; flex: 0 0 26px; }
+            .lightflow-spectrum .ac-swatches {
+                display: grid;
+                grid-template-columns: repeat(6,minmax(0,1fr));
+                gap: 3px;
+                align-content: start;
+                overflow: auto;
+                overscroll-behavior: contain;
+                padding: 4px;
+                border-radius: 7px;
+                background: color-mix(in srgb, var(--color-text) 9%, var(--color-ui));
+                scrollbar-width: thin;
+            }
+            .lightflow-spectrum .ac-swatch {
+                position: relative;
+                min-width: 0;
+                height: 24px;
+                padding: 0;
+                margin: 0;
+                box-sizing: border-box;
+                border: 0;
+                border-radius: 5px;
+                background: var(--ac-swatch);
+                cursor: pointer;
+            }
+            .lightflow-spectrum .ac-swatch:active { transform: scale(.94); }
+            .lightflow-spectrum .ac-swatch[aria-pressed="true"]::after {
+                content: '';
+                position: absolute;
+                inset: 3px;
+                border-radius: 2px;
+                border: 1px solid white;
+                outline: 1px solid black;
+            }
+            .lightflow-spectrum .ac-empty { color: var(--color-subtle_text); font-size: 11px; margin: 4px 2px; }
+            .lightflow-spectrum .advanced_color_ui {
+                display: flex;
+                align-items: center;
+                gap: 4px;
+                min-width: 0;
+                margin: 4px 0 2px;
+            }
+            .lightflow-spectrum .ac_mode_btn { flex: 0 0 54px; }
+            .lightflow-spectrum .ac_inputs { display: flex; flex: 1 1 auto; gap: 3px; min-width: 0; }
+            .lightflow-spectrum .ac_inputs input {
+                box-sizing: border-box;
+                flex: 1 1 0;
+                min-width: 0;
+                width: 100%;
+                height: 26px;
+                text-align: center;
+                padding: 0 1px;
+                font-size: 11px;
+                border-radius: 6px;
+                border: 0 !important;
+                background: var(--color-back);
+                font-variant-numeric: tabular-nums;
+            }
+            .lightflow-spectrum .ac_inputs input[data-ac-channel="r"] { --ac-channel: var(--color-axis-x); }
+            .lightflow-spectrum .ac_inputs input[data-ac-channel="g"] { --ac-channel: var(--color-axis-y); }
+            .lightflow-spectrum .ac_inputs input[data-ac-channel="b"] { --ac-channel: var(--color-axis-z); }
+            .lightflow-spectrum .ac_inputs input[data-ac-channel="h"] { --ac-channel: var(--ac-hue); }
+            .lightflow-spectrum .ac_inputs input[data-ac-channel="s"] { --ac-channel: color-mix(in srgb, var(--ac-hue) 55%, var(--color-accent)); }
+            .lightflow-spectrum .ac_inputs input:is([data-ac-channel="v"],[data-ac-channel="l"]) { --ac-channel: var(--color-axis-w); }
+            .lightflow-spectrum .ac_inputs input[data-ac-channel="a"] { --ac-channel: var(--color-subtle_text); }
+            .lightflow-spectrum .ac_inputs input[data-ac-channel]:not([data-ac-channel="hex"]) {
+                border: 1px solid color-mix(in srgb, var(--ac-channel) 75%, var(--color-ui)) !important;
+            }
+            .lightflow-spectrum .ac_inputs input[aria-invalid="true"] { outline: 1px solid var(--color-error); outline-offset: -1px; }
+            .lightflow-spectrum .ac_inputs input[type=number]::-webkit-inner-spin-button,
+            .lightflow-spectrum .ac_inputs input[type=number]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+            .lightflow-spectrum .sp-button-container {
+                display: flex;
+                float: none;
+                width: 100%;
+                box-sizing: border-box;
+                align-items: center;
+                gap: 3px;
+                margin: 4px 0 0;
+                padding: 5px 0 0;
+                border: 0;
+            }
+            .lightflow-spectrum .sp-button-container > :is(a,button) {
+                box-sizing: border-box;
+                display: inline-grid;
+                place-items: center;
+                width: 26px;
+                height: 26px;
+                min-width: 26px;
+                padding: 0 !important;
+                margin: 0 !important;
+                border: 0;
+                border-radius: 6px;
+                color: var(--color-text) !important;
+                background: transparent;
+                cursor: pointer;
+            }
+            .lightflow-spectrum .sp-button-container > :is(a,button):hover { background: var(--lf-color-hover); }
+            .lightflow-spectrum .sp-button-container > .sp-cancel { margin-inline-start: auto !important; }
+            .lightflow-spectrum .sp-button-container > .sp-choose { background: var(--color-button); }
+            .lightflow-spectrum .sp-button-container > :is(a,button) .material-icons { font-size: 17px; }
+            .lightflow-spectrum .ac_screen_picker_btn.disabled { opacity: .5; pointer-events: none; }
+            .lightflow-spectrum :is(button,a,select,input) { box-shadow: none !important; }
+            .lightflow-spectrum :is(button,a,select,input):focus-visible {
+                outline: 2px solid var(--lf-focus-color,var(--color-text));
+                outline-offset: -2px;
+            }
 `);
             deletables.push(advancedColorPickerStyles);
 
@@ -17987,22 +20311,47 @@ function initializeLightManagerPlugin() {
                         color: this.value.toHex8String(),
                         showAlpha: this.hasAlpha,
                         showInput: true,
-                        maxSelectionSize: 128,
-                        // Match the native picker: hidden by default.
-                        showPalette: data.palette === true,
-                        palette: data.palette ? [] : undefined,
+                        showPalette: false,
+                        showSelectionPalette: false,
                         resetText: tl('generic.reset'),
                         cancelText: tl('dialog.cancel'),
                         chooseText: tl('dialog.confirm'),
 
-                        show: function () {
+                        show: function (color) {
+                            scope.popupStart = tinycolor(color).toHex8String();
+                            scope.lastPreview = scope.popupStart;
                             if (typeof scope.onBefore === 'function') scope.onBefore();
+                            if (scope.disposingPicker) return;
                             open_interface = scope;
                             scope.injectAdvancedUI();
+                            const escape = event => {
+                                if (event.key !== 'Escape') return;
+                                if (scope.choiceMenu && Menu.open === scope.choiceMenu) {
+                                    event.preventDefault();
+                                    event.stopImmediatePropagation();
+                                    scope.choiceMenu.hide();
+                                    return;
+                                }
+                                event.preventDefault();
+                                event.stopImmediatePropagation();
+                                scope.jq.spectrum('cancel');
+                                scope.node.querySelector('.sp-replacer')?.focus({preventScroll: true});
+                            };
+                            document.addEventListener('keydown', escape, true);
+                            scope.releasePopupKey = trackDocumentInteraction(() => document.removeEventListener('keydown', escape, true));
                         },
-                        hide: function () {
+                        hide: function (color) {
+                            scope.releasePopupKey?.();
+                            scope.releasePopupKey = null;
+                            scope.choiceMenu?.hide();
                             open_interface = false;
-                            if (typeof scope.onAfter === 'function') scope.onAfter();
+                            const end = tinycolor(color);
+                            const changed = end.toHex8String() !== scope.popupStart;
+                            const cancelledPreview = !changed && scope.lastPreview !== scope.popupStart;
+                            scope.popupStart = scope.lastPreview = null;
+                            if (cancelledPreview && !scope.handlesCancelledPreview && !scope.disposingPicker) scope.handleMove(end);
+                            else scope.updateAdvancedUI(end);
+                            if (typeof scope.onAfter === 'function') scope.onAfter({changed, cancelledPreview, disposing: !!scope.disposingPicker});
                         },
                         change: function (c) {
                             scope.change(c);
@@ -18019,8 +20368,10 @@ function initializeLightManagerPlugin() {
                     spContainer.addClass("lightflow-spectrum lf-controls");
                     let pickerContainer = spContainer.find(".sp-picker-container");
 
-                    if (pickerContainer.find(".advanced_color_ui").length > 0) {
-                        this.updateAdvancedUI(this.value);
+                    if (this.ui_wrapper) {
+                        this.refreshSwatchSources();
+                        this.updateAdvancedUI(this.get());
+                        this.jq.spectrum('reflow');
                         return;
                     }
 
@@ -18031,8 +20382,13 @@ function initializeLightManagerPlugin() {
                     // Base UI.
                     this.ui_wrapper = $('<div class="advanced_color_ui"></div>');
 
-                    // Cyclic mode button.
-                    this.modeBtn = $('<div class="ac_mode_btn" title="Change Format">HEX</div>');
+                    const formatLabel = translateLightManager('light_manager.picker.format');
+                    this.modeBtn = this.createPickerChoice('format', formatLabel, 'HEX', () => this.formats.map(format => ({value: format, label: format})),
+                        () => this.formats[this.currentFormatIndex], format => {
+                            this.currentFormatIndex = this.formats.indexOf(format);
+                            this.modeBtn.find('.ac-choice-value').text(format);
+                            this.buildInputLayout(format);
+                        }).addClass('ac_mode_btn');
 
                     // Input container.
                     this.inputsContainer = $('<div class="ac_inputs"></div>');
@@ -18041,7 +20397,7 @@ function initializeLightManagerPlugin() {
 
                     if (this.canPickScreenColor()) {
                         const screenPickerLabel = tl('action.pick_screen_color');
-                        this.screenPickerBtn = $('<a href="#" class="ac_screen_picker_btn"></a>');
+                        this.screenPickerBtn = $('<button type="button" class="ac_screen_picker_btn"></button>');
                         this.screenPickerBtn.attr({
                             title: screenPickerLabel,
                             'aria-label': screenPickerLabel
@@ -18070,6 +20426,7 @@ function initializeLightManagerPlugin() {
                         const createInput = (id, placeholder, type = "number") => {
                             let inp = $(`<input type="${type}" class="dark_bordered focusable_input" placeholder="${placeholder}" title="${placeholder}" ${type === 'number' ? 'step="any"' : ''}>`);
 
+                            inp.attr({'aria-label': placeholder, 'data-ac-channel': id});
                             inp.on('input', () => scope.handleCustomInput());
                             inp.on('keydown', (e) => e.stopPropagation());
 
@@ -18080,28 +20437,187 @@ function initializeLightManagerPlugin() {
                         if (format === 'HEX') {
                             createInput('hex', '#HEX', 'text');
                         } else if (format === 'RGB') {
-                            createInput('r', 'R'); createInput('g', 'G'); createInput('b', 'B'); createInput('a', 'A');
+                            createInput('r', 'R'); createInput('g', 'G'); createInput('b', 'B'); if (this.hasAlpha) createInput('a', 'A');
                         } else if (format === 'HSL') {
-                            createInput('h', 'H'); createInput('s', 'S%'); createInput('l', 'L%'); createInput('a', 'A');
+                            createInput('h', 'H'); createInput('s', 'S%'); createInput('l', 'L%'); if (this.hasAlpha) createInput('a', 'A');
                         } else if (format === 'HSV') {
-                            createInput('h', 'H'); createInput('s', 'S%'); createInput('v', 'V%'); createInput('a', 'A');
+                            createInput('h', 'H'); createInput('s', 'S%'); createInput('v', 'V%'); if (this.hasAlpha) createInput('a', 'A');
                         }
                         this.updateAdvancedUI(this.value);
                     };
-
-                    // Cycle the editing format when the mode button is clicked.
-                    this.modeBtn.on('click', () => {
-                        this.currentFormatIndex = (this.currentFormatIndex + 1) % this.formats.length;
-                        let newFormat = this.formats[this.currentFormatIndex];
-                        this.modeBtn.text(newFormat);
-                        this.buildInputLayout(newFormat);
-                    });
 
                     // Initial setup.
                     this.buildInputLayout(this.formats[this.currentFormatIndex]);
 
                     // Inject into the popup.
                     pickerContainer.find(".sp-input-container").after(this.ui_wrapper);
+                    const footer = pickerContainer.find('.sp-button-container');
+                    footer.find('a').each((_, action) => action.setAttribute('aria-label', action.title));
+                    footer[0].addEventListener('click', event => {
+                        if (!event.target.closest('.sp-choose') || this.inputs.hex?.attr('aria-invalid') !== 'true') return;
+                        event.preventDefault();
+                        event.stopImmediatePropagation();
+                        this.inputs.hex[0].focus();
+                    }, true);
+                    footer.on('keydown', 'a', event => {
+                        if (event.key !== ' ') return;
+                        event.preventDefault();
+                        event.currentTarget.click();
+                    });
+
+                    this.swatchTabs = $('<div class="ac-tabs" role="tablist"></div>').attr('aria-label', translateLightManager('light_manager.picker.color'));
+                    this.swatchLibrary = $('<div class="ac-library" role="tabpanel" hidden></div>').attr('id', this.id + '_library');
+                    const paletteLabel = translateLightManager('light_manager.picker.palette_choice');
+                    this.paletteSelect = this.createPickerChoice('palette', paletteLabel, '', () => this.colorPalettes.map((palette, index) => ({value: index, label: palette.name})),
+                        () => this.selectedPaletteIndex, index => {
+                            this.selectedPaletteIndex = index;
+                            this.paletteSelect.find('.ac-choice-value').text(this.colorPalettes[index].name);
+                            this.renderSwatches();
+                        }).prop('hidden', true);
+                    this.swatchGrid = $('<div class="ac-swatches" role="group"></div>');
+                    this.swatchLibrary.append(this.paletteSelect, this.swatchGrid);
+                    pickerContainer.find('.sp-top').attr({
+                        id: this.id + '_color', role: 'tabpanel', 'aria-labelledby': this.id + '_tab_color'
+                    }).before(this.swatchTabs).after(this.swatchLibrary);
+                    this.swatchTabs.on('keydown', 'button', event => {
+                        const tabs = this.swatchTabs.find('button').get();
+                        const index = tabs.indexOf(event.currentTarget);
+                        const next = {ArrowLeft: (index + tabs.length - 1) % tabs.length, ArrowRight: (index + 1) % tabs.length, Home: 0, End: tabs.length - 1}[event.key];
+                        if (next === undefined) return;
+                        event.preventDefault();
+                        tabs[next].click();
+                        tabs[next].focus();
+                    });
+                    this.swatchGrid.on('keydown', 'button', event => {
+                        const cells = this.swatchGrid.find('button').get();
+                        const index = cells.indexOf(event.currentTarget);
+                        const next = {ArrowLeft: index-1, ArrowRight: index+1, ArrowUp: index-6, ArrowDown: index+6, Home: 0, End: cells.length-1}[event.key];
+                        if (next === undefined) return;
+                        event.preventDefault();
+                        const cell = cells[Math.max(0, Math.min(cells.length - 1, next))];
+                        cells.forEach(button => button.tabIndex = button === cell ? 0 : -1);
+                        cell.focus();
+                    });
+                    this.refreshSwatchSources();
+                    this.jq.spectrum('reflow');
+                }
+
+                createPickerChoice(id, label, initial, options, current, select) {
+                    const button = $('<button type="button" class="ac-select ac-choice"></button>').attr({
+                        'aria-label': label, title: label, 'aria-haspopup': 'menu', 'aria-expanded': 'false'
+                    });
+                    const value = $('<span class="ac-choice-value"></span>').text(initial);
+                    button.append(value, createLightflowMenuCaret());
+                    button.on('click', event => {
+                        event.stopPropagation();
+                        if (this.choiceMenu) { this.choiceMenu.hide(); return; }
+                        const menu = createLightflowDarkMenu(this.id + '_' + id, options().map(({value, label}, index) => ({
+                            id: 'color_picker_' + id + '_' + index,
+                            name: label,
+                            icon: value === current() ? 'check' : 'radio_button_unchecked',
+                            click: () => select(value)
+                        })), {
+                            class: 'lightflow-dark-menu-over-popup',
+                            onClose: () => {
+                                if (this.choiceMenu === menu) this.choiceMenu = null;
+                                button.attr('aria-expanded', 'false');
+                                if (this.popupStart && document.contains(button[0])) button[0].focus({preventScroll: true});
+                            }
+                        });
+                        // A native menu lives outside Spectrum's popup; its own choices are not outside clicks.
+                        menu.node?.addEventListener('click', event => event.stopPropagation());
+                        this.choiceMenu = menu;
+                        button.attr('aria-expanded', 'true');
+                        menu.open(button[0]);
+                    });
+                    return button;
+                }
+
+                refreshSwatchSources() {
+                    const normalize = list => {
+                        if (!Array.isArray(list)) return [];
+                        const colors = new Set();
+                        for (const value of list) {
+                            if (typeof value !== 'string') continue;
+                            const color = tinycolor(value);
+                            if (color.isValid()) colors.add(color.toHexString());
+                        }
+                        return [...colors];
+                    };
+                    const nativeColors = globalThis.ColorPanel;
+                    const history = nativeColors?.panel?.vue?.history ?? nativeColors?.panel?.vue?.$data?.history;
+                    this.recentColors = normalize(history);
+                    this.colorPalettes = [];
+                    const active = normalize(nativeColors?.palette);
+                    if (active.length) this.colorPalettes.push({name: translateLightManager('light_manager.picker.active_palette'), colors: active});
+                    const saved = globalThis.StateMemory?.color_palettes;
+                    if (Array.isArray(saved)) for (const palette of saved) {
+                        const colors = normalize(palette?.colors);
+                        if (colors.length && typeof palette.name === 'string' && palette.name.trim()) this.colorPalettes.push({name: palette.name, colors});
+                    }
+                    this.selectedPaletteIndex = 0;
+                    this.paletteSelect.find('.ac-choice-value').text(this.colorPalettes[0]?.name || '');
+                    this.swatchTabs.empty();
+                    for (const key of ['color', ...(this.recentColors.length ? ['recent'] : []), ...(this.colorPalettes.length ? ['palette'] : [])]) {
+                        const tab = $('<button type="button" role="tab"></button>').attr({
+                            'data-ac-tab': key, id: this.id + '_tab_' + key,
+                            'aria-controls': this.id + (key === 'color' ? '_color' : '_library')
+                        }).text(translateLightManager('light_manager.picker.' + key));
+                        tab.on('click', () => this.selectSwatchTab(key));
+                        this.swatchTabs.append(tab);
+                    }
+                    const noSources = this.swatchTabs.children().length === 1;
+                    this.swatchTabs.prop('hidden', noSources);
+                    this.jq.spectrum('container').toggleClass('ac-no-sources', noSources);
+                    this.selectSwatchTab('color');
+                }
+
+                selectSwatchTab(key) {
+                    this.swatchTab = key;
+                    this.swatchTabs.find('button').each((_, tab) => {
+                        const selected = tab.dataset.acTab === key;
+                        tab.setAttribute('aria-selected', selected ? 'true' : 'false');
+                        tab.tabIndex = selected ? 0 : -1;
+                    });
+                    this.swatchLibrary.prop('hidden', key === 'color').attr('aria-labelledby', this.id + '_tab_' + key);
+                    this.jq.spectrum('container').toggleClass('ac-library-open', key !== 'color');
+                    this.paletteSelect.prop('hidden', key !== 'palette' || this.colorPalettes.length < 2);
+                    if (key !== 'color') this.renderSwatches();
+                    this.jq.spectrum('reflow');
+                }
+
+                renderSwatches() {
+                    const colors = this.swatchTab === 'recent' ? this.recentColors : this.colorPalettes[this.selectedPaletteIndex]?.colors || [];
+                    const current = this.get().toHexString();
+                    this.swatchGrid.empty();
+                    if (!colors.length) {
+                        this.swatchGrid.append($('<p class="ac-empty"></p>').text(translateLightManager('light_manager.picker.empty')));
+                        return;
+                    }
+                    const fragment = document.createDocumentFragment();
+                    const focusColor = colors.includes(current) ? current : colors[0];
+                    for (const color of colors) {
+                        const button = document.createElement('button');
+                        button.type = 'button';
+                        button.className = 'ac-swatch';
+                        button.style.setProperty('--ac-swatch', color);
+                        button.title = color;
+                        button.setAttribute('aria-label', color);
+                        button.setAttribute('aria-pressed', color === current ? 'true' : 'false');
+                        button.tabIndex = color === focusColor ? 0 : -1;
+                        button.addEventListener('click', () => {
+                            const chosen = tinycolor(color);
+                            if (this.hasAlpha) chosen.setAlpha(this.get().getAlpha());
+                            this.set(chosen);
+                            this.handleMove(chosen);
+                            this.swatchGrid.find('button').each((_, swatch) => {
+                                swatch.tabIndex = swatch === button ? 0 : -1;
+                                swatch.setAttribute('aria-pressed', swatch === button ? 'true' : 'false');
+                            });
+                        });
+                        fragment.append(button);
+                    }
+                    this.swatchGrid[0].append(fragment);
                 }
 
                 canPickScreenColor() {
@@ -18133,6 +20649,11 @@ function initializeLightManagerPlugin() {
                         return false;
                     }
 
+                    if (this.popupStart) {
+                        this.set(sampledColor);
+                        this.handleMove(sampledColor);
+                        return true;
+                    }
                     if (typeof this.onBefore === 'function') this.onBefore();
                     try {
                         this.set(sampledColor);
@@ -18211,31 +20732,37 @@ function initializeLightManagerPlugin() {
                     let format = this.formats[this.currentFormatIndex];
 
                     if (format === 'HEX') {
-                        newColor = tinycolor(this.inputs['hex'].val());
+                        const field = this.inputs.hex;
+                        const hex = field.val().trim();
+                        const valid = /^#?(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{4}|[0-9a-f]{8})$/i.test(hex);
+                        field.attr('aria-invalid', valid ? 'false' : 'true');
+                        if (!valid) return;
+                        newColor = tinycolor(hex);
                     } else if (format === 'RGB') {
                         newColor = tinycolor({
                             r: parseFloat(this.inputs['r'].val()) || 0,
                             g: parseFloat(this.inputs['g'].val()) || 0,
                             b: parseFloat(this.inputs['b'].val()) || 0,
-                            a: parseFloat(this.inputs['a'].val() ?? 1)
+                            a: parseFloat(this.inputs['a']?.val() ?? 1)
                         });
                     } else if (format === 'HSL') {
                         newColor = tinycolor({
                             h: parseFloat(this.inputs['h'].val()) || 0,
                             s: (parseFloat(this.inputs['s'].val()) || 0) / 100,
                             l: (parseFloat(this.inputs['l'].val()) || 0) / 100,
-                            a: parseFloat(this.inputs['a'].val() ?? 1)
+                            a: parseFloat(this.inputs['a']?.val() ?? 1)
                         });
                     } else if (format === 'HSV') {
                         newColor = tinycolor({
                             h: parseFloat(this.inputs['h'].val()) || 0,
                             s: (parseFloat(this.inputs['s'].val()) || 0) / 100,
                             v: (parseFloat(this.inputs['v'].val()) || 0) / 100,
-                            a: parseFloat(this.inputs['a'].val() ?? 1)
+                            a: parseFloat(this.inputs['a']?.val() ?? 1)
                         });
                     }
 
                     if (newColor.isValid()) {
+                        if (!this.hasAlpha) newColor.setAlpha(1);
                         this.jq.spectrum("set", newColor);
                         this.handleMove(newColor, true);
                     }
@@ -18245,36 +20772,42 @@ function initializeLightManagerPlugin() {
                     if (!this.inputs || Object.keys(this.inputs).length === 0) return;
 
                     let c = tinycolor(color);
+                    this.updateHueIndicator(c);
                     let format = this.formats[this.currentFormatIndex];
 
                     if (format === 'HEX') {
-                        this.inputs['hex'].val(c.getAlpha() < 1 ? c.toHex8String() : c.toHexString());
+                        this.inputs.hex.attr('aria-invalid', 'false').val(c.getAlpha() < 1 ? c.toHex8String() : c.toHexString());
                     } else if (format === 'RGB') {
                         let rgb = c.toRgb();
                         this.inputs['r'].val(Math.round(rgb.r));
                         this.inputs['g'].val(Math.round(rgb.g));
                         this.inputs['b'].val(Math.round(rgb.b));
-                        this.inputs['a'].val(Math.round(rgb.a * 100) / 100);
+                        this.inputs['a']?.val(Math.round(rgb.a * 100) / 100);
                     } else if (format === 'HSL') {
                         let hsl = c.toHsl();
                         this.inputs['h'].val(Math.round(hsl.h));
                         this.inputs['s'].val(Math.round(hsl.s * 100));
                         this.inputs['l'].val(Math.round(hsl.l * 100));
-                        this.inputs['a'].val(Math.round(hsl.a * 100) / 100);
+                        this.inputs['a']?.val(Math.round(hsl.a * 100) / 100);
                     } else if (format === 'HSV') {
                         let hsv = c.toHsv();
                         this.inputs['h'].val(Math.round(hsv.h));
                         this.inputs['s'].val(Math.round(hsv.s * 100));
                         this.inputs['v'].val(Math.round(hsv.v * 100));
-                        this.inputs['a'].val(Math.round(hsv.a * 100) / 100);
+                        this.inputs['a']?.val(Math.round(hsv.a * 100) / 100);
                     }
+                }
+
+                updateHueIndicator(color) {
+                    const hue = tinycolor({h: color.toHsv().h, s: .75, v: .9});
+                    this.ui_wrapper?.[0]?.style.setProperty('--ac-hue', hue.toHexString());
                 }
 
                 handleMove(color, fromCustomInput = false) {
                     this.value = tinycolor(color);
-                    if (!fromCustomInput) {
-                        this.updateAdvancedUI(this.value);
-                    }
+                    if (this.popupStart) this.lastPreview = this.value.toHex8String();
+                    if (fromCustomInput) this.updateHueIndicator(this.value);
+                    else this.updateAdvancedUI(this.value);
                     if (this.onMove) {
                         this.onMove(this.value);
                     }
@@ -18297,8 +20830,17 @@ function initializeLightManagerPlugin() {
                 }
 
                 get() {
-                    this.value = this.jq.spectrum('get');
+                    const value = this.jq.spectrum('get');
+                    if (typeof value?.toHexString === 'function') this.value = value;
                     return this.value;
+                }
+
+                disposePicker() {
+                    if (this.disposingPicker) return;
+                    this.disposingPicker = true;
+                    this.jq.spectrum('cancel');
+                    this.releasePopupKey?.();
+                    this.jq.spectrum('destroy');
                 }
             }
 
@@ -18336,7 +20878,9 @@ function initializeLightManagerPlugin() {
                     this.path = document.createElement('span');
                     this.path.className = 'lightflow_texture_path';
                     text.append(label, this.path);
-                    this.node.append(this.image, this.placeholder, text, Blockbench.getIconNode(data.action_icon || 'expand_more'));
+                    const actionIcon = data.action_icon;
+                    this.node.append(this.image, this.placeholder, text,
+                        !actionIcon || actionIcon === 'expand_more' ? createLightflowMenuCaret() : Blockbench.getIconNode(actionIcon));
                     if (data.onActivate) this.node.removeAttribute('aria-haspopup');
                     bar.append(this.node);
                     this.image.onerror = () => { this.image.hidden = true; this.placeholder.hidden = false; };
@@ -18473,6 +21017,7 @@ function initializeLightManagerPlugin() {
                     if (this.options.colorpicker) this.colorpicker = this.options.colorpicker;
 
                     if (!this.colorpicker) {
+                        this.ownsColorPicker = true;
                         this.colorpicker = new AdvancedColorPicker('cp_' + this.id + '_' + guid(), {
                             name: data.label ? tl(data.label) : '',
                             value: data.value !== undefined ? data.value : (data.default || '#ffffff'),
@@ -18497,6 +21042,7 @@ function initializeLightManagerPlugin() {
                     this.colorpicker.node.classList.add('light_manager_advanced_color_control');
                     this.colorpicker.node.classList.toggle('is_expanded', expandControl);
                     const fillAvailable = expandControl && data.fill_available === true;
+                    bar.classList.toggle('lf-inline-color', !!data.label && data.inline_label === true && expandControl && !fillAvailable);
                     this.colorpicker.node.style.flex = fillAvailable ? '1 1 auto' : (expandControl ? '0 1 174px' : '0 0 auto');
                     this.colorpicker.node.style.width = fillAvailable ? '100%' : (expandControl ? '174px' : 'auto');
                     this.colorpicker.node.style.minWidth = fillAvailable ? '0' : (expandControl ? '92px' : '0');
@@ -18517,6 +21063,11 @@ function initializeLightManagerPlugin() {
 
                 getDefault() {
                     return tinycolor('#ffffff');
+                }
+
+                delete() {
+                    if (this.ownsColorPicker) this.colorpicker?.disposePicker();
+                    super.delete?.();
                 }
             };
 
@@ -18721,10 +21272,10 @@ function initializeLightManagerPlugin() {
                     }, containerChildren);
 
                     if (data.density === 'compact') this.slider_node.classList.add('lf-slider-compact');
-                    if (this.landmarks.length || data.full_track) {
+                    if (this.landmarks.length || data.full_track || typeof data.curve_sample === 'function') {
                         this.slider_node.classList.add(this.landmarks.length ? 'light_manager_marked_slider' : 'light_manager_full_track_slider');
                         this.slider_node.style.setProperty('display', 'grid', 'important');
-                        this.slider_node.style.setProperty('grid-template-columns', 'minmax(0, 1fr) 64px 24px', 'important');
+                        this.slider_node.style.setProperty('grid-template-columns', data.collapse_empty_reset && !this.resetBtn ? 'minmax(0, 1fr) 64px' : 'minmax(0, 1fr) 64px 24px', 'important');
                         this.slider_node.style.setProperty('height', 'auto', 'important');
                         this.slider_node.style.gap = '4px';
                         this.slider_node.style.position = 'relative';
@@ -18846,9 +21397,7 @@ function initializeLightManagerPlugin() {
                         }
                         iconWrapper.append(mainIcon);
 
-                        const arrowNode = document.createElement('i');
-                        arrowNode.className = 'fas fa-caret-down dropdown_arrow';
-                        arrowNode.style = 'font-size: 12px; color: var(--color-text); display: flex; align-items: center;';
+                        const arrowNode = createLightflowMenuCaret();
 
                         this.node.append(iconWrapper, arrowNode);
                         bar.append(this.node);
@@ -18935,6 +21484,16 @@ function initializeLightManagerPlugin() {
                         bar.style.background = 'transparent';
                         this.node = this.slider_node;
                         bar.append(this.node);
+                    }
+
+                    if (typeof data.curve_sample === 'function') {
+                        const plot = document.createElement('div');
+                        plot.className = 'lf-response-curve-slot';
+                        this.slider_node.append(plot);
+                        const local = value => typeof tl === 'function' && value ? tl(value) : value;
+                        this.responseCurve = mountLightflowResponseCurve(plot, {
+                            label: local(data.curve_label) || accessibleName, caption: local(data.curve_caption)
+                        });
                     }
 
                     // Native FormElement creates its toggle after build(). Move it into
@@ -19237,6 +21796,15 @@ function initializeLightManagerPlugin() {
                         this.node.title = `${baseName}${this.value}${desc}`;
                     }
 
+                    if (this.responseCurve && this.responseCurveValue !== value) {
+                        const sample = this.options.curve_sample;
+                        this.responseCurve.draw(Array.from({length: 65}, (_, index) => {
+                            const x = index / 64;
+                            return [x, sample(x, Number(value))];
+                        }));
+                        this.responseCurveValue = value;
+                    }
+
                     if (dispatch) this.change(); // Trigger Blockbench's global update.
                 }
 
@@ -19280,9 +21848,7 @@ function initializeLightManagerPlugin() {
                     this.icon_wrapper.style = `display: ${data.hide_icon ? 'none' : 'flex'}; align-items: center; margin-right: 4px;`;
                     this.icon_size = data.icon_size;
 
-                    this.arrow_node = document.createElement('i');
-                    this.arrow_node.className = 'fas fa-caret-down dropdown_arrow';
-                    this.arrow_node.style = 'font-size: 12px; color: var(--color-text); display: flex; align-items: center; margin-left: auto;';
+                    this.arrow_node = createLightflowMenuCaret();
 
                     this.value_label = document.createElement('span');
                     this.value_label.className = 'compact_dropdown_value';
@@ -19330,18 +21896,16 @@ function initializeLightManagerPlugin() {
                         }
                     });
 
-                    $(this.node).on('wheel', event => {
-                        if (this.is_disabled || document.activeElement !== this.node) return;
-                        event.preventDefault();
-                        let e = event.originalEvent;
-                        const values = enabledLightflowSelectKeys(this.options_dict);
-                        if (!values.length) return;
-                        let index = values.indexOf(this.value);
-                        index += e.deltaY < 0 ? -1 : 1;
-                        if (index < 0) index = values.length - 1;
-                        if (index >= values.length) index = 0;
-                        this.setValue(values[index]);
-                        this.change();
+                    bindLightflowDropdownWheel(this.node, {
+                        enabled: data.wheel_cycle, isDisabled: () => this.is_disabled,
+                        step: direction => {
+                            const values = enabledLightflowSelectKeys(this.options_dict);
+                            const next = adjacentLightflowDropdownValue(values, this.value, direction);
+                            if (next === undefined || next === this.value) return false;
+                            this.setValue(next);
+                            this.change();
+                            return true;
+                        }
                     });
 
                     this.updateVisuals();
@@ -19350,13 +21914,36 @@ function initializeLightManagerPlugin() {
                 open(event) {
                     if (this.is_disabled) return;
                     if (Menu.closed_in_this_click == this.id) return;
+                    if (this.options.icon_grid) {
+                        const grid = this.options.icon_grid;
+                        const editors = new Map();
+                        const prefix = 'lf_icon_grid_' + this.id;
+                        const items = LightManagerGridMenu.iconItems(editors,{
+                            id:prefix, options:grid.options, value:this.value, label:grid.label,
+                            apply:icon=>{
+                                if (!this.node.isConnected || this.is_disabled || icon===this.value) return;
+                                this.setValue(icon);
+                                this.change();
+                            }
+                        });
+                        this._lightflowSelectMenu?.delete?.();
+                        const menu = this._lightflowSelectMenu = new Menu(this.id,items,{
+                            onClose:()=>this.node.setAttribute('aria-expanded','false')
+                        });
+                        menu.open(this.node);
+                        this.node.setAttribute('aria-expanded','true');
+                        LightManagerGridMenu.decorate(menu,{itemSelector:'li[menu_item^="'+prefix+'_"]',
+                            columns:5,maxColumns:5,cellSize:32,padding:5,refined:true,iconEditors:editors,anchor:this.node});
+                        return;
+                    }
                     let scope = this;
                     let items = [];
 
                     for (let key in this.options_dict) {
                         let opt = this.options_dict[key];
                         if (opt) {
-                            if (opt.separator_before) items.push('_');
+                            if (opt.menu_section_label) items.push(new MenuSeparator(this.id + '_' + key, opt.menu_section_label));
+                            else if (opt.separator_before) items.push('_');
                             items.push({
                                 id: key,
                                 name: opt.name || key,
@@ -19374,9 +21961,15 @@ function initializeLightManagerPlugin() {
                         }
                     }
 
+                    // Optional actions belong to the menu, never to the model's values or wheel cycle.
+                    const actions = this.options.menu_actions;
+                    if (actions?.length) items.push('_', ...actions);
+                    let releasePreview;
                     let menu = new Menu(this.id, items, {
                         class: 'select_menu',
                         onClose: () => {
+                            releasePreview?.();
+                            releasePreview = null;
                             scope.node.setAttribute('aria-expanded', 'false');
                         }
                     });
@@ -19390,7 +21983,12 @@ function initializeLightManagerPlugin() {
                     this._lightflowSelectMenu = menu;
                     menu.open(this.node);
                     this.node.setAttribute('aria-expanded', 'true');
-                    if (this.options.searchable) addNativeSelectSearch(menu, this.options_dict, this.node);
+                    if (this.options.searchable) {
+                        const options = actions?.length ? {...this.options_dict, ...Object.fromEntries(
+                            actions.map(action => [action.id, {...action, always_show:true}]))} : this.options_dict;
+                        addNativeSelectSearch(menu, options, this.node, this.options.menu_search);
+                    }
+                    releasePreview = this.options.decorate_menu?.(menu.node, this.options_dict);
 
                     // Inject custom hover and selection styles
                     let styleBlock = document.createElement('style');
@@ -19455,7 +22053,7 @@ function initializeLightManagerPlugin() {
                 }
 
                 updateVisuals() {
-                    let opt = this.options_dict[this.value];
+                    let opt = this.options_dict[this.value] || (this.options.icon_grid && {name:this.value, icon:this.value});
                     if (!opt) return;
 
                     let baseName = this.options.label ? (typeof tl !== 'undefined' ? tl(this.options.label) : this.options.label) + ': ' : '';
@@ -19463,7 +22061,7 @@ function initializeLightManagerPlugin() {
                     let desc = (this.options.description /*&& !this.options.label*/) ? '\n' + (typeof tl !== 'undefined' ? tl(this.options.description) : this.options.description) : '';
                     this.node.title = `${baseName}${optName}${desc}`;
                     this.node.setAttribute('aria-label', `${baseName}${optName}`);
-                    this.value_label.textContent = optName;
+                    this.value_label.textContent = opt.short_name || optName;
 
                     this.icon_wrapper.innerHTML = '';
                     const hasIcon = opt.icon !== undefined && opt.icon !== null && opt.icon !== '';
@@ -19586,17 +22184,76 @@ function initializeLightManagerPlugin() {
                     this.node = this.select_input.node;
                     this.node.classList.remove('half');
                     this.node.classList.add('light_manager_enum_select_input');
-                    // SelectInput is a div in desktop Blockbench. Preserve its native
-                    // menu while providing the same keyboard access as a select.
+                    // Keep Blockbench's field and keyboard behavior. A themed
+                    // dropdown needs its own native Menu because SelectInput does
+                    // not expose a menu class.
+                    if (!data.open_picker && (data.menu_class === LIGHTFLOW_DARK_MENU_CLASS || data.text_only_menu === true)) {
+                        this.node.addEventListener('click', event => {
+                            event.stopImmediatePropagation();
+                            if (this.is_disabled || Menu.closed_in_this_click === this.id) return;
+                            const items = this.values.map(key => {
+                                const option = this.options_dict[key];
+                                return {
+                                    id: key, name: option.name || key,
+                                    icon: data.text_only_menu ? option.icon ?? null : option.icon || (key === this.value ? 'far.fa-dot-circle' : 'far.fa-circle'),
+                                    condition: option.condition, marked: key === this.value,
+                                    click: () => {
+                                        if (this.is_disabled || key === this.value) return;
+                                        data.onBefore?.();
+                                        try { this.setValue(key); this.change(); }
+                                        finally { data.onAfter?.(); }
+                                    }
+                                };
+                            });
+                            this._darkMenu?.delete?.();
+                            const searchTextOnly=data.text_only_menu&&items.length>8;
+                            const menuOptions={
+                                class: 'select_menu',
+                                searchable: !data.text_only_menu&&items.length>16,
+                                onClose: () => {
+                                    this.node.setAttribute('aria-expanded', 'false');
+                                    data.onMenuClose?.();
+                                }
+                            };
+                            const menu = this._darkMenu = data.menu_class===LIGHTFLOW_DARK_MENU_CLASS
+                                ? createLightflowDarkMenu(this.id,items,menuOptions) : new Menu(this.id,items,menuOptions);
+                            menu.node.style.minWidth = this.node.clientWidth + 'px';
+                            if(data.text_only_menu)menu.node.classList.add('lf-text-only-enum-menu');
+                            if(searchTextOnly)Object.assign(menu.node.style,{maxHeight:'320px',overflowY:'auto'});
+                            menu.open(this.node);
+                            data.onMenuOpen?.(menu);
+                            this.node.setAttribute('aria-expanded', 'true');
+                            if(searchTextOnly){
+                                addNativeSelectSearch(menu,Object.fromEntries(items.map(item=>[item.id,item])),this.node,{placeholder:data.search_placeholder});
+                                menu.node.style.maxHeight=Math.min(320,parseFloat(menu.node.style.maxHeight)||320)+'px';
+                            }
+                        }, true);
+                        this.node.setAttribute('aria-expanded', 'false');
+                    }
+                    if(data.open_picker){
+                        this.node.addEventListener('click',event=>{
+                            event.stopImmediatePropagation();
+                            if(this.is_disabled)return;
+                            if(this._customPicker){this._customPicker.close(true);return;}
+                            this.node.setAttribute('aria-expanded','true');
+                            this._customPicker=data.open_picker(this.node,this.value,next=>{
+                                if(this.is_disabled||next===this.value)return;
+                                data.onBefore?.();try{this.setValue(next);this.change();}finally{data.onAfter?.();}
+                            },()=>{
+                                this._customPicker=null;this.node.setAttribute('aria-expanded','false');
+                            });
+                        },true);
+                    }
                     this.node.tabIndex = 0;
                     this.node.setAttribute('role', 'button');
-                    this.node.setAttribute('aria-haspopup', 'menu');
+                    this.node.setAttribute('aria-haspopup', data.open_picker?'dialog':'menu');
                     this.node.addEventListener('keydown', event => {
                         if (this.is_disabled) return;
                         if (event.key === 'Enter' || event.key === ' ') {
                             event.preventDefault(); event.stopPropagation(); this.node.click();
                         } else if (['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) {
                             event.preventDefault(); event.stopPropagation();
+                            if(data.open_picker){if(!this._customPicker)this.node.click();return;}
                             const index = this.values.indexOf(this.value);
                             const next = event.key === 'Home' ? 0 : event.key === 'End' ? this.values.length - 1
                                 : Math.max(0, Math.min(this.values.length - 1, index + (event.key === 'ArrowDown' ? 1 : -1)));
@@ -19604,6 +22261,19 @@ function initializeLightManagerPlugin() {
                             if (typeof data.onBefore === 'function') data.onBefore();
                             try { this.setValue(this.values[next]); this.change(); }
                             finally { if (typeof data.onAfter === 'function') data.onAfter(); }
+                        }
+                    });
+                    bindLightflowDropdownWheel(this.node, {
+                        enabled: data.wheel_cycle,
+                        isDisabled: () => this.is_disabled,
+                        isOpen: () => !!this._customPicker || Menu.open?.id === this.id,
+                        step: direction => {
+                            const next = adjacentLightflowDropdownValue(enabledLightflowSelectKeys(this.options_dict), this.value, direction);
+                            if (next === undefined || next === this.value) return false;
+                            data.onBefore?.();
+                            try { this.setValue(next); this.change(); }
+                            finally { data.onAfter?.(); }
+                            return true;
                         }
                     });
                     this.node.setAttribute('aria-label', typeof tl !== 'undefined'
@@ -19623,7 +22293,13 @@ function initializeLightManagerPlugin() {
                         fontWeight: '400',
                         color: 'var(--color-text)'
                     });
-                    bar.append(this.node);
+                    const controlBar = data.inline_label && label ? document.createElement('div') : bar;
+                    if (controlBar !== bar) {
+                        bar.classList.add('lf-inline-enum');
+                        controlBar.className = 'lf-inline-enum-control';
+                        bar.append(controlBar);
+                    }
+                    controlBar.append(this.node);
 
                     if (data.resettable) {
                         this.reset_button = document.createElement('div');
@@ -19654,7 +22330,7 @@ function initializeLightManagerPlugin() {
                             event.preventDefault();
                             this.reset_button.click();
                         });
-                        bar.append(this.reset_button);
+                        controlBar.append(this.reset_button);
                     }
                     this.setValue(this.value);
                 }
@@ -19681,6 +22357,13 @@ function initializeLightManagerPlugin() {
                     this.reset_button.style.display = changed ? '' : 'none';
                     this.reset_button.tabIndex = changed ? 0 : -1;
                     this.reset_button.setAttribute('aria-hidden', changed ? 'false' : 'true');
+                }
+
+                delete() {
+                    this._customPicker?.close();
+                    this._darkMenu?.delete?.();
+                    this._darkMenu = null;
+                    super.delete();
                 }
 
                 getValue() { return this.value; }
@@ -19877,14 +22560,11 @@ function initializeLightManagerPlugin() {
                     bar.style.setProperty('height', 'auto', 'important');
                     bar.style.setProperty('min-height', '0', 'important');
                     bar.style.setProperty('align-items', 'stretch', 'important');
-                    this.node.style.display = 'grid';
-                    this.node.style.gridTemplateColumns = 'repeat(auto-fit, minmax(30px, 1fr))';
-                    this.node.style.gap = '1px';
-                    this.node.style.border = '0';
-                    this.node.style.background = 'transparent';
+                    this.node.classList.add('lf-icon-palette');
                     Object.values(this.button_nodes).forEach(button => {
-                        Object.assign(button.style, { minWidth: '0', height: '30px', padding: '3px', border: '0', borderRadius: 'var(--lf-radius-control, 8px)' });
-                        button.querySelector('.icon')?.style.setProperty('margin', '0');
+                        // Square swatches do not inherit the segmented divider or edge radii.
+                        button.style.removeProperty('border');
+                        button.style.removeProperty('border-radius');
                         button.addEventListener('keydown', event => {
                             if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
                         });
@@ -19903,8 +22583,14 @@ function initializeLightManagerPlugin() {
                     this.customInput.type = 'text';
                     this.customInput.value = value;
                     this.customInput.setAttribute('aria-label', translateLightManager('light_manager.ui.custom_icon'));
-                    this.customInput.style.cssText = 'width:100%;min-width:0;margin:5px 0 0';
-                    this.customInput.addEventListener('input', () => { this.setValue(this.customInput.value); this.change(); });
+                    this.customInput.className = 'lf-custom-icon-input';
+                    this.customInput.addEventListener('input', () => {
+                        this.setValue(this.customInput.value, false);
+                        this.change();
+                    });
+                    this.customInput.addEventListener('blur', () => {
+                        if (this.customInput.value !== this.value) this.customInput.value = this.value;
+                    });
                     details.append(summary, this.customInput);
                     const label = document.createElement('span');
                     label.textContent = typeof tl === 'function' ? tl(this.options.label || 'generic.icon') : (this.options.label || 'Icon');
@@ -19913,7 +22599,7 @@ function initializeLightManagerPlugin() {
                     bar.append(wrapper);
                     this.setValue(value);
                 }
-                setValue(value) {
+                setValue(value, syncInput = true) {
                     this.value = String(value || 'texture');
                     if (!this.options_dict) return;
                     if (this.options_dict[this.value] && this.value !== 'current') this.selected = [this.value];
@@ -19922,12 +22608,13 @@ function initializeLightManagerPlugin() {
                         this.selected = ['current'];
                         const button = this.button_nodes?.current;
                         if (button) {
-                            button.replaceChildren(Blockbench.getIconNode(this.currentIcon));
-                            button.querySelector('.icon')?.style.setProperty('margin', '0');
+                            const glyph = Blockbench.getIconNode(this.currentIcon);
+                            glyph.classList.add('horizontal_select_icon');
+                            button.replaceChildren(glyph);
                         }
                     }
                     super.updateVisuals();
-                    if (this.customInput) this.customInput.value = this.value;
+                    if (syncInput && this.customInput && this.customInput.value !== this.value) this.customInput.value = this.value;
                 }
                 updateVisuals() {
                     const key = this.selected?.[0];
@@ -20391,7 +23078,8 @@ function initializeLightManagerPlugin() {
                     this.node = document.createElement('div');
                     this.node.className = 'tool widget custom_checkbox';
                     this.node.tabIndex = this.isStaticHeading ? -1 : 0;
-                    this.node.setAttribute('role', this.isStaticHeading ? 'heading' : data.variant === 'group' ? 'button' : this.presentation === 'switch' ? 'switch' : 'checkbox');
+                    this.node.setAttribute('role', this.isStaticHeading ? 'heading' : data.variant === 'group' || this.presentation === 'icon-action' ? 'button' : this.presentation === 'switch' ? 'switch' : 'checkbox');
+                    if (this.presentation === 'icon-action') this.node.classList.add('lf-effect-icon-action');
                     if (this.isStaticHeading) {
                         this.node.setAttribute('aria-level', '3');
                         this.node.classList.add('light_manager_static_heading');
@@ -20422,12 +23110,11 @@ function initializeLightManagerPlugin() {
                         alignItems: 'center',
                         justifyContent: 'center',
                         flexShrink: '0',
-                        // Slightly larger than the icon to prevent cropping during bounce animation
                         width: `calc(${this.icon_size} + 10px)`,
                         height: `calc(${this.icon_size} + 10px)`,
                         backgroundColor: this.value ? this.background_on : this.background_off,
                         borderRadius: (this.background_on !== 'transparent' || this.background_off !== 'transparent') ? '4px' : '0',
-                        transition: 'background-color 0.25s ease'
+                        transition: 'background-color var(--lf-control-motion, 120ms) ease'
                     });
 
                     if (data.variant !== 'group' && this.presentation === 'switch') {
@@ -20443,11 +23130,11 @@ function initializeLightManagerPlugin() {
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
-                        transformOrigin: 'center', // Perfect center scaling
-                        transition: 'color 0.25s ease, transform 0.15s cubic-bezier(0.2, 1.5, 0.4, 1)'
+                        transition: 'color var(--lf-control-motion, 120ms) ease'
                     });
 
                     this.icon_wrapper.append(this.icon_node);
+                    if (data.disclosure_toggle || data.disclosure_lock_when) this.icon_wrapper.classList.add('lf-disclosure-chevron');
                     if (this.isStaticHeading) this.icon_wrapper.style.display = 'none';
 
                     this.label_node = document.createElement('span');
@@ -20563,7 +23250,7 @@ function initializeLightManagerPlugin() {
 
                     // Click Event Listener
                     this.node.addEventListener('click', event => {
-                        if (this.is_disabled || this.isStaticHeading) return;
+                        if (this.is_disabled || this.isStaticHeading || this.isDisclosureLocked()) return;
                         this.onBefore?.(event);
                         try {
                             this.setValue(!this.value);
@@ -20572,7 +23259,7 @@ function initializeLightManagerPlugin() {
                         }
                     });
                     this.node.addEventListener('keydown', event => {
-                        if (this.is_disabled || this.isStaticHeading) return;
+                        if (this.is_disabled || this.isStaticHeading || this.isDisclosureLocked()) return;
                         if (event.key === 'Enter' || event.key === ' ') {
                             event.preventDefault();
                             event.stopPropagation();
@@ -20589,15 +23276,40 @@ function initializeLightManagerPlugin() {
                     this.updateVisuals(false);
                 }
 
+                isDisclosureLocked() {
+                    const toggle = this.options.disclosure_toggle;
+                    return (typeof this.options.disclosure_lock_when === 'function' && !!this.options.disclosure_lock_when(this.form)) ||
+                        (!!toggle && this.form?.form_data?.[toggle]?.getValue?.() === false);
+                }
+
+                syncDisclosureAvailability() {
+                    if (!this.node || !(this.options.disclosure_toggle || this.options.disclosure_lock_when)) return;
+                    const locked = this.isDisclosureLocked();
+                    if (this.node.classList.contains('lf-disclosure-locked') !== locked) this.updateVisuals(false);
+                }
+
                 updateVisuals(animate = true) {
-                    const currentIcon = this.value ? this.icon_on : this.icon_off;
-                    const currentColor = this.value ? this.icon_color_on : this.icon_color_off;
-                    const currentBackground = this.value ? this.background_on : this.background_off;
-                    if (this.isStaticHeading) {
+                    const locked = this.isDisclosureLocked();
+                    const value = this.value && !locked;
+                    if (this.options.disclosure_toggle || this.options.disclosure_lock_when) {
+                        this.node.classList.toggle('lf-disclosure-locked', locked);
+                        this.node.setAttribute('aria-disabled', String(locked || !!this.is_disabled));
+                        this.node.tabIndex = locked ? -1 : 0;
+                    }
+                    const currentIcon = value ? this.icon_on : this.icon_off;
+                    const currentColor = value ? this.icon_color_on : this.icon_color_off;
+                    const currentBackground = value ? this.background_on : this.background_off;
+                    if (this.presentation === 'icon-action') {
+                        const action = value ? this.options.action_label_on : this.options.action_label_off;
+                        const label = tl(action || this.options.label);
+                        this.node.setAttribute('aria-label', label);
+                        this.node.title = label;
+                        this.node.classList.toggle('lf-action-current', value);
+                    } else if (this.isStaticHeading) {
                         this.node.removeAttribute('aria-expanded');
                         this.node.removeAttribute('aria-checked');
                     } else {
-                        this.node.setAttribute(this.options.variant === 'group' ? 'aria-expanded' : 'aria-checked', this.value ? 'true' : 'false');
+                        this.node.setAttribute(this.options.variant === 'group' ? 'aria-expanded' : 'aria-checked', value ? 'true' : 'false');
                     }
 
                     // Reset classes
@@ -20618,19 +23330,10 @@ function initializeLightManagerPlugin() {
                     this.icon_wrapper.style.backgroundColor = currentBackground;
                     this.icon_wrapper.style.borderRadius = (this.background_on !== 'transparent' || this.background_off !== 'transparent') ? '4px' : '0';
 
-                    // Trigger scale "pop" animation
-                    if (animate) {
-                        this.icon_node.style.transform = 'scale(0.7)';
-                        scheduleLightManagerTimeout(() => {
-                            this.icon_node.style.transform = 'scale(1)';
-                        }, 50); // Slight delay allows the browser to register the transform change
-                    } else {
-                        this.icon_node.style.transform = 'scale(1)';
-                    }
                 }
 
                 getValue() {
-                    return this.value;
+                    return this.isDisclosureLocked() ? false : this.value;
                 }
 
                 setValue(val, dispatch = true) {
@@ -20677,8 +23380,9 @@ function initializeLightManagerPlugin() {
                     this.input = document.createElement('input');
                     this.input.type = 'text';
                     this.input.inputMode = 'search';
-                    this.input.placeholder = !data.placeholder || ['Find setting', 'Search'].includes(data.placeholder) ? translateLightManager('light_manager.ui.search') : tl(data.placeholder);
-                    this.input.setAttribute('aria-label', this.input.placeholder);
+                    const settingsSearch = !data.placeholder || ['Find setting', 'Search'].includes(data.placeholder);
+                    this.input.placeholder = settingsSearch ? translateLightManager('light_manager.ui.search_short') : tl(data.placeholder);
+                    this.input.setAttribute('aria-label', settingsSearch ? translateLightManager('light_manager.ui.search') : this.input.placeholder);
                     this.input.autocomplete = 'off';
                     this.input.style.setProperty('flex', '1 1 0', 'important');
                     this.input.style.setProperty('width', '0', 'important');
@@ -20896,26 +23600,34 @@ function initializeLightManagerPlugin() {
                         const filtering = !!this.value.trim() || this.filter_mode !== 'all';
                         const expanded = Object.assign({}, result);
                         candidates.forEach(element => {
-                            if (element.options.variant === 'group') expanded[element.id] = true;
+                            if (element.options.variant === 'group') expanded[element.id] = !element.isDisclosureLocked?.();
                         });
                         let parent = null;
                         let parentActive = false;
+                        let parentElement = null;
                         const rows = candidates.map(element => {
                             const options = element.options || {};
                             const group = options.variant === 'group';
+                            if (options.ends_group) {
+                                parent = parentElement = null;
+                                parentActive = false;
+                            }
                             if (group) {
                                 parent = element.id;
+                                parentElement = element;
                                 parentActive = LightflowUIState.fieldState(options, element.getValue?.(), result).active;
                             }
                             let applicable = true;
                             const favorite = this.favorites.has(element.id);
                             try { applicable = Condition(element.condition, filtering ? expanded : result); } catch (_) { /* Keep the native fallback. */ }
+                            const owner = options.search_parent ? this.form.form_data?.[options.search_parent] : parentElement;
+                            if (!group && owner?.isDisclosureLocked?.() && (owner.options.disclosure_action || owner.options.disclosure_toggle) !== element.id) applicable = false;
                             if (!filtering && options.panel_category_visible === false) applicable = false;
                             const state = LightflowUIState.fieldState(options, element.getValue?.(), result);
                             if (!group && options.active === undefined && typeof element.getValue?.() !== 'boolean') state.active = parentActive;
                             try { if (options.disable || (options.disable_condition !== undefined && Condition(options.disable_condition, expanded))) state.active = false; } catch (_) { }
                             return Object.assign({
-                                id: element.id, group, parent: group ? null : parent,
+                                id: element.id, group, parent: options.search_parent || (group ? null : parent),
                                 text: `${options.label || ''} ${options.description || ''} ${options.search_terms || ''} ${element.bar.textContent || ''} ${element.bar.title || ''}`,
                                 applicable, favorite
                             }, state);
@@ -20945,7 +23657,7 @@ function initializeLightManagerPlugin() {
                                     element.searchOriginNode.style.display = showOrigin ? '' : 'none';
                                 }
                                 element.bar.classList.toggle('lightflow_search_expanded', filtering && visible);
-                                const expanded = (filtering && visible) || !!element.getValue?.();
+                                const expanded = !element.isDisclosureLocked?.() && ((filtering && visible) || !!element.getValue?.());
                                 if (!element.isStaticHeading) {
                                     element.node?.setAttribute('aria-expanded', String(expanded));
                                     if (element.icon_node) element.icon_node.textContent = expanded ? element.icon_on : element.icon_off;
@@ -20958,6 +23670,7 @@ function initializeLightManagerPlugin() {
                         this.clear_button.hidden = !filtering;
                         this.clear_button.style.setProperty('display', filtering ? 'grid' : 'none', 'important');
                         this.collapse_button.disabled = filtering;
+                        this.form.refreshLightflowGroupedRows?.();
                     };
                     this.applyFilter = applyFilter;
                     this.input.addEventListener('input', () => {
@@ -21094,7 +23807,7 @@ function initializeLightManagerPlugin() {
                         flexShrink: '0',
                         margin: '0',
                         position: 'relative', // Keep the tooltip positioned against this control.
-                        transition: this.animate_click ? 'background 0.2s ease, color 0.2s ease' : 'none'
+                        transition: this.animate_click ? 'background-color var(--lf-control-motion, 120ms) ease, color var(--lf-control-motion, 120ms) ease' : 'none'
                     });
 
                     const tooltipText = data.title || data.description || data.label;
@@ -21111,7 +23824,7 @@ function initializeLightManagerPlugin() {
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
-                        transition: this.animate_click ? 'transform 0.15s cubic-bezier(0.2, 1.5, 0.4, 1)' : 'none'
+                        transition: this.animate_click ? 'color var(--lf-control-motion, 120ms) ease' : 'none'
                     });
 
                     if (!this.action) this.toggle_btn.append(this.icon_node);
@@ -21175,7 +23888,7 @@ function initializeLightManagerPlugin() {
                             display: 'flex',
                             alignItems: 'center',
                             justifyContent: 'center',
-                            transition: this.animate_click ? 'transform 0.15s cubic-bezier(0.2, 1.5, 0.4, 1)' : 'none'
+                            transition: this.animate_click ? 'color var(--lf-control-motion, 120ms) ease' : 'none'
                         });
                         this.icon_node.replaceWith(customIconNode);
                         this.icon_node = customIconNode;
@@ -21185,14 +23898,7 @@ function initializeLightManagerPlugin() {
                         this.icon_node.innerText = currentIcon;
                     }
 
-                    if (this.animate_click && triggerAnimation) {
-                        this.icon_node.style.transform = 'scale(0.6)';
-                        scheduleLightManagerTimeout(() => {
-                            this.icon_node.style.transform = 'scale(1)';
-                        }, 50);
-                    } else {
-                        this.icon_node.style.transform = 'scale(1)';
-                    }
+
                 }
 
                 getValue() { return this.action ? !!this.action.value : this.value; }
@@ -21299,7 +24005,7 @@ function initializeLightManagerPlugin() {
                         cursor: 'pointer',
                         flexShrink: data.text ? '1' : '0',
                         position: 'relative',
-                        transition: this.animate_click ? 'background 0.2s ease, color 0.2s ease' : 'none'
+                        transition: this.animate_click ? 'background-color var(--lf-control-motion, 120ms) ease, color var(--lf-control-motion, 120ms) ease' : 'none'
                     });
 
                     const icon = Blockbench.getIconNode(data.icon || 'tune');
@@ -21309,7 +24015,7 @@ function initializeLightManagerPlugin() {
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
-                        transition: this.animate_click ? 'transform 0.15s cubic-bezier(0.2, 1.5, 0.4, 1)' : 'none'
+                        transition: this.animate_click ? 'color var(--lf-control-motion, 120ms) ease' : 'none'
                     });
                     this.node.append(icon);
 
@@ -21320,19 +24026,20 @@ function initializeLightManagerPlugin() {
                         textNode.style.minWidth = '0';
                         textNode.style.overflowWrap = 'anywhere';
                         textNode.style.lineHeight = '1.3';
+                        if (data.text_single_line === true) {
+                            this.node.style.setProperty('width', '100%', 'important');
+                            this.node.style.setProperty('padding-inline', '5px', 'important');
+                            this.node.style.setProperty('gap', '4px', 'important');
+                            textNode.style.setProperty('font-size', '12px', 'important');
+                            textNode.style.setProperty('white-space', 'nowrap', 'important');
+                            textNode.style.overflow = 'hidden';
+                            textNode.style.textOverflow = 'ellipsis';
+                        }
                         this.node.append(textNode);
                     }
 
                     const trigger = event => {
                         if (this.is_disabled) return;
-
-                        // Trigger the click animation.
-                        if (this.animate_click) {
-                            icon.style.transform = 'scale(0.6)';
-                            scheduleLightManagerTimeout(() => {
-                                icon.style.transform = 'scale(1)';
-                            }, 50);
-                        }
 
                         if (typeof data.click === 'function') data.click(event, this);
                     };
@@ -21842,6 +24549,7 @@ function initializeLightManagerPlugin() {
                                     'aria-valuenow': String(val)
                                 });
                                 const editor = nativeSlider.jq_inner.get(0);
+                                editor.style.boxShadow = 'none';
                                 const isTyping = () => editor.classList.contains('editing');
                                 const startNativeInput = nativeSlider.startInput.bind(nativeSlider);
                                 nativeSlider.startInput = () => {
@@ -24024,8 +26732,8 @@ function initializeLightManagerPlugin() {
                     this.input=document.createElement('input');this.input.type='text';this.input.className='focusable_input';this.input.placeholder=this.options.placeholder??'minecraft:stone';
                     if(this.options.label){const label=document.createElement('label');label.textContent=tl(this.options.label);this.input.id='lf_block_input_'+(++lightflowControlInstance);label.htmlFor=this.input.id;label.className='lf-block-label';bar.append(label);}
                     this.input.setAttribute('role','combobox');this.input.setAttribute('aria-autocomplete','list');this.input.setAttribute('aria-expanded','false');this.input.setAttribute('aria-label',tl(this.options.label||this.options.accessible_label||'Block identifier'));
-                    this.browseButton=document.createElement('button');this.browseButton.type='button';this.browseButton.className='lf-block-inventory';this.browseButton.append(Blockbench.getIconNode('expand_more'));this.browseButton.setAttribute('aria-label',tl(this.options.browse_label||(String(window.Language?.code||'').startsWith('es')?'Mostrar bloques':'Show blocks')));this.browseButton.addEventListener('click',()=>{if(this.popup)this.close();else {this.open(true);this.input.focus();}});
-                    this.pickButton=document.createElement('button');this.pickButton.type='button';this.pickButton.className='lf-block-inventory';this.pickButton.append(Blockbench.getIconNode('apps'));this.pickButton.setAttribute('aria-label',String(window.Language?.code||'').startsWith('es')?'Abrir inventario de bloques':'Open block inventory');this.pickButton.title=this.pickButton.getAttribute('aria-label');
+                    this.browseButton=document.createElement('button');this.browseButton.type='button';this.browseButton.className='lf-block-inventory';this.browseButton.classList.add('lf-block-caret-button');this.browseButton.append(createLightflowMenuCaret());this.browseButton.setAttribute('aria-haspopup','listbox');this.browseButton.setAttribute('aria-expanded','false');this.browseButton.setAttribute('aria-label',tl(this.options.browse_label||(String(window.Language?.code||'').startsWith('es')?'Mostrar bloques':'Show blocks')));this.browseButton.addEventListener('click',()=>{if(this.popup)this.close();else {this.open(true);this.input.focus();}});
+                    this.pickButton=document.createElement('button');this.pickButton.type='button';this.pickButton.className='lf-block-inventory';this.pickButton.append(Blockbench.getIconNode(this.options.pick_icon||LIGHTFLOW_GRASSBLOCK_ICON));this.pickButton.setAttribute('aria-label',String(window.Language?.code||'').startsWith('es')?'Abrir inventario de bloques':'Open block inventory');this.pickButton.title=this.pickButton.getAttribute('aria-label');
                     this.pickButton.addEventListener('click',()=>{if(this.is_disabled||this.options.readonly)return;this.close();this.options.pick?.(value=>{if(!this.node.isConnected)return;this.setValue(typeof value==='string'?value:value.block||value.id||'');this.change();this.input.focus();});});
                     this.pickButton.hidden=typeof this.options.pick!=='function';
                     this.input.addEventListener('input',()=>{this.updateIcon(this.input.value);this.open();});this.input.addEventListener('change',()=>this.commitManual());this.input.addEventListener('click',()=>this.open());
@@ -24035,22 +26743,22 @@ function initializeLightManagerPlugin() {
                 getValue(){return this.input?.value??this.value;}
                 commitManual(){if(this.is_disabled||this.options.readonly)return;const value=this.input.value;if(value===this.value)return;this.value=value;this.updateIcon();this.change();}
                 setValue(value){this.value=String(value??'');this.input.value=this.value;this.updateIcon();}
-                updateIcon(value=this.value){this.preview.replaceChildren();const icon=this.options.iconForValue?.(value)||Blockbench.getIconNode(this.options.default_icon||'deployed_code');if(icon instanceof HTMLElement)this.preview.append(icon);}
+                updateIcon(value=this.value){this.preview.replaceChildren();const icon=this.options.iconForValue?.(value,{surface:'field'})||Blockbench.getIconNode(this.options.default_icon||LIGHTFLOW_BLOCK_ICON);if(icon instanceof HTMLElement)this.preview.append(icon);}
                 choose(item){if(!item||this.is_disabled||this.options.readonly){this.close();return;}this.setValue(typeof item==='string'?item:item.id);this.close();this.change();this.input.focus();}
                 open(all=false){
                     if(this.is_disabled||this.options.readonly)return;this.close();
                     const source=typeof this.options.options==='function'?this.options.options():this.options.options||[];
                     const query=all?'':this.input.value.trim().toLowerCase();this.items=Array.from(source).filter(item=>{const id=typeof item==='string'?item:item.id;return !query||String(id+' '+(item.name||'')).toLowerCase().includes(query);}).slice(0,30);if(!this.items.length)return;
                     this.active=-1;this.popup=document.createElement('div');this.popup.className='lf-block-options lf-controls';this.popup.id='lf_block_options_'+(++lightflowControlInstance);this.popup.setAttribute('role','listbox');this.popup.setAttribute('aria-label',this.input.getAttribute('aria-label'));this.popup.style.width=Math.max(220,this.node.getBoundingClientRect().width)+'px';
-                    this.items.forEach((item,index)=>{const id=typeof item==='string'?item:item.id,row=document.createElement('button');row.type='button';row.tabIndex=-1;row.id=this.popup.id+'_'+index;row.setAttribute('role','option');row.setAttribute('aria-selected','false');const icon=this.options.iconForValue?.(id)||Blockbench.getIconNode(this.options.default_icon||'deployed_code');const slot=document.createElement('span');slot.className='lf-block-option-icon';slot.setAttribute('aria-hidden','true');if(icon instanceof HTMLElement)slot.append(icon);row.append(slot);const label=document.createElement('span');label.className='lf-block-option-text';const name=item.name||id,title=document.createElement('span');title.textContent=name;label.append(title);if(name!==id){const identifier=document.createElement('span');identifier.className='lf-block-option-id';identifier.textContent=id;label.append(identifier);}row.setAttribute('aria-label',name===id?id:name+', '+id);row.title=name===id?id:name+'\n'+id;row.append(label);row.addEventListener('pointerdown',e=>e.preventDefault());row.addEventListener('click',()=>this.choose(item));this.popup.append(row);});
-                    (this.node.closest('dialog')||document.body).append(this.popup);positionLightflowOverlay(this.node,this.popup,{maxHeight:320});this.input.setAttribute('aria-controls',this.popup.id);this.input.setAttribute('aria-expanded','true');
+                    this.items.forEach((item,index)=>{const id=typeof item==='string'?item:item.id,row=document.createElement('button');row.type='button';row.tabIndex=-1;row.id=this.popup.id+'_'+index;row.setAttribute('role','option');row.setAttribute('aria-selected','false');const icon=this.options.iconForValue?.(id,{surface:'option'})||Blockbench.getIconNode(this.options.default_icon||LIGHTFLOW_BLOCK_ICON);const slot=document.createElement('span');slot.className='lf-block-option-icon';slot.setAttribute('aria-hidden','true');if(icon instanceof HTMLElement)slot.append(icon);row.append(slot);const label=document.createElement('span');label.className='lf-block-option-text';const name=item.name||id,title=document.createElement('span');title.textContent=name;label.append(title);if(name!==id){const identifier=document.createElement('span');identifier.className='lf-block-option-id';identifier.textContent=id;label.append(identifier);}row.setAttribute('aria-label',name===id?id:name+', '+id);row.title=name===id?id:name+'\n'+id;row.append(label);row.addEventListener('pointerdown',e=>e.preventDefault());row.addEventListener('click',()=>this.choose(item));this.popup.append(row);});
+                    (this.node.closest('dialog')||document.body).append(this.popup);positionLightflowOverlay(this.node,this.popup,{maxHeight:320});this.input.setAttribute('aria-controls',this.popup.id);this.input.setAttribute('aria-expanded','true');this.browseButton.setAttribute('aria-expanded','true');
                     this.outside=e=>{if(!this.node.contains(e.target)&&!this.popup?.contains(e.target))this.close();};this.reposition=()=>{if(this.node.isConnected&&this.popup)positionLightflowOverlay(this.node,this.popup,{maxHeight:320});else this.close();};document.addEventListener('pointerdown',this.outside,true);window.addEventListener('resize',this.reposition);window.addEventListener('scroll',this.reposition,true);
                     this.escape=e=>{if(e.key==='Escape'&&this.popup){e.preventDefault();e.stopImmediatePropagation();this.close();this.input.focus();}};document.addEventListener('keydown',this.escape,true);
                     this.detachObserver=new MutationObserver(()=>{if(!this.node.isConnected)this.close();});this.detachObserver.observe(document.body,{childList:true,subtree:true});
                     this.release=trackDocumentInteraction(()=>{this.release=null;this.close();});
                 }
                 updateActive(){[...this.popup?.children||[]].forEach((row,index)=>{row.setAttribute('aria-selected',String(index===this.active));if(index===this.active){this.input.setAttribute('aria-activedescendant',row.id);row.scrollIntoView({block:'nearest'});}});}
-                close(){if(this.release){const release=this.release;this.release=null;release();return;}this.detachObserver?.disconnect();this.detachObserver=null;document.removeEventListener('keydown',this.escape,true);document.removeEventListener('pointerdown',this.outside,true);window.removeEventListener('resize',this.reposition);window.removeEventListener('scroll',this.reposition,true);this.popup?.remove();this.popup=null;this.input?.setAttribute('aria-expanded','false');this.input?.removeAttribute('aria-activedescendant');this.input?.removeAttribute('aria-controls');}
+                close(){if(this.release){const release=this.release;this.release=null;release();return;}this.detachObserver?.disconnect();this.detachObserver=null;document.removeEventListener('keydown',this.escape,true);document.removeEventListener('pointerdown',this.outside,true);window.removeEventListener('resize',this.reposition);window.removeEventListener('scroll',this.reposition,true);this.popup?.remove();this.popup=null;this.input?.setAttribute('aria-expanded','false');this.input?.removeAttribute('aria-activedescendant');this.input?.removeAttribute('aria-controls');this.browseButton?.setAttribute('aria-expanded','false');}
                 delete(){this.close();super.delete?.();}
             };
 
@@ -24065,8 +26773,10 @@ function initializeLightManagerPlugin() {
                 build(bar) {
                     this.bar=bar;bar.classList.add('full_width_dialog_bar');this.forms=[];this.expanded=new Set();
                     this.language=this.options.language||'json';this.mode=this.options.mode||'code';
-                    this.node=document.createElement('div');this.node.className='lf-code-editor';
-                    this.toolbar=document.createElement('div');this.toolbar.className='lf-code-toolbar';
+                    const compact=this.options.compact===true&&this.language==='molang';
+                    this.node=document.createElement('div');this.node.className='lf-code-editor';if(this.options.visualGuide)this.node.classList.add('lf-code-quiet');
+                    this.node.classList.toggle('lf-code-compact',compact);
+                    this.toolbar=document.createElement('div');this.toolbar.className='lf-code-toolbar';this.toolbar.hidden=compact;
                     this.modeForm=new InputForm((window.LightManagerUI?.prepareForm || (form => form))({mode:{type:'tab_select',dock:false,label:false,presentation:'flat',value:this.mode,options:{code:{name:lightManagerInlineText('light_manager.inline.code'),icon:'code'},visual:{name:lightManagerInlineText('light_manager.inline.properties'),icon:'tune',condition:()=>this.language==='json'}}}}));
                     this.modeTabs=this.modeForm.form_data.mode;this.modeForm.node.hidden=this.language!=='json';this.toolbar.append(this.modeForm.node);
                     this.modeForm.on('change',({result})=>this.setMode(result.mode));
@@ -24076,7 +26786,7 @@ function initializeLightManagerPlugin() {
                     this.gutter=document.createElement('pre');this.gutter.className='lf-code-gutter';this.gutter.setAttribute('aria-hidden','true');
                     this.highlight=document.createElement('pre');this.highlight.className='lf-code-highlight';this.highlight.setAttribute('aria-hidden','true');
                     this.input=document.createElement('textarea');this.input.className='lf-code-input focusable_input';this.input.spellcheck=false;this.input.wrap='off';
-                    this.input.setAttribute('aria-label',tl(this.options.label||lightManagerInlineText('light_manager.inline.code')));this.input.style.height=Math.max(180,Number(this.options.height)||240)+'px';this.input.placeholder=this.options.placeholder||'';this.input.readOnly=!!this.options.readonly;
+                    this.input.setAttribute('aria-label',tl(this.options.label||lightManagerInlineText('light_manager.inline.code')));this.input.style.height=Math.max(compact?56:180,Number(this.options.height)||(compact?72:240))+'px';this.input.placeholder=this.options.placeholder||'';this.input.readOnly=!!this.options.readonly;
                     this.input.addEventListener('input',()=>{this.value=this.input.value;this.renderCode();this.validate();this.change();});
                     this.input.addEventListener('scroll',()=>{this.highlight.scrollTop=this.input.scrollTop;this.highlight.scrollLeft=this.input.scrollLeft;this.gutter.scrollTop=this.input.scrollTop;});
                     this.input.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='f'&&this.language==='json'){e.preventDefault();e.stopPropagation();this.format();}});
@@ -24084,9 +26794,22 @@ function initializeLightManagerPlugin() {
                     if(this.language==='molang' && typeof Vue==='function' && typeof VuePrismEditor!=='undefined' && typeof MolangAutocomplete!=='undefined') {
                         this.code.classList.add('lf-code-native');this.gutter.hidden=true;this.highlight.hidden=true;this.input.hidden=true;
                         const mount=document.createElement('div');this.code.append(mount);const field=this;
-                        this.nativeEditor=new Vue({data(){return {text:'',readonly:!!field.options.readonly};},render(h){return h(VuePrismEditor,{class:'molang_input',style:{height:Math.max(160,Number(field.options.height)||200)+'px'},props:{code:this.text,language:'molang',lineNumbers:true,readonly:this.readonly,placeholder:field.options.placeholder||'',ignoreTabKey:false,autocomplete:(text,position)=>typeof Settings!=='undefined'&&Settings.get('autocomplete_code')===false?[]:MolangAutocomplete.DefaultContext.autocomplete(text,position)},on:{change:value=>{if(field.is_disabled||field.options.readonly)return;this.text=value;field.value=value;field.input.value=value;field.validate();field.change();}}});}}).$mount(mount);
+                        this.nativeEditor=new Vue({data(){return {text:'',readonly:!!field.options.readonly};},render(h){return h(VuePrismEditor,{class:'molang_input',style:{height:Math.max(compact?56:160,Number(field.options.height)||(compact?72:200))+'px'},props:{code:this.text,language:'molang',lineNumbers:!compact,readonly:this.readonly,placeholder:field.options.placeholder||'',ignoreTabKey:false,autocomplete:(text,position)=>typeof Settings!=='undefined'&&Settings.get('autocomplete_code')===false?[]:typeof field.options.autocomplete==='function'?field.options.autocomplete(text,position):MolangAutocomplete.DefaultContext.autocomplete(text,position)},on:{change:value=>{if(field.is_disabled||field.options.readonly)return;this.text=value;field.value=value;field.input.value=value;field.validate();field.change();}}});}}).$mount(mount);
                         const nativeComponent=this.nativeEditor.$children[0];if(nativeComponent?.setLineNumbersHeight){const measure=nativeComponent.setLineNumbersHeight;nativeComponent.setLineNumbersHeight=function(){if(this.$refs.pre)measure.call(this);};}
-                        const editable=this.nativeEditor.$el.querySelector('[contenteditable]');if(editable){editable.setAttribute('role','textbox');editable.setAttribute('aria-multiline','true');editable.setAttribute('aria-label',this.input.getAttribute('aria-label'));}
+                        const editable=this.nativeEditor.$el.querySelector('[contenteditable]');if(editable){editable.setAttribute('role','textbox');editable.setAttribute('aria-multiline','true');editable.setAttribute('aria-label',this.input.getAttribute('aria-label'));
+                            if(compact&&nativeComponent?.getPlain){
+                                const updateDraft=event=>{
+                                    if(event.isComposing||this.is_disabled||this.options.readonly)return;
+                                    const value=nativeComponent.getPlain();
+                                    if(this.value===value)return;
+                                    // Keep lint and form reads current, including mouse paste. Native keyup owns highlighting/undo.
+                                    this.value=value;this.input.value=value;this.validate();
+                                };
+                                editable.addEventListener('input',updateDraft);
+                                editable.addEventListener('compositionend',updateDraft);
+                            }
+                            if(this.options.autocompletePortal&&nativeComponent)this.mountAutocompleteLayer(nativeComponent,editable);
+                        }
                     }
                     this.code.addEventListener('contextmenu',event=>this.openCodeMenu(event));
                     this.code.addEventListener('keydown',event=>{if(event.key==='ContextMenu'||(event.shiftKey&&event.key==='F10')){event.preventDefault();event.stopPropagation();this.openCodeMenu(event);}});
@@ -24095,8 +26818,177 @@ function initializeLightManagerPlugin() {
                     this.status.id='lf_code_status_'+(++lightflowControlInstance);this.input.setAttribute('aria-describedby',this.status.id);this.nativeEditor?.$el.querySelector('[contenteditable]')?.setAttribute('aria-describedby',this.status.id);
                     if(this.options.label){const label=document.createElement('label');label.className='lf-code-label';label.textContent=tl(this.options.label);this.input.id='lf_code_input_'+(++lightflowControlInstance);label.htmlFor=this.input.id;this.node.append(label);}
                     this.node.append(this.toolbar,this.code,this.visual,this.status);bar.append(this.node);this.setValue(this.options.value??'');
+                    if(compact&&this.options.expandHorizontally&&!this.options.readonly)this.mountHorizontalExpansion();
                 }
                 getValue() { return this.value; }
+                mountHorizontalExpansion(){
+                    const code=this.code, root=this.node;
+                    const label=root.querySelector('.lf-code-label');
+                    if(!label)return;
+                    const heading=document.createElement('div'), anchor=document.createElement('div'), toggle=document.createElement('button');
+                    heading.className='lf-code-expand-heading';anchor.className='lf-code-expand-anchor';
+                    toggle.type='button';toggle.className='lf-code-expand-button';toggle.setAttribute('aria-controls',code.id);
+                    label.before(heading);heading.append(label,toggle);code.before(anchor);anchor.append(code);
+                    const input=()=>this.nativeEditor?.$el.querySelector('[contenteditable]')||this.input;
+                    const owns=node=>!!node&&(code.contains(node)||toggle.contains(node)||this.autocompleteLayer?.contains(node)||this.codeMenu?.node?.contains(node));
+                    let opened=false,animation,closing=false;
+                    const state=()=>{
+                        const es=String(window.Language?.code||'').startsWith('es');
+                        const title=opened?(es?'Reducir editor':'Collapse editor'):(es?'Ampliar editor':'Expand editor');
+                        toggle.title=title;toggle.setAttribute('aria-label',title);toggle.setAttribute('aria-expanded',String(opened));
+                        const icon=Blockbench.getIconNode(opened?'close_fullscreen':'open_in_full');
+                        icon.setAttribute('aria-hidden','true');toggle.replaceChildren(icon);
+                    };
+                    const place=wide=>{
+                        const rect=anchor.getBoundingClientRect(), margin=8;
+                        const width=wide?Math.max(rect.width,Math.min(innerWidth-margin*2,760,rect.width+320)):rect.width;
+                        const left=wide?Math.max(margin,Math.min(rect.left,innerWidth-width-margin)):rect.left;
+                        const top=wide?Math.max(margin,Math.min(rect.top,innerHeight-rect.height-margin)):rect.top;
+                        return {left:left+'px',top:top+'px',width:width+'px'};
+                    };
+                    const reduced=()=>window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+                    const clear=()=>{
+                        animation?.cancel();animation=null;closing=false;
+                        code.classList.remove('lf-code-expanded');
+                        for(const prop of ['left','top','width','pointer-events'])code.style.removeProperty(prop);
+                        anchor.style.removeProperty('height');
+                    };
+                    const animate=(from,to,done)=>{
+                        Object.assign(code.style,to);
+                        if(reduced()||typeof code.animate!=='function'){done?.();return;}
+                        const a=animation=code.animate([from,to],{duration:135,easing:'cubic-bezier(.22,.68,.28,1)'});
+                        a.onfinish=()=>{if(animation===a){animation=null;done?.();}};
+                    };
+                    const watchScroll=event=>{
+                        if(event.target instanceof Node&&code.contains(event.target))return;
+                        if(opened){
+                            const rect=anchor.getBoundingClientRect(), panel=anchor.closest('.lfd-body')?.getBoundingClientRect();
+                            if(!rect.width||rect.bottom<=Math.max(0,panel?.top||0)||rect.top>=Math.min(innerHeight,panel?.bottom||innerHeight))collapse(true);
+                            else {animation?.cancel();animation=null;Object.assign(code.style,place(true));}
+                        }else if(closing)clear();
+                    };
+                    const outside=event=>{if(!owns(event.target))collapse();};
+                    const focusout=event=>{
+                        if(owns(event.relatedTarget))return;
+                        queueMicrotask(()=>{if(opened&&!owns(document.activeElement)&&!this.codeMenu?.node?.isConnected)collapse();});
+                    };
+                    const loseWindow=()=>collapse(true);
+                    const key=event=>{
+                        if(!opened||event.key!=='Escape'||this.nativeEditor?.$children[0]?.autocompleteOpen||this.codeMenu?.node?.isConnected)return;
+                        event.preventDefault();event.stopPropagation();collapse();toggle.focus({preventScroll:true});
+                    };
+                    let anchorWidth; const resize=new ResizeObserver(([entry])=>{
+                        const width=entry.contentRect.width;if(Math.abs(width-anchorWidth)<.5)return;
+                        anchorWidth=width;watchScroll({target:anchor});
+                    });
+                    const listen=on=>{
+                        const method=on?'addEventListener':'removeEventListener';
+                        document[method]('pointerdown',outside,true);
+                        window[method]('scroll',watchScroll,true);window[method]('resize',watchScroll);
+                        window[method]('blur',loseWindow);
+                        if(on){anchorWidth=anchor.getBoundingClientRect().width;resize.observe(anchor);}else resize.disconnect();
+                    };
+                    const collapse=(instant=false)=>{
+                        if(!opened){if(instant&&closing)clear();return;}
+                        const rect=code.getBoundingClientRect();opened=false;listen(false);state();
+                        animation?.cancel();animation=null;
+                        if(instant){clear();return;}
+                        closing=true;code.style.pointerEvents='none';
+                        animate({left:rect.left+'px',top:rect.top+'px',width:rect.width+'px'},place(false),clear);
+                    };
+                    toggle.addEventListener('pointerdown',event=>event.preventDefault());
+                    toggle.addEventListener('click',()=>{
+                        if(opened){collapse();return;}
+                        if(this.is_disabled||code.hidden)return;
+                        if(closing)clear();
+                        const rect=code.getBoundingClientRect(), selection=this.codeSelection();
+                        anchor.style.height=rect.height+'px';opened=true;state();code.classList.add('lf-code-expanded');
+                        animate({left:rect.left+'px',top:rect.top+'px',width:rect.width+'px'},place(true));
+                        // Keep the editor instance, draft, Undo stack and caret.
+                        if(document.activeElement!==input())this.restoreCodeSelection(selection.start,selection.end);
+                        listen(true);
+                    });
+                    root.addEventListener('focusout',focusout);
+                    root.addEventListener('keydown',key,true);
+                    this.disposeHorizontalExpansion=()=>{collapse(true);root.removeEventListener('focusout',focusout);root.removeEventListener('keydown',key,true);};
+                    state();
+                }
+                mountAutocompleteLayer(editor,input){
+                    this.node.classList.add('lf-code-portaled');
+                    const layer=document.createElement('ul'),id='lf_code_suggest_'+(++lightflowControlInstance);
+                    layer.className='lf-code-autocomplete-layer';layer.id=id;layer.setAttribute('role','listbox');layer.hidden=true;
+                    document.body.append(layer);this.autocompleteLayer=layer;
+                    input.setAttribute('aria-autocomplete','list');input.setAttribute('aria-controls',id);
+                    let frame,entries=[];
+                    const hide=()=>{layer.hidden=true;input.removeAttribute('aria-activedescendant');};
+                    const dismiss=()=>{editor.autocompleteOpen=false;hide();};
+                    const outside=event=>{if(!input.contains(event.target)&&!layer.contains(event.target))dismiss();};
+                    const choose=event=>{
+                        const option=event.target.closest('[data-suggestion]');
+                        if(!option||!layer.contains(option))return;
+                        event.preventDefault();editor.acceptAutocomplete(event,+option.dataset.suggestion);
+                    };
+                    const render=()=>{
+                        frame=null;
+                        if(!input.isConnected||document.activeElement!==input||!editor.autocompleteOpen||!editor.autocompleteData.length)return hide();
+                        const sel=window.getSelection(),wrapper=editor.$refs.wrapper;
+                        if(!sel?.rangeCount||!input.contains(sel.focusNode)||!wrapper)return hide();
+                        const range=document.createRange();range.setStart(sel.focusNode,sel.focusOffset);range.collapse(true);
+                        const w=wrapper.getBoundingClientRect(),parent=input.closest('.lf-code-expanded')?w:(input.closest('.lfd-body')?.getBoundingClientRect()||w);
+                        let caret=range.getBoundingClientRect();
+                        if(!caret.height&&input.firstChild){
+                            const [x,y]=editor.cursorOffset||[0,0],bounds=editor.$el.getBoundingClientRect(),h=parseFloat(getComputedStyle(input).lineHeight)||16;
+                            caret={left:bounds.left+x,top:bounds.top+y-h,bottom:bounds.top+y};
+                        }
+                        const top=Math.max(w.top,parent.top,0),bottom=Math.min(w.bottom,parent.bottom,innerHeight);
+                        if(caret.bottom<=top||caret.top>=bottom||caret.left<w.left-2||caret.left>w.right+2)return hide();
+                        const next=editor.autocompleteData;
+                        if(next.length!==entries.length||next.some((item,i)=>entries[i]!==item)){
+                            entries=[...next];layer.replaceChildren(...entries.map((item,i)=>{
+                                const option=document.createElement('li');option.id=id+'_'+i;option.dataset.suggestion=i;
+                                if(typeof item.thumbnail==='string'&&/^(?:data:image\/|blob:|file:)/i.test(item.thumbnail)){
+                                    const thumbnail=document.createElement('img');thumbnail.src=item.thumbnail;thumbnail.alt='';
+                                    thumbnail.className='lf-code-suggestion-thumb';option.append(thumbnail);
+                                }
+                                if(item.thumbnail||item.detail){
+                                    option.classList.add('lf-code-suggestion-asset');
+                                    const text=document.createElement('span');text.textContent=item.label||item.text;option.append(text);
+                                    if(item.detail){const detail=document.createElement('small');detail.textContent=item.detail;option.append(detail);}
+                                    if(item.tooltip)option.title=item.tooltip;
+                                }else option.textContent=item.label||item.text;
+                                option.setAttribute('role','option');return option;
+                            }));
+                            layer.scrollTop=0;
+                        }
+                        const width=Math.min(288,innerWidth-16),under=innerHeight-caret.bottom-10,above=caret.top-10;
+                        const below=under>=Math.min(150,entries.length*25+8)||under>=above;
+                        layer.hidden=false;layer.style.width=width+'px';
+                        layer.style.left=Math.max(8,Math.min(caret.left,innerWidth-width-8))+'px';
+                        layer.style.maxHeight=Math.min(232,Math.max(0,below?under:above))+'px';
+                        layer.style.top=(below?caret.bottom+3:caret.top-layer.offsetHeight-3)+'px';
+                        for(const [i,option] of [...layer.children].entries())option.setAttribute('aria-selected',String(i===editor.autocompleteIndex));
+                        const active=layer.children[editor.autocompleteIndex];
+                        if(active){
+                            input.setAttribute('aria-activedescendant',active.id);
+                            const a=active.getBoundingClientRect(),bounds=layer.getBoundingClientRect();
+                            if(a.bottom>bounds.bottom-3)layer.scrollTop+=a.bottom-bounds.bottom+3;
+                            else if(a.top<bounds.top+3)layer.scrollTop+=a.top-bounds.top-3;
+                        }
+                    };
+                    const schedule=()=>{if(!frame)frame=requestAnimationFrame(render);};
+                    const unwatch=editor.$watch(()=>[editor.autocompleteOpen,editor.autocompleteIndex,...editor.autocompleteData],schedule);
+                    input.addEventListener('blur',dismiss);
+                    layer.addEventListener('mousedown',choose);
+                    document.addEventListener('pointerdown',outside,true);
+                    window.addEventListener('scroll',schedule,true);window.addEventListener('resize',schedule);
+                    const resize=new ResizeObserver(schedule);resize.observe(input);
+                    this.disposeAutocompleteLayer=()=>{
+                        if(frame)cancelAnimationFrame(frame);
+                        unwatch();resize.disconnect();input.removeEventListener('blur',dismiss);
+                        document.removeEventListener('pointerdown',outside,true);
+                        window.removeEventListener('scroll',schedule,true);window.removeEventListener('resize',schedule);layer.remove();this.autocompleteLayer=null;
+                    };
+                }
                 codeSelection() {
                     const native=this.nativeEditor?.$el.querySelector('[contenteditable]');
                     if(!native)return {start:this.input.selectionStart,end:this.input.selectionEnd};
@@ -24133,14 +27025,16 @@ function initializeLightManagerPlugin() {
                         {name:'action.select_all',icon:'select_all',click:()=>this.restoreCodeSelection(0,this.value.length)},
                         '_',
                         {name:lightManagerInlineText('light_manager.inline.format'),icon:'format_align_left',condition:()=>editable&&this.language==='json',click:()=>this.format()}
-                    ]);this.codeMenu.open(event instanceof KeyboardEvent ? (this.nativeEditor?.$el.querySelector('[contenteditable]')||this.input) : event);
+                    ]);
+                    if(this.code.classList.contains('lf-code-expanded'))this.codeMenu.node.classList.add('lf-code-expanded-context-menu');
+                    this.codeMenu.open(event instanceof KeyboardEvent ? (this.nativeEditor?.$el.querySelector('[contenteditable]')||this.input) : event);
                 }
                 setValue(value) {this.value=String(value??'');this.input.value=this.value;if(this.nativeEditor)this.nativeEditor.text=this.value;this.renderCode();this.validate();this.setMode(this.mode);}
                 validate() {
                     this.error='';
                     if(this.language==='json'&&this.value.trim())try{(this.options.parse||JSON.parse)(this.value);}catch(e){this.error=e.message;}
                     if(!this.error&&typeof this.options.validate==='function')try{this.error=this.options.validate(this.value)||'';}catch(e){this.error=e.message;}
-                    this.input.setAttribute('aria-invalid',String(!!this.error));this.nativeEditor?.$el.querySelector('[contenteditable]')?.setAttribute('aria-invalid',String(!!this.error));this.status.textContent=this.error||this.options.valid_status||lightManagerInlineText('light_manager.inline.draft_changes_apply_with_the_surrounding_form');
+                    this.input.setAttribute('aria-invalid',String(!!this.error));this.nativeEditor?.$el.querySelector('[contenteditable]')?.setAttribute('aria-invalid',String(!!this.error));this.status.textContent=this.error||(this.options.valid_status??lightManagerInlineText('light_manager.inline.draft_changes_apply_with_the_surrounding_form'));this.status.hidden=!this.status.textContent;
                     this.status.classList.toggle('invalid',!!this.error);return !this.error;
                 }
                 renderCode() {
@@ -24172,11 +27066,18 @@ function initializeLightManagerPlugin() {
                 renderVisual() {
                     this.disposeVisual();if(!this.value.trim()){this.visual.textContent=lightManagerInlineText('light_manager.inline.empty_document_enter_json_in_code');return;}
                     let root;try{root=this.parseDocument();}catch{return;}
+                    const guide=this.options.visualGuide?.(root);
+                    this.visual.classList.toggle('lf-code-guide',!!guide);
                     const read=path=>path.reduce((v,k)=>v[k],root);
+                    const fieldName=(path,value)=>guide?.label?.(path,value)??String(path.at(-1)??'');
                     const sync=()=>{this.value=JSON.stringify(root,null,2);this.input.value=this.value;this.renderCode();this.validate();this.change();};
                     const write=(path,value)=>{if(!path.length)root=value;else read(path.slice(0,-1))[path.at(-1)]=value;sync();};
                     const structural=typeof this.options.propertiesForPath==='function'&&!this.options.readonly&&!this.is_disabled;
-                    const updateStructure=()=>{sync();this.renderVisual();};
+                    const updateStructure=focus=>{
+                        const scroll=this.visual.scrollTop;
+                        sync();this.renderVisual();this.visual.scrollTop=scroll;
+                        if(focus){const target=[...this.visual.querySelectorAll('[data-guide-focus]')].find(node=>node.dataset.guideFocus===focus);target?.focus({preventScroll:true});}
+                    };
                     const editButton=(icon,label,click)=>{
                         const element=document.createElement('button');
                         element.type='button';element.className='lf-code-structure-button';element.title=element.ariaLabel=label;
@@ -24186,15 +27087,17 @@ function initializeLightManagerPlugin() {
                     };
                     const editChildren=(value,path)=>{
                         const choices=this.options.propertiesForPath(path,value,root)||[];
-                        return editButton('add',this.options.add_property_label||'Add parameter',event=>{
+                        const focus=JSON.stringify(path);
+                        const title=this.options.add_property_label||'Add parameter';
+                        const addButton=editButton('add',title,event=>{
                             const anchor=event.currentTarget, array=Array.isArray(value);
                             const add=choice=>{
                                 if(array)value.push(structuredClone(choice.value));
                                 else if(choice.key&&!Object.hasOwn(value,choice.key))
                                     Object.defineProperty(value,choice.key,{value:structuredClone(choice.value),enumerable:true,writable:true,configurable:true});
-                                this.expanded.add(JSON.stringify(path));updateStructure();
+                                this.expanded.add(focus);updateStructure(guide?focus:null);
                             };
-                            const actions=choices.map(choice=>({name:choice.name,click:()=>add(choice)}));
+                            const actions=choices.map(choice=>({name:guide&&choice.key?fieldName([...path,choice.key],choice.value):choice.name,click:()=>add(choice)}));
                             const customLabel=this.options.custom_property_label||'Custom parameter';
                             actions.push({name:customLabel,icon:'add',click:()=>{
                                 const custom=new Dialog({
@@ -24211,6 +27114,31 @@ function initializeLightManagerPlugin() {
                             }});
                             this.codeMenu?.delete?.();this.codeMenu=new Menu(actions);this.codeMenu.open(anchor);
                         });
+                        if(guide){addButton.dataset.visibleLabel='';addButton.dataset.guideFocus=focus;addButton.append(document.createTextNode(guide.addLabel||title));}
+                        return addButton;
+                    };
+                    const removeChildren=(value,path)=>{
+                        const title=this.options.remove_property_label||'Remove parameter';
+                        const button=editButton('more_horiz',title,event=>{
+                            const actions=Object.entries(value).filter(([key])=>guide.removable?.(path,key)!==false).map(([key,child])=>({name:title+' · '+fieldName([...path,Array.isArray(value)?Number(key):key],child),click:()=>{
+                                if(Array.isArray(value))value.splice(Number(key),1);else delete value[key];
+                                updateStructure(JSON.stringify(path));
+                            }}));
+                            this.codeMenu?.delete?.();this.codeMenu=new Menu(actions);this.codeMenu.open(event.currentTarget);
+                        });
+                        button.classList.add('lf-code-remove');return button;
+                    };
+                    const appendGuideActions=(host,value,path)=>{
+                        if(!structural)return;
+                        const actions=document.createElement('div');actions.className='lf-code-guide-root-actions';
+                        actions.append(editChildren(value,path));if(Object.keys(value).some(key=>guide.removable?.(path,key)!==false))actions.append(removeChildren(value,path));
+                        host.append(actions);
+                    };
+                    const setSummary=(summary,label)=>{
+                        if(!guide){summary.textContent=label;return;}
+                        const name=document.createElement('span');name.textContent=label;
+                        const glyph=Blockbench.getIconNode('expand_more');glyph.classList.add('lf-code-disclosure');glyph.setAttribute('aria-hidden','true');
+                        summary.append(name,glyph);
                     };
                     let count=0;
                     const visit=(value,path,host,label)=>{
@@ -24226,13 +27154,13 @@ function initializeLightManagerPlugin() {
                             && (!structural||schema.vector===true);
                         if(value!==null&&typeof value==='object'&&!vector){
                             const section=document.createElement('details'),summary=document.createElement('summary'),body=document.createElement('div'),key=JSON.stringify(path);
-                            summary.textContent=(label||lightManagerInlineText('light_manager.inline.document'))+' · '+Object.keys(value).length;section.append(summary,body);host.append(section);let mounted=false;
+                            setSummary(summary,(label||lightManagerInlineText('light_manager.inline.document'))+(!guide||Array.isArray(value)?' · '+Object.keys(value).length:''));section.append(summary,body);host.append(section);let mounted=false;
                             const mount=()=>{
                                 if(mounted)return;
                                 mounted=true;
                                 for(const [key,child]of Object.entries(value)){
                                     const k=Array.isArray(value)?Number(key):key;
-                                    if(!structural){visit(child,[...path,k],body,key);continue;}
+                                    if(!structural||guide){visit(child,[...path,k],body,guide?fieldName([...path,k],child):key);continue;}
                                     const row=document.createElement('div'), field=document.createElement('div');
                                     row.className='lf-code-structure-row';
                                     row.append(field,editButton('remove_circle_outline',(this.options.remove_property_label||'Remove parameter')+' '+key,()=>{
@@ -24243,23 +27171,37 @@ function initializeLightManagerPlugin() {
                                     body.append(row);
                                     visit(child,[...path,k],field,key);
                                 }
-                                if(structural)body.append(editChildren(value,path));
+                                if(guide)appendGuideActions(body,value,path);else if(structural)body.append(editChildren(value,path));
                             };
-                            section.addEventListener('toggle',()=>{if(section.open){this.expanded.add(key);mount();}else this.expanded.delete(key);});
-                            if(path.length<=1||this.expanded.has(key)){section.open=true;mount();}return;
+                            section.addEventListener('toggle',()=>{if(!this.visual.contains(section))return;if(section.open){this.expanded.add(key);mount();}else this.expanded.delete(key);});
+                            if((!guide&&path.length<=1)||(!this.guideSectionsSeen?.has(key)&&guide?.open?.(path,value))||this.expanded.has(key)){section.open=true;if(guide)this.expanded.add(key);mount();}
+                            if(guide)(this.guideSectionsSeen??=new Set()).add(key);return;
                         }
-                        let type=vector?'custom_vector':typeof value==='boolean'?'checkbox':typeof value==='number'?'number':'compact_text';
+                        let type=vector?'custom_vector':typeof value==='boolean'?'checkbox':typeof value==='number'?'number':guide?'text':'compact_text';
                         if(typeof value==='string'&&(/\b(?:query|q|variable|v|temp|t|context|c|math)\./.test(value)||schema.language==='molang'))type='code_editor';
-                        if(schema.options)type='enum_select';else if(typeof value==='number'&&Number.isFinite(schema.min)&&Number.isFinite(schema.max))type='combo_slider';
+                        if(schema.options)type='enum_select';else if(!guide&&typeof value==='number'&&Number.isFinite(schema.min)&&Number.isFinite(schema.max))type='combo_slider';
                         if(schema.control==='switch')type='checkbox';
                         const config={...schema,type,label:schema.label||label||'value',value:value===null?'null':value,readonly:value===null||this.options.readonly||schema.readonly,disable:this.is_disabled,resettable:false};
                         if(type==='code_editor'){config.language='molang';config.height=100;}
                         if(type==='checkbox'){config.style='toggle_switch';config.value=Boolean(value);}if(vector){config.dimensions=value.length;config.axis_labels=true;}if(type==='combo_slider'){config.full_track=false;config.density='compact';config.compact=false;config.reset_value=value;}
                         const fieldId='property_'+(++lightflowControlInstance),form=new InputForm((window.LightManagerUI?.prepareForm || (form => form))({[fieldId]:config}));this.forms.push(form);host.append(form.node);
                         form.on('change',({result})=>{if(config.readonly||this.is_disabled)return;let next=result[fieldId];if(typeof value==='number'&&typeof next==='boolean')next=Number(next);if(schema.options&&typeof value==='number')next=Number(next);if(schema.options&&typeof value==='boolean')next=next==='true'||next===true;if(typeof value==='number'&&!Number.isFinite(Number(next)))return;write(path,next);});
-                    };visit(root,[],this.visual,this.options.document_label||'');
+                    };
+                    if(!guide){visit(root,[],this.visual,this.options.document_label||'');return;}
+                    const {path,heading,metadataLabel}=guide,body=read(path);
+                    const title=document.createElement('div');title.className='lf-code-guide-heading';title.textContent=heading;this.visual.append(title);
+                    for(const [key,value] of Object.entries(body)){
+                        if(key==='description')continue;
+                        const childPath=[...path,key];visit(value,childPath,this.visual,fieldName(childPath,value));
+                    }
+                    appendGuideActions(this.visual,body,path);
+                    const metadata=document.createElement('details'),summary=document.createElement('summary'),fields=document.createElement('div');
+                    setSummary(summary,metadataLabel);metadata.open=this.expanded.has('guide:metadata');metadata.addEventListener('toggle',()=>{if(!this.visual.contains(metadata))return;if(metadata.open)this.expanded.add('guide:metadata');else this.expanded.delete('guide:metadata');});metadata.append(summary,fields);this.visual.append(metadata);
+                    if(Object.hasOwn(body,'description'))visit(body.description,[...path,'description'],fields,fieldName([...path,'description'],body.description));
+                    for(const [key,value] of Object.entries(root))if(key!==path[0])visit(value,[key],fields,fieldName([key],value));
+                    appendGuideActions(fields,root,[]);
                 }
-                delete() {this.codeMenu?.delete?.();this.codeMenu=null;this.disposeVisual();const editor=this.nativeEditor;this.nativeEditor=null;if(editor)Vue.nextTick(()=>{editor.$destroy();editor.$el?.remove();});this.modeForm?.delete?.();super.delete?.();}
+                delete() {this.disposeHorizontalExpansion?.();this.disposeAutocompleteLayer?.();this.disposeAutocompleteLayer=null;this.codeMenu?.delete?.();this.codeMenu=null;this.disposeVisual();const editor=this.nativeEditor;this.nativeEditor=null;if(editor)Vue.nextTick(()=>{editor.$destroy();editor.$el?.remove();});this.modeForm?.delete?.();super.delete?.();}
             };
 
             FormElement.types.image_preview = class LightflowImagePreview extends FormElement {
@@ -24493,6 +27435,16 @@ function initializeLightManagerPlugin() {
                 }
                 return form;
             };
+            deletables.push(Blockbench.addCSS(`
+                .lf-response-curve-slot { grid-column: 1 / -1; grid-row: 3; min-width: 0; flex-basis: 100%; }
+                .lf-response-curve { box-sizing: border-box; margin: 0; padding: 5px 7px; border-radius: 6px;
+                    background: color-mix(in srgb,var(--color-back) 68%,var(--color-ui)); }
+                .lf-response-curve figcaption { color: var(--color-subtle_text); font-size: 11px; line-height: 16px; margin-bottom: 3px; }
+                .lf-response-curve svg { display: block; width: 100%; height: 63px; overflow: visible; }
+                .lf-response-curve path { fill: none; vector-effect: non-scaling-stroke; }
+                .lf-response-curve-grid { stroke: var(--color-grid); stroke-width: 1px; }
+                .lf-response-curve-line { stroke: var(--color-accent); stroke-width: 2px; stroke-linecap: round; stroke-linejoin: round; }
+            `));
             deletables.push(installLightflowTerrainModifierHints());
             lightManagerUIApi = {
                 requestMinecraftEula,
@@ -24502,6 +27454,7 @@ function initializeLightManagerPlugin() {
                     createInlineNumberField: createLightflowInlineNumberField,
                     mountNumberEditors: mountLightflowNumberEditors, positionOverlay: positionLightflowOverlay }),
                 viewportScrubber: Object.freeze({version:1,create:createLightflowViewportScrubber}),
+                viewportRail: Object.freeze({version:1,mount:createLightflowExtensionRail,sharedTerrainWorld:true}),
                 mediaViewer: Object.freeze({version:1, mount:mountLightflowMediaViewer, openImage:openLightflowImageViewer}),
                 state: LightflowUIState,
                 captureFormView: captureLightflowFormView,
@@ -24509,7 +27462,13 @@ function initializeLightManagerPlugin() {
                 applyFormGroups: window.applyIndestructibleFormGroups,
                 addCompactPanelStyles: addLightManagerCompactPanelStyles,
                 addDesignedPanelStyles: addLightManagerDesignedPanelStyles,
+                installDisclosureCards: installLightflowDisclosureCards,
                 formDesign: LightManagerFormDesign,
+                mountResponseCurve: mountLightflowResponseCurve,
+                menus: Object.freeze({ create: createLightflowDarkMenu, className: LIGHTFLOW_DARK_MENU_CLASS, caret: createLightflowMenuCaret,
+                    mountOppositePalette: mountLightflowOppositeMenuPalette,
+                    bindWheelCycle: bindLightflowDropdownWheel, adjacentValue: adjacentLightflowDropdownValue,
+                    fitSubmenus(menu, groups = {}) { retainScrollableNativeSubmenus(menu, undefined, new Map(Object.entries(groups))); } }),
                 prepareForm: prepareLightflowForm,
                 progress: Object.freeze({ create: createLightflowProgress, loadingIndicatorHTML: createLightflowLoadingIndicatorHTML }),
                 textureSource: LightflowTextureSource,
@@ -24522,6 +27481,8 @@ function initializeLightManagerPlugin() {
                 ActionToggle: LightManagerActionToggle,
                 CompactDropdownSelect: CompactDropdownSelect,
                 searchMenu: addNativeSelectSearch,
+                openOutlinerPicker: openLightflowOutlinerPicker,
+                createOutlinerNodeIcon: createLightflowOutlinerNodeIcon,
                 prepareScrollableMenu: retainScrollableNativeSubmenus,
                 modifierHints: Object.freeze({bind:bindLightflowModifierHints}),
                 showTaskDialog,
@@ -24619,13 +27580,6 @@ function initializeLightManagerPlugin() {
                     align-items: center;
                     justify-content: center;
                     font-size: 16px; /* Icon size. */
-                }
-
-                .compact_dropdown_select.lf-dropdown .dropdown_arrow {
-                    font-size: 10px;
-                    margin-left: 4px;
-                    color: var(--color-text);
-                    opacity: 0.6;
                 }
 
                 ul.light_manager_grid_menu {
@@ -24727,7 +27681,7 @@ function initializeLightManagerPlugin() {
                 ul.light_manager_grid_menu_refined > li.light_manager_grid_icon_editor {
                     position: sticky; top: auto !important; bottom: 0; height: 32px !important;
                     padding: 2px 1px 0 !important; cursor: text;
-                    color: inherit !important; background: var(--color-bright_ui) !important;
+                    color: inherit !important; background: inherit !important;
                     border-top-color: color-mix(in srgb, currentColor 22%, transparent) !important;
                     border-bottom: 0 !important;
                 }
@@ -24741,10 +27695,10 @@ function initializeLightManagerPlugin() {
                 }
                 .light_manager_grid_icon_field:focus-within,
                 [data-lightflow-menu-navigation="keyboard"] ul.light_manager_grid_menu_refined > li.light_manager_grid_icon_editor.focused > .light_manager_grid_icon_field {
-                    box-shadow: inset 0 0 0 2px var(--color-accent);
+                    outline: 2px solid var(--color-accent); outline-offset: -2px;
                 }
                 .light_manager_grid_icon_field > input {
-                    font-size: 13px; color: inherit; background: transparent;
+                    font-size: 13px; color: inherit !important; background: transparent !important;
                     border: 0; padding: 0 6px; outline: none !important; box-shadow: none;
                 }
                 .light_manager_grid_icon_field > input::placeholder { color: currentColor; opacity: 0.6; }
@@ -24759,7 +27713,7 @@ function initializeLightManagerPlugin() {
                 }
                 .light_manager_grid_icon_field > button:disabled { opacity: 1; cursor: default; }
                 .light_manager_grid_icon_field > button:focus-visible {
-                    outline: 1px dashed currentColor; outline-offset: -4px;
+                    outline: 2px solid var(--color-accent); outline-offset: -2px;
                 }
                 ul.light_manager_grid_menu_refined.light_manager_grid_menu_swatches > li.light_manager_grid_menu_item {
                     background: transparent !important;
@@ -24811,6 +27765,68 @@ function initializeLightManagerPlugin() {
                 .horizontal_select_btn.selected {
                     background: var(--color-accent);
                     color: var(--color-accent_text,var(--color-text)) !important; /* Theme foreground for accent selection. */
+                }
+                .horizontal_select_widget.light_manager_horizontal_select.lf-icon-palette {
+                    flex-wrap: wrap;
+                    align-items: center;
+                    gap: 6px;
+                    background: transparent !important;
+                    border: 0 !important;
+                    padding: 2px 0;
+                }
+                .lf-icon-palette > button.horizontal_select_btn {
+                    flex: 0 0 32px !important;
+                    box-sizing: border-box;
+                    width: 32px;
+                    height: 32px !important;
+                    padding: 0;
+                    border: 2px solid transparent !important;
+                    border-radius: var(--lf-radius-control, 8px) !important;
+                    background: var(--color-button);
+                    box-shadow: none !important;
+                }
+                .lf-icon-palette > button.horizontal_select_btn:hover:not(:disabled):not(.selected) {
+                    background: var(--color-hover, var(--color-selected));
+                }
+                .lf-icon-palette > button.horizontal_select_btn.selected {
+                    background: color-mix(in srgb, var(--color-accent) 17%, var(--color-button)) !important;
+                    color: var(--color-text) !important;
+                    border-color: var(--color-accent) !important;
+                }
+                .lf-icon-palette > button.horizontal_select_btn:focus-visible {
+                    outline: 2px solid var(--color-accent) !important;
+                    outline-offset: 1px;
+                }
+                .lf-icon-palette > button.horizontal_select_btn .horizontal_select_icon { color: inherit !important; }
+                .lf-icon-palette .horizontal_select_icon {
+                    width: 18px;
+                    height: 18px;
+                    margin: 0;
+                    font-size: 18px;
+                    line-height: 18px;
+                }
+                .lf-icon-palette .horizontal_select_icon :is(svg, img) {
+                    width: 18px;
+                    height: 18px;
+                    object-fit: contain;
+                }
+                input.lf-custom-icon-input[type="text"] {
+                    box-sizing: border-box;
+                    width: 100%;
+                    min-width: 0;
+                    height: 30px;
+                    padding: 0 8px !important;
+                    margin: 5px 0 0;
+                    font-family: inherit;
+                    color: var(--color-text);
+                    background: var(--color-back);
+                    border: 2px solid transparent !important;
+                    border-radius: var(--lf-radius-control, 8px) !important;
+                    box-shadow: none !important;
+                    outline: none !important;
+                }
+                input.lf-custom-icon-input[type="text"]:focus {
+                    border-color: var(--color-accent) !important;
                 }
                 .horizontal_select_btn.disabled {
                     opacity: 0.4;
@@ -24923,6 +27939,8 @@ function initializeLightManagerPlugin() {
                     }
                     el.type = 'light';
                     el.uuid = this.uuid;
+                    if (this.parent?.type === 'armature_bone') el.lightflow_anchor_uuid = this.parent.uuid;
+                    else if (OutlinerNode.uuids[this.lightflow_anchor_uuid]) delete el.lightflow_anchor_uuid;
                     return el;
                 }
 
@@ -25001,6 +28019,7 @@ function initializeLightManagerPlugin() {
 
             LightElement.prototype.menu = new Menu([
                 'edit_light_properties',
+                'light_manager_link_bone', 'light_manager_missing_anchor',
                 'lightflow_god_ray_from_light',
                 'light_manager_edit_target', 'light_manager_target_position', 'light_manager_aim_selection', 'light_manager_release_target',
                 'fit_light_bounds_to_selection',
@@ -25023,6 +28042,7 @@ function initializeLightManagerPlugin() {
                 new Property(LightElement, 'string', 'light_type', { default: 'point' }),
                 new Property(LightElement, 'vector', 'position'),
                 new Property(LightElement, 'vector', 'rotation'),
+                new Property(LightElement, 'string', 'lightflow_anchor_uuid', { default: '' }),
                 new Property(LightElement, 'vector', 'render_rotation', { default: [0, 0, 0] }),
                 new Property(LightElement, 'boolean', 'aim_target_enabled', { default: false }),
                 new Property(LightElement, 'vector', 'aim_target', { default: [0, 0, 0] }),
@@ -25118,6 +28138,11 @@ function initializeLightManagerPlugin() {
                         : object;
                     for (const key in ArtKeyElement.properties) ArtKeyElement.properties[key].merge(this, source || {});
                     LightManagerUtils.sanitizeArtKey(this);
+                    // The inspector already mirrors edits; extend() is also the path
+                    // for Scene Console and native Undo/Redo. Leave unrelated animation
+                    // overrides intact when only the transform or scope changed.
+                    if (source?.color !== undefined) this.render_color = this.color.slice();
+                    if (source?.intensity !== undefined) this.render_intensity = this.intensity;
                     this.sanitizeName();
                     return this;
                 }
@@ -25197,6 +28222,8 @@ function initializeLightManagerPlugin() {
                 new Property(ArtKeyElement, 'string', 'art_mode', { default: 'point' }),
                 new Property(ArtKeyElement, 'string', 'art_glow_color_source', { default: 'light' }),
                 new Property(ArtKeyElement, 'number', 'art_glow_texture_mix', { default: 50, min: 0, max: 100 }),
+                new Property(ArtKeyElement, 'string', 'art_edge_mode', { default: 'legacy' }),
+                new Property(ArtKeyElement, 'number', 'art_glow_width', { default: 100, min: 10, max: 400 }),
                 new Property(ArtKeyElement, 'number', 'art_radius', { default: 8, min: 0 }),
                 new Property(ArtKeyElement, 'string', 'art_scope', { default: 'box' }),
                 new Property(ArtKeyElement, 'array', 'art_include', { default: [] }),
@@ -26584,39 +29611,30 @@ function initializeLightManagerPlugin() {
                 if (typeof action.update === 'function') action.update();
             };
 
-            ViewOptionsDialog.form_config.show_light_area_gizmos = {
-                label: 'dialog.preview_options.show_light_area_gizmos', type: 'checkbox',
-                style: 'toggle_switch', value: window.LightManagerAreaGizmos.enabled
-            };
-            let previousViewOptionsOnFormChange = ViewOptionsDialog.onFormChange;
-            let lightManagerViewOptionsOnFormChange = (result) => {
-                if (result.show_light_area_gizmos !== undefined) {
-                    window.LightManagerAreaGizmos.setEnabled(result.show_light_area_gizmos, { notify: false });
-                }
-                if (typeof previousViewOptionsOnFormChange === 'function') {
-                    previousViewOptionsOnFormChange(result);
-                }
-                if (result.show_gizmos !== undefined || result.show_light_area_gizmos !== undefined) {
+            const previousViewOptionsOnFormChange = ViewOptionsDialog.onFormChange;
+            const lightManagerViewOptionsOnFormChange = result => {
+                previousViewOptionsOnFormChange?.(result);
+                if (result.show_gizmos !== undefined) {
                     window.LightManagerAreaGizmos.updateAll();
                     window.LightManagerViewportControls?.updateAll();
                     notifyLightflowGizmoVisibilityChanged('view_options');
                 }
             };
             ViewOptionsDialog.onFormChange = lightManagerViewOptionsOnFormChange;
-            deletables.push({
-                delete: () => {
-                    if (ViewOptionsDialog.onFormChange === lightManagerViewOptionsOnFormChange) {
-                        ViewOptionsDialog.onFormChange = previousViewOptionsOnFormChange;
-                    }
-                    delete ViewOptionsDialog.form_config.show_light_area_gizmos;
+            deletables.push({delete() {
+                if (ViewOptionsDialog.onFormChange === lightManagerViewOptionsOnFormChange) {
+                    ViewOptionsDialog.onFormChange = previousViewOptionsOnFormChange;
                 }
-            });
+            }});
 
             const refreshLightGizmoActionState = () => {
                 const action = window.BarItems?.toggle_light_area_gizmos;
                 if (action) updateAreaGizmoActionState(action);
                 refreshLightPropertiesPanel();
             };
+            // The inspector and object context menu remain fast shortcuts to
+            // the same native preference, not a second independent toggle.
+            let lightBoundsPreference;
             const toggleLightAreaGizmosAction = new Action('toggle_light_area_gizmos', {
                 name: window.LightManagerAreaGizmos.enabled
                     ? 'light_manager.action.hide_area_gizmos'
@@ -26629,13 +29647,65 @@ function initializeLightManagerPlugin() {
                 keybind: new Keybind({}),
                 condition: () => !!window.Project && (!!Modes?.edit || !!Modes?.render),
                 click() {
-                    window.LightManagerAreaGizmos.toggle();
-                    refreshLightGizmoActionState();
+                    if (lightBoundsPreference) {
+                        const next = !lightBoundsPreference.value;
+                        const profile = window.SettingsProfile?.all.find(p => p.isActive() &&
+                            p.settings[lightBoundsPreference.id] !== undefined);
+                        if (profile) {
+                            profile.settings[lightBoundsPreference.id] = next;
+                            lightBoundsPreference.onChange(next);
+                            Settings.saveLocalStorages();
+                        } else {
+                            lightBoundsPreference.set(next);
+                        }
+                    } else {
+                        window.LightManagerAreaGizmos.toggle();
+                        refreshLightGizmoActionState();
+                    }
                 }
             });
             updateAreaGizmoActionState(toggleLightAreaGizmosAction);
             deletables.push(toggleLightAreaGizmosAction);
-            MenuBar.menus.view.addAction(toggleLightAreaGizmosAction, '9');
+            if (typeof Setting === 'function' && typeof Settings?.addCategory === 'function') {
+                const category = 'lightflow', id = 'lightflow_show_light_bounds';
+                if (!Settings.structure[category]) {
+                    // Blockbench builds the settings dialog lazily; addCategory
+                    // rebuilds its sidebar and requires an existing DOM.
+                    if (Settings.dialog.object) Settings.addCategory(category, {name: 'Lightflow'});
+                    else {
+                        Settings.structure[category] = {name: 'Lightflow', open: false, items: {}};
+                        Settings.dialog.sidebar.pages[category] = 'Lightflow';
+                    }
+                }
+                const existing = Settings.stored[id]?.value;
+                const legacy = window.LightManagerAreaGizmos.enabled;
+                lightBoundsPreference = new Setting(id, {
+                    category, type: 'toggle', value: false,
+                    name: translateLightManager('light_manager.preference.light_bounds'),
+                    description: translateLightManager('light_manager.preference.light_bounds.desc'),
+                    onChange(value) {
+                        Settings.stored[id] = {value: lightBoundsPreference.master_value};
+                        lightManagerSafeSet(LIGHT_MANAGER_STORAGE_KEYS.areaGizmos, String(lightBoundsPreference.master_value === true));
+                        if (window.LightManagerAreaGizmos.enabled !== (value === true)) {
+                            window.LightManagerAreaGizmos.setEnabled(value === true, {persist: false});
+                        }
+                        refreshLightGizmoActionState();
+                    }
+                });
+                if (typeof existing !== 'boolean') lightBoundsPreference.set(legacy);
+                lightBoundsPreference.onChange(lightBoundsPreference.value);
+                deletables.push({delete() {
+                    if (Settings.structure[category]?.items[id] === lightBoundsPreference) lightBoundsPreference.delete();
+                    if (Object.keys(Settings.structure[category]?.items || {}).length) return;
+                    const sidebar = Settings.dialog.sidebar;
+                    if (Settings.dialog.object && sidebar.page === category) sidebar.setPage('general');
+                    delete Settings.structure[category];
+                    delete sidebar.pages[category];
+                    if (Settings.dialog.object) sidebar.build();
+                }});
+                // Disposed before the bounds setting removes the shared category.
+                deletables.push(installLightflowViewportStatistics(category));
+            }
 
             const resetSelectedLightGizmos = () => {
                 const lights = Array.isArray(LightElement.selected) ? LightElement.selected.filter(Boolean) : [];
@@ -26680,6 +29750,126 @@ function initializeLightManagerPlugin() {
             });
             deletables.push(fitLightBoundsAction);
             MenuBar.menus.edit.addAction(fitLightBoundsAction, '9');
+
+            let actorProbeCleanup=null;
+            const actorProbe = new Action('light_manager_actor_probe',{
+                name:String(window.Language?.code||'').startsWith('es')?'Sonda de iluminación':'Light Contribution Probe',icon:'colorize',category:'view',
+                condition:()=>!!window.Preview?.selected&&!!(LightElement.selected[0]||ArtKeyElement.selected[0]),
+                click(){
+                    actorProbeCleanup?.();
+                    const element=LightElement.selected[0]||ArtKeyElement.selected[0];
+                    const preview=window.Preview?.selected,project=window.Project;
+                    if(!preview?.canvas||!element?.mesh)return;
+                    const es=String(window.Language?.code||'').startsWith('es'),text=(en,spanish)=>es?spanish:en;
+                    let dialog,line;
+                    const render=()=>{
+                        window.update_light_element_callback?.({immediate:true,scene:true,shadows:true});
+                        window.ShaderEngine?.requestPreviewRender?.({cause:'light_probe'});
+                    };
+                    const cleanup=()=>{
+                        preview.canvas.removeEventListener('pointerdown',pick,true);
+                        document.removeEventListener('keydown',cancel,true);
+                        if(line){const index=Canvas.gizmos.indexOf(line);if(index>=0)Canvas.gizmos.splice(index,1);line.removeFromParent();line.geometry.dispose();line.material.dispose();}
+                        if(lightManagerProbeMode?.project===project){lightManagerProbeMode=null;render();}
+                        const last=dialog;dialog=null;last?.hide?.();last?.delete?.();
+                        actorProbeCleanup=null;
+                    };
+                    const cancel=event=>{if(event.key==='Escape'){event.stopImmediatePropagation();cleanup();}};
+                    const visibleMeshes=()=>{
+                        const meshes=[];
+                        Canvas.scene.traverseVisible(node=>{
+                            if(!node.isMesh||!node.geometry?.attributes?.position?.count||node.userData?.lightflowTerrainBufferOwner)return;
+                            for(let parent=node;parent;parent=parent.parent)if(Canvas.gizmos.includes(parent)||parent===Canvas.outlines)return;
+                            meshes.push(node);
+                        });
+                        return meshes;
+                    };
+                    const opacityAtHit=hit=>{
+                        const material=Array.isArray(hit.object.material)?hit.object.material[hit.face?.materialIndex||0]:hit.object.material;
+                        if(!material||material.visible===false||material.opacity===0)return false;
+                        const map=material.map||material.uniforms?.map?.value||material.uniforms?.uTexture?.value;
+                        if(!hit.uv||!map?.image||!map.transformUv)return true;
+                        const image=map.image,uv=map.transformUv(hit.uv.clone());
+                        const x=Math.min(image.width-1,Math.max(0,Math.floor(uv.x*image.width)));
+                        const y=Math.min(image.height-1,Math.max(0,Math.floor(uv.y*image.height)));
+                        try{
+                            const sample=document.createElement('canvas');sample.width=sample.height=1;
+                            const ctx=sample.getContext('2d',{willReadFrequently:true});ctx.drawImage(image,x,y,1,1,0,0,1,1);
+                            const alpha=ctx.getImageData(0,0,1,1).data[3]/255;
+                            return alpha>0&&alpha>=Number(material.alphaTest||0);
+                        }catch(_){return true;}
+                    };
+                    function pick(event){
+                        if(event.button!==0||window.Project!==project)return;
+                        event.preventDefault();event.stopImmediatePropagation();
+                        const rect=preview.canvas.getBoundingClientRect(),ray=new THREE.Raycaster(),meshes=visibleMeshes();
+                        ray.setFromCamera(new THREE.Vector2((event.clientX-rect.left)/rect.width*2-1,1-(event.clientY-rect.top)/rect.height*2),preview.camera);
+                        const hit=ray.intersectObjects(meshes,false).find(opacityAtHit);
+                        if(!hit)return;
+                        preview.canvas.removeEventListener('pointerdown',pick,true);
+                        document.removeEventListener('keydown',cancel,true);
+                        const native=window.three_lights?.[element.uuid];
+                        const source=(native||element.mesh).getWorldPosition(new THREE.Vector3());
+                        const direction=hit.point.clone().sub(source).normalize();
+                        const distance=source.distanceTo(hit.point);
+                        const aiming=native?.target?.getWorldPosition(new THREE.Vector3()).sub(source).normalize();
+                        const outside=native?.distance>0&&distance>native.distance || native?.isSpotLight&&aiming&&aiming.dot(direction)<Math.cos(native.angle);
+                        const toward=native?.isDirectionalLight&&aiming?aiming.clone().negate():direction.clone().negate();
+                        const limit=native?.isDirectionalLight?1000:distance;
+                        const shadowRay=new THREE.Raycaster(hit.point.clone().addScaledVector(toward,0.01),toward,0.01,Math.max(0.01,limit-0.02));
+                        const blocker=native?.castShadow&&shadowRay.intersectObjects(meshes.filter(mesh=>mesh.castShadow),false).find(opacityAtHit);
+                        const status=!native?(element.type==='art_key'?text('Glow / Rim contribution','Aporta Glow / Rim'):
+                            text('Light is unavailable','La luz no está disponible')):!native.visible?text('Light is hidden','La luz está oculta'):
+                            outside?text('Outside range or cone','Fuera de alcance o del cono'):blocker?text('Occluded at this point','Ocluida en este punto'):text('Direct light reaches this point','La luz directa llega a este punto');
+                        line=new THREE.Line(new THREE.BufferGeometry().setFromPoints([hit.point,hit.point.clone().addScaledVector(toward,Math.min(limit,160))]),
+                            new THREE.LineBasicMaterial({color:outside||blocker?0xffaa58:0x74d3ff,depthTest:false}));
+                        line.name='Light contribution probe';line.raycast=()=>{};Canvas.scene.add(line);Canvas.gizmos.push(line);
+                        const setMode=solo=>{lightManagerProbeMode=lightManagerProbeMode?.solo===solo?null:{project,uuid:element.uuid,solo};render();};
+                        dialog=new Dialog('light_manager_actor_probe_result',{title:element.name,width:420,form:{
+                            result:{type:'info',text:status},
+                            coordinates:{type:'info',text:hit.point.toArray().map(value=>value.toFixed(2)).join(', ')},
+                            solo:{type:'action_button',semantic_button:true,icon:'visibility',text:'Solo',condition:()=>!!native,click:()=>setMode(true)},
+                            mute:{type:'action_button',semantic_button:true,icon:'visibility_off',text:text('Mute','Silenciar'),condition:()=>!!native,click:()=>setMode(false)}
+                        },onCancel:cleanup,onConfirm:cleanup});dialog.show();
+                    }
+                    actorProbeCleanup=cleanup;
+                    preview.canvas.addEventListener('pointerdown',pick,true);
+                    document.addEventListener('keydown',cancel,true);
+                    Blockbench.showQuickMessage(text('Click a point on the actor. Esc cancels.','Haz clic en un punto del actor. Esc cancela.'));
+                }
+            });
+            deletables.push(actorProbe,{delete(){actorProbeCleanup?.();}},Blockbench.on('select_project',()=>actorProbeCleanup?.()));
+            MenuBar.addAction(actorProbe,'view');
+
+            const boneLinkSelection = () => {
+                const bones = window.ArmatureBone?.selected || [];
+                const lights = LightElement.selected.filter(light => !light.locked && light.mesh && light.parent !== bones[0]);
+                return (Modes.edit || Modes.render) && bones.length === 1 && bones[0].mesh && lights.length ? {bone:bones[0], lights} : null;
+            };
+            const linkBoneAction = new Action('light_manager_link_bone', {
+                name:'light_manager.anchor.link', icon:'link', category:'edit', condition:() => !!boneLinkSelection(),
+                click() {
+                    const selection = boneLinkSelection();
+                    if (!selection) return;
+                    const {bone,lights} = selection;
+                    const offsets = lights.map(light => lightManagerBoneOffset(light,bone));
+                    Undo.initEdit({elements:lights,outliner:true});
+                    lights.forEach((light,index) => {
+                        light.addTo(bone);
+                        light.extend({...offsets[index],lightflow_anchor_uuid:bone.uuid});
+                        light.preview_controller.updateTransform(light);
+                    });
+                    invalidateLightManagerParentedLightCache();
+                    syncLightManagerParentedLights([bone]);
+                    Undo.finishEdit(translateLightManager('light_manager.anchor.link'));
+                }
+            });
+            deletables.push(linkBoneAction, new Action('light_manager_missing_anchor', {
+                name:'light_manager.anchor.missing', icon:'link_off', category:'edit',
+                condition:() => LightElement.selected.some(light => light.lightflow_anchor_uuid && !OutlinerNode.uuids[light.lightflow_anchor_uuid]),
+                click:() => Blockbench.showQuickMessage(translateLightManager('light_manager.anchor.missing'))
+            }));
+            MenuBar.menus.edit.addAction(linkBoneAction);
 
             let editLightPropertiesAction = new Action('edit_light_properties', {
                 name: 'light_manager.action.edit_properties',
@@ -26880,6 +30070,8 @@ function initializeLightManagerPlugin() {
 
             const selectedLightCondition = () => !!getSelectedLight();
             const artLightCondition = () => getSelectedLight() instanceof ArtKeyElement || getSelectedLight()?.type === 'art_key';
+            const artPreviewOff = () => artLightCondition() && window.ShaderEngine?.globalRenderMode === 'classic' &&
+                window.ShaderEngine.classicKeyPreviewEnabled === false;
             const physicalLightCondition = () => selectedLightCondition() && !artLightCondition();
             const artLabel = key => translateLightManager('light_manager.art.' + key);
             const editArtTargets = () => {
@@ -26943,6 +30135,8 @@ function initializeLightManagerPlugin() {
                 switch (property) {
                     case 'art_glow_color_source': return ['texture', 'mix'].includes(value) ? value : 'light';
                     case 'art_glow_texture_mix': return LightManagerUtils.num(value, light.art_glow_texture_mix ?? 50, 0, 100);
+                    case 'art_edge_mode': return value === 'continuous' ? 'continuous' : 'legacy';
+                    case 'art_glow_width': return LightManagerUtils.num(value, light.art_glow_width ?? 100, 10, 400);
                     case 'art_radius': return LightManagerUtils.num(value, light.art_radius ?? 8, 0, 100000);
                     case 'light_type':
                         return LightManagerUtils.lightType(value);
@@ -27198,6 +30392,9 @@ function initializeLightManagerPlugin() {
             // Late modes need observable selection state in the native Vue selector.
             if (typeof Vue !== 'undefined' && Vue.observable) Vue.observable(renderWorkspaceMode);
             lightManagerUIApi.workspace.installScene();
+            const extraModes=installLightflowExtraModes();
+            lightManagerUIApi.modeSwitcher=Object.freeze({register:extraModes.register});
+            deletables.push(extraModes);
 
 
             if (!Panels.outliner.condition.modes.includes('render')) {
@@ -27299,6 +30496,24 @@ function initializeLightManagerPlugin() {
                         color: 'var(--color-text)',
                         show_condition: () => { return (window.LightElement?.selected?.length || 0) + (window.ArtKeyElement?.selected?.length || 0) > 1; }
                     },
+                    art_preview_status: {
+                        type: 'bar_display', value: artLabel('preview_off'), icon: 'info',
+                        icon_color: 'var(--color-subtle_text)', color: 'var(--color-subtle_text)',
+                        paragraph: true, expand: true, show_condition: artPreviewOff
+                    },
+                    art_preview_preferences: {
+                        type: 'action_button', semantic_button: true, text: artLabel('preview_preferences'),
+                        description: artLabel('preview_preferences_desc'), show_condition: artPreviewOff,
+                        click: () => window.ShaderEngine?.openClassicKeyPreviewPreference()
+                    },
+                    art_key_heading: {
+                        type: 'bar_display',
+                        variant: 'subsection',
+                        value: 'Art Key',
+                        expand: true,
+                        color: 'var(--color-text)',
+                        show_condition: artLightCondition
+                    },
                     light_type: {
                         type: 'compact_select',
                         value: light.light_type,
@@ -27362,12 +30577,13 @@ function initializeLightManagerPlugin() {
                     },
                     shadow_resolution: {
                         type: 'compact_select',
+                        menu_class: LIGHTFLOW_DARK_MENU_CLASS,
                         value: String(LightManagerUtils.shadowResolution(light.shadow_resolution)),
                         label: tl('light_manager.ui.shadow_preview_short'),
                         hide_label: false,
                         description: tl('property.shadow_resolution.desc'),
                         background: 'transparent',
-                        icon_mode: true,
+                        show_value_text: true, hide_icon: true,
                         disable: false,
                         disable_condition: () => { return !shadowLightCondition(); },
                         options: {
@@ -27382,21 +30598,22 @@ function initializeLightManagerPlugin() {
                     },
                     studio_shadow_resolution: {
                         type: 'compact_select',
+                        menu_class: LIGHTFLOW_DARK_MENU_CLASS,
                         value: String(LightManagerUtils.studioShadowResolution(light.studio_shadow_resolution)),
                         label: tl('light_manager.ui.shadow_studio_short'),
                         hide_label: false,
                         description: tl('property.studio_shadow_resolution.desc'),
                         background: 'transparent',
-                        icon_mode: true,
+                        show_value_text: true, hide_icon: true,
                         options: {
-                            0: { name: tl('light_manager.option.shadow_same_preview'), icon: 'monitor' },
+                            0: { name: tl('light_manager.option.shadow_same_preview'), short_name: '= ' + tl('light_manager.ui.shadow_preview_short'), icon: 'monitor' },
                             256: { name: '256', icon: 'switch_access' },
                             512: { name: '512', icon: 'high_density' },
                             1024: { name: '1024', icon: '1k' },
                             2048: { name: '2048', icon: '2k' },
                             4096: { name: '4096', icon: '4k' },
-                            8192: { name: '8192 — Pro', icon: '8k' },
-                            16384: { name: '16384 — Ultra', icon: 'pages' }
+                            8192: { name: '8192 — Pro', short_name: '8192', icon: '8k' },
+                            16384: { name: '16384 — Ultra', short_name: '16384', icon: 'pages' }
                         },
                         disable: false,
                         disable_condition: () => { return !shadowLightCondition(); },
@@ -27432,6 +30649,7 @@ function initializeLightManagerPlugin() {
                     _light_section_shadows: LightManagerFormDesign.group({
                         label: tl('property.shadow_settings.compact'),
                         label_icon: 'sunny_snowing',
+                        disclosure_toggle: 'cast_shadows',
                         value: lightPanelSectionsOpen.shadows,
                         description: tl('property.shadow_settings'),
                         show_condition: physicalLightCondition
@@ -27439,6 +30657,7 @@ function initializeLightManagerPlugin() {
                     _light_section_key_light: LightManagerFormDesign.group({
                         label: translateLightManager('light_manager.ui.key_light_section'),
                         label_icon: 'lightflow:key-light-rim',
+                        disclosure_toggle: 'key_light_enabled',
                         value: lightPanelSectionsOpen.key_light,
                         description: translateLightManager('light_manager.property.key_light_weight.desc'),
                         show_condition: physicalLightCondition
@@ -27464,7 +30683,7 @@ function initializeLightManagerPlugin() {
                         condition: artLightCondition, show_condition: artLightCondition
                     },
                     art_strength: {
-                        type: 'combo_slider', label: artLabel('strength'), value: light.intensity, min: 0, max: 10, step: 0.1, allow_higher: true, resettable: true, reset_value: 1,
+                        type: 'combo_slider', label: artLabel('strength.short'), value: light.intensity, min: 0, max: 10, step: 0.1, allow_higher: true, resettable: true, reset_value: 1,
                         color: 'var(--color-axis-w)', slider_fill: true,
                         onBefore: () => beginLightEdit(artLabel('edit')), onAfter: () => finishLightEdit(artLabel('edit')),
                         condition: artLightCondition, show_condition: artLightCondition
@@ -27478,6 +30697,19 @@ function initializeLightManagerPlugin() {
                         type: 'select', label: artLabel('glow_color_source'), description: artLabel('glow_color_source.desc'),
                         value: light.art_glow_color_source || 'light',
                         options: { light: artLabel('glow_color_light'), texture: artLabel('glow_color_texture'), mix: artLabel('glow_color_mix') },
+                        condition: artLightCondition, show_condition: artLightCondition
+                    },
+                    art_edge_mode: {
+                        type: 'select', label: artLabel('edge_mode'), description: artLabel('edge_mode.desc'),
+                        value: light.art_edge_mode || 'legacy',
+                        options: { legacy: artLabel('edge_mode.legacy'), continuous: artLabel('edge_mode.continuous') },
+                        condition: artLightCondition, show_condition: artLightCondition
+                    },
+                    art_glow_width: {
+                        type: 'combo_slider', label: artLabel('glow_width'), description: artLabel('glow_width.desc'),
+                        value: light.art_glow_width ?? 100, min: 10, max: 400, step: 1, unit: '%',
+                        slider_fill: true, resettable: true, reset_value: 100,
+                        onBefore: () => beginLightEdit(artLabel('edit')), onAfter: () => finishLightEdit(artLabel('edit')),
                         condition: artLightCondition, show_condition: artLightCondition
                     },
                     art_glow_texture_mix: {
@@ -27649,6 +30881,7 @@ function initializeLightManagerPlugin() {
 
                     shadow_softness_mode: {
                         type: 'enum_select', label: tl('property.shadow_softness_mode'),
+                        menu_class: LIGHTFLOW_DARK_MENU_CLASS,
                         options: { hard: tl('property.shadow_mode.hard'), artistic: tl('property.shadow_mode.artistic'), distance: tl('property.shadow_mode.distance'), legacy: tl('property.shadow_mode.legacy') }, value: light.shadow_softness_mode || 'legacy',
                         description: tl('property.shadow_softness_mode.desc'),
                         show_condition: () => physicalLightCondition(),
@@ -27779,15 +31012,19 @@ function initializeLightManagerPlugin() {
                         onAfter: () => finishLightEdit(tl('property.shadow_region_locked'))
                     },
                     shadow_camera_quality: {
-                        type: 'select', label: tl('property.shadow_camera_quality'), description: tl('property.shadow_camera_quality.desc'),
+                        type: 'enum_select', label: tl('property.shadow_camera_quality'), description: tl('property.shadow_camera_quality.desc'),
+                        menu_class: LIGHTFLOW_DARK_MENU_CLASS,
                         value: light.shadow_camera_quality || 'balanced',
                         options: { off: tl('property.camera_shadow.off'), balanced: tl('property.camera_shadow.balanced'), high: tl('property.camera_shadow.high') },
-                        show_condition: directionalShadowCondition
+                        show_condition: directionalShadowCondition,
+                        onBefore: () => beginLightEdit(tl('property.shadow_camera_quality')),
+                        onAfter: () => finishLightEdit(tl('property.shadow_camera_quality'))
                     },
                     shadow_camera_distance: {
                         type: 'number', label: tl('property.shadow_camera_distance'), description: tl('property.shadow_camera_distance.desc'),
                         value: light.shadow_camera_distance || 256, min: 8, max: 100000, step: 8,
-                        show_condition: directionalShadowCondition
+                        show_condition: form => directionalShadowCondition() &&
+                            (form?.shadow_camera_quality ?? getSelectedLight()?.shadow_camera_quality) !== 'off'
                     },
                     shadow_biases_label: {
                         type: 'bar_display',
@@ -27855,7 +31092,7 @@ function initializeLightManagerPlugin() {
                     shadows: ['cast_shadows', 'shadow_resolution', 'studio_shadow_resolution', 'shadow_softness_mode', 'shadow_blur', 'shadow_softness', 'shadow_scene_fit', 'shadow_region_locked', 'shadow_camera_quality', 'shadow_camera_distance', 'shadow_near', 'shadow_far', 'shadow_bounds'],
                     advanced: ['shadow_bias', 'shadow_normal_bias_auto', 'shadow_normal_bias'],
                     key_light: ['key_light_weight'],
-                    art_shape: ['art_mode', 'art_radius', 'art_glow_color_source', 'art_glow_texture_mix'],
+                    art_shape: ['art_mode', 'art_edge_mode', 'art_glow_width', 'art_glow_color_source', 'art_glow_texture_mix', 'art_radius'],
                     art_scope: ['art_influence', 'art_scope', 'art_targets', 'art_softness']
                 };
                 form._light_section_art_shape = LightManagerFormDesign.group({ label: translateLightManager('light_manager.ui.art_source_section'), label_icon: 'wb_incandescent', value: lightPanelSectionsOpen.art_shape, show_condition: artLightCondition });
@@ -27876,7 +31113,7 @@ function initializeLightManagerPlugin() {
                     control.disable_desc = translateLightManager('light_manager.ui.shadow_clip_managed');
                 }
                 Object.entries(sectionControls).forEach(([section, keys]) => keys.forEach(key => {
-                    if (form[key]) form[key] = inLightPanelSection(section, form[key]);
+                    if (form[key] && key !== 'cast_shadows') form[key] = inLightPanelSection(section, form[key]);
                 }));
                 // Quality and clipping are less common than enabling and
                 // softening shadows. Keep the complete catalog in Shadows,
@@ -27885,7 +31122,7 @@ function initializeLightManagerPlugin() {
                 detailedShadows.forEach(key => {
                     if (form[key]) form[key] = inLightPanelSection('shadow_details', form[key]);
                 });
-                form._light_section_shadow_details = inLightPanelSection('shadows', form._light_section_shadow_details);
+                form._light_section_shadow_details = { ...inLightPanelSection('shadows', form._light_section_shadow_details), search_parent: '_light_section_shadows' };
                 // Viewport actions now live on the contextual rail.
                 ['light_gizmo_label', 'light_gizmo_action', 'light_focus_action', 'light_bounds_action', 'light_reset_gizmo_action']
                     .forEach(key => delete form[key]);
@@ -27898,11 +31135,12 @@ function initializeLightManagerPlugin() {
                 // expand a collapsed section without exposing unrelated settings.
                 const orderedKeys = [
                     'light_panel_search',
-                    'light_properties_label', 'light_type', 'light_color',
-                    'light_temperature', 'light_intensity',
+                    'light_properties_label', 'art_key_heading', 'light_type', 'light_color', 'art_enabled',
+                    'art_preview_status', 'art_preview_preferences',
+                    'light_intensity', 'light_temperature',
                     'light_target_state',
                     'light_gizmo_label', 'light_gizmo_action', 'light_focus_action', 'light_bounds_action', 'light_reset_gizmo_action',
-                    'art_enabled', 'art_strength',
+                    'art_strength',
                     '_light_section_art_shape', ...sectionControls.art_shape,
                     '_light_section_art_scope', ...sectionControls.art_scope,
                     '_light_section_shape', ...sectionControls.shape,
@@ -27928,7 +31166,10 @@ function initializeLightManagerPlugin() {
                     if (form[key]) orderedForm[key] = form[key];
                 });
                 Object.entries(form).forEach(([key, config]) => {
-                    if (config.type === 'combo_slider') config.full_track = true;
+                    if (config.type === 'combo_slider') {
+                        config.full_track = true;
+                        if (key !== 'light_temperature' && config.slider_fill) config.slider_fill_color = 'var(--color-accent)';
+                    }
                     if (!Object.prototype.hasOwnProperty.call(orderedForm, key)) orderedForm[key] = config;
                 });
                 return orderedForm;
@@ -27958,7 +31199,8 @@ function initializeLightManagerPlugin() {
                     edit: { slot: 'left_bar', attached_to: 'uv', attached_index: 1, sidebar_index: 1 },
                     render: { slot: 'right_bar', height: 360, folded: false, fixed_height: false, sidebar_index: 1, attached_to: '', attached_index: 0 }
                 },
-                insert_after: 'transform',
+                // insert_after would re-index native panels in whichever mode
+                // Blockbench is in when the plugin loads.
                 form: (window.LightManagerUI?.prepareForm || (form => form))(panelForm(getSelectedLight()))
             });
             window.light_properties_panel = lightPropertiesPanel;
@@ -27973,15 +31215,22 @@ function initializeLightManagerPlugin() {
 
             const lightPanelFormGroups = [
                 {
-                    elements: ['light_properties_label', '+', 'light_type', 'light_color'],
+                    elements: ['light_properties_label', '+', 'art_key_heading', 'light_type', 'light_color', 'art_enabled'],
                     gap: '2px',
                     class_name: 'lf-light-toolbar-row lf-light-primary-row',
                     aria_label: tl('property.light_settings'),
                     flex: {
                         light_properties_label: '1 1 auto',
+                        art_key_heading: '1 1 0%',
                         light_type: '0 0 auto',
-                        light_color: '1 1 0%'
+                        light_color: '1 1 0%',
+                        art_enabled: '0 0 30px'
                     }
+                },
+                {
+                    elements: ['art_preview_status', 'art_preview_preferences'],
+                    gap: '4px', class_name: 'lf-light-value-row lf-art-preview-status-row',
+                    flex: { art_preview_status: '1 1 102px', art_preview_preferences: '0 0 auto' }
                 },
                 {
                     elements: ['light_temperature'],
@@ -28013,40 +31262,25 @@ function initializeLightManagerPlugin() {
                     }
                 },
                 {
-                    elements: ['art_enabled', 'art_strength'],
-                    gap: '4px',
-                    class_name: 'lf-light-value-row lf-art-key-strength-row',
+                    elements: ['art_strength'],
+                    gap: '0',
+                    class_name: 'lf-light-value-row',
                     aria_label: translateLightManager('light_manager.art.strength'),
-                    flex: { art_enabled: '0 0 30px', art_strength: '1 1 0%' }
+                    flex: { art_strength: '1 1 100%' }
                 },
                 {
-                    elements: ['art_mode', '#', 'art_glow_color_source', '#', 'art_glow_texture_mix'],
-                    gap: '4px',
-                    class_name: 'lf-light-toolbar-row lf-art-key-mode-row',
-                    aria_label: translateLightManager('light_manager.art.source'),
-                    flex: { art_mode: '1 1 100%', art_glow_color_source: '1 1 100%', art_glow_texture_mix: '1 1 100%' }
+                    elements: ['_light_section_art_shape', '#', 'art_mode', '#', 'art_edge_mode', '#', 'art_glow_width', '#', 'art_glow_color_source', '#', 'art_glow_texture_mix', '#', 'art_radius'],
+                    gap: '0',
+                    class_name: 'lf-light-section-row lf-art-source-section',
+                    aria_label: translateLightManager('light_manager.ui.art_source_section'),
+                    flex: { _light_section_art_shape: '1 1 100%', art_mode: '1 1 100%', art_edge_mode: '1 1 100%', art_glow_width: '1 1 100%', art_glow_color_source: '1 1 100%', art_glow_texture_mix: '1 1 100%', art_radius: '1 1 100%' }
                 },
                 {
-                    elements: ['art_radius'],
-                    gap: '2px',
-                    class_name: 'lf-light-value-row lf-art-key-radius-row',
-                    aria_label: translateLightManager('light_manager.art.radius'),
-                    flex: { art_radius: '1 1 100%' }
-                },
-                {
-                    elements: ['art_influence'],
-                    gap: '2px',
-                    class_name: 'lf-light-value-row lf-art-key-influence-row',
-                    aria_label: translateLightManager('light_manager.property.key_light_weight'),
-                    flex: { art_influence: '1 1 100%' }
-                },
-                {
-                    elements: ['art_softness'], gap: '2px', class_name: 'lf-light-value-row lf-art-key-softness-row',
-                    aria_label: translateLightManager('light_manager.art.softness'), flex: { art_softness: '1 1 100%' }
-                },
-                {
-                    elements: ['art_scope', 'art_targets'], gap: '4px', class_name: 'lf-light-toolbar-row lf-art-key-filter-row',
-                    aria_label: translateLightManager('light_manager.art.targets'), flex: { art_scope: '1 1 0%', art_targets: '0 0 auto' }
+                    elements: ['_light_section_art_scope', '#', 'art_influence', '#', 'art_scope', 'art_targets', '#', 'art_softness'],
+                    gap: '0',
+                    class_name: 'lf-light-section-row lf-art-influence-section',
+                    aria_label: translateLightManager('light_manager.ui.art_scope_section'),
+                    flex: { _light_section_art_scope: '1 1 100%', art_influence: '1 1 100%', art_scope: '1 1 0%', art_targets: '0 0 30px', art_softness: '1 1 100%' }
                 },
                 {
                     elements: ['_light_section_shape', '#', 'light_distance', '#', 'light_cone_angle', '#', 'light_cone_penumbra'],
@@ -28064,6 +31298,7 @@ function initializeLightManagerPlugin() {
                     elements: ['_light_section_key_light', 'key_light_enabled', '#', 'key_light_weight'],
                     gap: '0',
                     class_name: 'lf-light-section-row lf-light-key-section',
+                    disclosure_header: '_light_section_key_light',
                     aria_label: translateLightManager('light_manager.ui.key_light_section'),
                     flex: {
                         _light_section_key_light: '1 1 calc(100% - 30px)',
@@ -28075,12 +31310,15 @@ function initializeLightManagerPlugin() {
                     elements: ['_light_section_shadows', 'cast_shadows', '#', 'shadow_resolution', 'studio_shadow_resolution', '#', 'shadow_softness_mode', 'shadow_blur', 'shadow_softness', '#', 'shadow_scene_fit', '_light_section_shadow_details', 'shadow_region_locked', 'shadow_camera_quality', 'shadow_camera_distance', '#', 'shadow_near', 'shadow_far', 'shadow_bounds'],
                     gap: '0',
                     class_name: 'lf-light-section-row lf-light-shadows-section',
+                    disclosure_header: '_light_section_shadows',
                     aria_label: tl('property.shadow_settings'),
+                    subgroup: { start: '_light_section_shadow_details', aria_label: tl('light_manager.ui.shadow_details_section') },
                     flex: {
                         _light_section_shadows: '1 1 calc(100% - 30px)',
                         cast_shadows: '0 0 30px',
-                        shadow_resolution: '1 1 50%',
-                        studio_shadow_resolution: '1 1 50%',
+                        // Share a line only when both labels, values and carets fit.
+                        shadow_resolution: '1 1 148px',
+                        studio_shadow_resolution: '1 1 148px',
                         shadow_softness_mode: '1 1 100%',
                         shadow_blur: '1 1 100%',
                         shadow_softness: '1 1 100%',
@@ -28129,6 +31367,9 @@ function initializeLightManagerPlugin() {
                     min-height: 0;
                     overflow-y: auto;
                     overflow-x: hidden;
+                    scrollbar-gutter: stable;
+                    scrollbar-width: auto;
+                    scrollbar-color: auto;
                     padding: 0 2px 6px;
                     box-sizing: border-box;
                 }
@@ -28138,8 +31379,7 @@ function initializeLightManagerPlugin() {
                     z-index: 8;
                     margin: 0 2px 3px !important;
                     padding: 3px 0 4px !important;
-                    /*background: var(--color-ui) !important;*/
-                    box-shadow: 0 1px 0 color-mix(in srgb, var(--color-border) 78%, transparent);
+                    box-shadow: none;
                     box-sizing: border-box;
                 }
                 /* Light inspector reuses the shared search geometry and states. */
@@ -28230,13 +31470,6 @@ function initializeLightManagerPlugin() {
                     padding: 2px 6px !important;
                     font-weight: 600;
                 }
-                #panel_light_properties .lf-light-shadows-section > .form_bar__light_section_shadow_details {
-                    background: transparent !important;
-                }
-                #panel_light_properties .lf-light-shadows-section > .form_bar__light_section_shadow_details .custom_checkbox {
-                    padding-left: 14px !important;
-                    font-weight: 500;
-                }
                 #panel_light_properties .lf-light-section-row .light_manager_form_separator.linebreak {
                     flex-basis: 100% !important;
                     width: 100% !important;
@@ -28246,36 +31479,23 @@ function initializeLightManagerPlugin() {
                 #panel_light_properties .lf-light-shadows-section > :is(.form_bar_shadow_resolution,.form_bar_studio_shadow_resolution) > div { gap: 4px !important; padding: 0 !important; }
                 #panel_light_properties .lf-light-shadows-section > :is(.form_bar_shadow_resolution,.form_bar_studio_shadow_resolution) > div > span { font-size: 11px !important; color: var(--color-subtle_text) !important; }
                 #panel_light_properties .lf-light-shadows-section :is(.form_bar_shadow_resolution,.form_bar_studio_shadow_resolution) .dialog_form_description { display: none; }
-                #panel_light_properties .lf-light-shadows-section :is(.form_bar_shadow_resolution,.form_bar_studio_shadow_resolution) .compact_dropdown_select { padding: 2px 3px !important; }
+                #panel_light_properties .lf-light-shadows-section :is(.form_bar_shadow_resolution,.form_bar_studio_shadow_resolution,.form_bar_shadow_softness_mode,.form_bar_shadow_camera_quality) :is(.lf-dropdown,.bb-select) {
+                    background: var(--color-back) !important;
+                    color: var(--color-text) !important;
+                    border: 1px solid var(--color-border);
+                    border-radius: 8px !important;
+                }
+                #panel_light_properties .lf-light-shadows-section :is(.form_bar_shadow_resolution,.form_bar_studio_shadow_resolution,.form_bar_shadow_softness_mode,.form_bar_shadow_camera_quality) :is(.lf-dropdown,.bb-select):not(.disabled,[disabled],[aria-disabled="true"]):is(:hover,[aria-expanded="true"]) {
+                    background: color-mix(in srgb, var(--color-accent) 10%, var(--color-back)) !important;
+                    border-color: color-mix(in srgb, var(--color-accent) 45%, var(--color-border));
+                    color: var(--color-accent) !important;
+                }
+                #panel_light_properties .lf-light-shadows-section :is(.form_bar_shadow_resolution,.form_bar_studio_shadow_resolution,.form_bar_shadow_softness_mode,.form_bar_shadow_camera_quality) :is(.lf-dropdown,.bb-select):focus-visible {
+                    outline: 2px solid var(--color-accent);
+                    outline-offset: -2px;
+                }
+                #panel_light_properties .lf-light-shadows-section :is(.form_bar_shadow_resolution,.form_bar_studio_shadow_resolution) .compact_dropdown_select { padding: 2px 6px !important; }
                 #panel_light_properties .lf-light-shadows-section :is(.form_bar_shadow_resolution,.form_bar_studio_shadow_resolution) .main_icon_wrapper > .icon { font-size: 18px !important; }
-                #panel_light_properties [class*="lf-art-key-"] {
-                    margin: 0 !important;
-                    padding: 4px 5px !important;
-                    border: 0 !important;
-                    border-bottom: 1px solid color-mix(in srgb, var(--color-border) 72%, transparent) !important;
-                    border-radius: 0 !important;
-                    background: transparent !important;
-                }
-                #panel_light_properties .lf-art-key-strength-row {
-                    margin-top: 2px !important;
-                    border-left: 0 !important;
-                    background: transparent !important;
-                }
-                #panel_light_properties .lf-art-key-mode-row .dialog_bar,
-                #panel_light_properties .lf-art-key-filter-row .dialog_bar {
-                    min-width: 0;
-                }
-                #panel_light_properties .lf-art-key-strength-row .form_bar_art_enabled {
-                    flex: 0 0 30px !important;
-                    width: 30px !important;
-                    min-width: 30px !important;
-                }
-                #panel_light_properties .lf-art-key-filter-row .form_bar_art_targets {
-                    flex: 0 0 30px !important;
-                    width: 30px !important;
-                    min-width: 30px !important;
-                    overflow: hidden;
-                }
                 #panel_light_properties .lf-light-toolbar-row > .dialog_bar {
                     min-width: 28px;
                     min-height: 28px !important;
@@ -28298,15 +31518,11 @@ function initializeLightManagerPlugin() {
                     border-radius: 8px !important;
                     background: var(--color-button) !important;
                 }
-                #panel_light_properties .lf-light-primary-row .form_bar_light_type .compact_dropdown_select .dropdown_arrow {
-                    margin-inline-start: auto;
-                    flex-shrink: 0;
-                }
                 .lf-edit-inspector-host #panel_light_properties .lf-light-primary-row .form_bar_light_type .compact_dropdown_select {
                     width: 100%;
                 }
                 #panel_light_properties .lf-light-primary-row .form_bar_light_type .compact_dropdown_select:hover {
-                    background: color-mix(in srgb, var(--color-accent) 12%, var(--color-button)) !important;
+                    background: color-mix(in srgb, var(--color-text) 7%, var(--color-button)) !important;
                 }
                 #panel_light_properties .lf-light-primary-row .form_bar_light_color {
                     flex: 1 1 0% !important;
@@ -28315,11 +31531,11 @@ function initializeLightManagerPlugin() {
                 /* Art Keys do not have a physical light-type selector. The
                    remaining color picker must not land in the narrow first
                    track of the two-column Light layout and collapse to a caret. */
-                #panel_light_properties .lf-light-primary-row:has(> .form_bar_light_type.light_manager_panel_filter_hidden),
-                #right_bar.lightflow-right-workspace #panel_light_properties .lf-light-primary-row:has(> .form_bar_light_type.light_manager_panel_filter_hidden) {
+                #panel_light_properties:not(.lf-art-key-inspector) .lf-light-primary-row:has(> .form_bar_light_type.light_manager_panel_filter_hidden),
+                #right_bar.lightflow-right-workspace #panel_light_properties:not(.lf-art-key-inspector) .lf-light-primary-row:has(> .form_bar_light_type.light_manager_panel_filter_hidden) {
                     grid-template-columns: minmax(0, 1fr) !important;
                 }
-                #panel_light_properties .lf-light-primary-row:has(> .form_bar_light_type.light_manager_panel_filter_hidden) > .form_bar_light_color {
+                #panel_light_properties:not(.lf-art-key-inspector) .lf-light-primary-row:has(> .form_bar_light_type.light_manager_panel_filter_hidden) > .form_bar_light_color {
                     grid-column: 1 / -1 !important;
                     justify-self: stretch !important;
                 }
@@ -28336,9 +31552,6 @@ function initializeLightManagerPlugin() {
                     min-width: 28px;
                     padding-left: 2px !important;
                     padding-right: 2px !important;
-                }
-                #panel_light_properties .lf-light-toolbar-row .compact_dropdown_select .dropdown_arrow {
-                    margin-left: 2px;
                 }
                 #panel_light_properties .lf-light-toolbar-row > .dialog_bar:not(.form_bar_light_properties_label):not(.form_bar_shadow_properties_label):not(.form_bar_light_type):not(.form_bar_light_color):hover {
                     background: color-mix(in srgb, var(--color-button) 72%, transparent) !important;
@@ -28374,6 +31587,254 @@ function initializeLightManagerPlugin() {
                 #panel_light_properties .lf-light-value-row {
                     padding-left: 5px !important;
                     padding-right: 5px !important;
+                }
+                /* Keep the viewport in charge: one quiet control surface, clear section breaks. */
+                #panel_light_properties {
+                    --lf-light-pad: 8px;
+                    --lf-light-radius: 8px;
+                    --lf-light-divider: color-mix(in srgb, var(--color-border) 72%, transparent);
+                    --lf-light-surface: color-mix(in srgb, var(--color-button) 45%, var(--color-ui));
+                    --lf-light-hover: color-mix(in srgb, var(--color-text) 7%, var(--lf-light-surface));
+                    --lf-light-press: color-mix(in srgb, var(--color-text) 13%, var(--lf-light-surface));
+                }
+                #panel_light_properties > .form {
+                    padding: 0 var(--lf-light-pad) 8px;
+                }
+                #panel_light_properties .light_manager_panel_search_bar {
+                    margin: 0 0 4px !important;
+                    padding: 4px 0 !important;
+                    background: var(--color-ui) !important;
+                    box-shadow: none;
+                }
+                #panel_light_properties .lf-light-toolbar-row,
+                #panel_light_properties .lf-light-value-row,
+                #panel_light_properties .lf-light-section-row > .dialog_bar {
+                    border-bottom: 0 !important;
+                }
+                #panel_light_properties .lf-light-primary-row,
+                #right_bar.lightflow-right-workspace #panel_light_properties .lf-light-primary-row,
+                .lf-edit-inspector-host #panel_light_properties .lf-light-primary-row {
+                    display: grid !important;
+                    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+                    gap: 6px !important;
+                    padding: 3px 0 4px !important;
+                }
+                #panel_light_properties .lf-light-primary-row > .form_bar_light_properties_label {
+                    grid-column: 1 / -1;
+                }
+                #panel_light_properties .lf-light-primary-row > .light_manager_form_separator {
+                    display: none;
+                }
+                #panel_light_properties .lf-light-primary-row .form_bar_light_type .compact_dropdown_select {
+                    width: 100%;
+                    padding-inline: 7px !important;
+                }
+                #panel_light_properties .lf-light-primary-row .form_bar_light_type .compact_dropdown_select:active {
+                    background: color-mix(in srgb, var(--color-text) 13%, var(--color-button)) !important;
+                }
+                #panel_light_properties .lf-light-value-row,
+                #panel_light_properties .lf-light-section-row > .dialog_bar:not(.light_manager_form_variant_group) {
+                    padding: 2px 3px !important;
+                }
+                #panel_light_properties .lf-light-section-row {
+                    margin-top: 7px !important;
+                    padding-top: 3px !important;
+                    border-top: 1px solid var(--lf-light-divider) !important;
+                }
+                #panel_light_properties .lf-light-section-row > .light_manager_form_variant_group {
+                    min-width: 0 !important;
+                    background: transparent !important;
+                    border: 0 !important;
+                }
+                #panel_light_properties .lf-light-section-row .light_manager_form_variant_group .custom_checkbox {
+                    height: auto !important;
+                    min-height: 30px !important;
+                    padding: 2px 6px !important;
+                    border-radius: var(--lf-light-radius);
+                }
+                #panel_light_properties .lf-light-section-row .light_manager_form_variant_group .custom_checkbox > span > span {
+                    font-weight: 600;
+                    white-space: normal !important;
+                    line-height: 1.25;
+                }
+                #panel_light_properties .lf-light-section-row .light_manager_form_variant_group .custom_checkbox:hover {
+                    background: var(--lf-light-hover);
+                }
+                #panel_light_properties .lf-light-section-row .light_manager_form_variant_group .custom_checkbox:active {
+                    background: var(--lf-light-press);
+                }
+                /* A closed folder keeps the same silhouette, only as tall as its header. */
+                #panel_light_properties .lf-light-section-row {
+                    margin-top: 7px !important;
+                    padding: 2px 4px !important;
+                    border: 1px solid var(--color-border) !important;
+                    border-radius: var(--lf-light-radius);
+                    background: color-mix(in srgb, var(--color-back) 52%, var(--color-ui)) !important;
+                }
+                #panel_light_properties .lf-light-section-row:has(> .light_manager_form_variant_group .custom_checkbox[aria-expanded="false"]):hover {
+                    background: var(--lf-light-hover) !important;
+                }
+                #panel_light_properties .lf-light-section-row:has(> .light_manager_form_variant_group .custom_checkbox[aria-expanded="false"]:active) {
+                    background: var(--lf-light-press) !important;
+                }
+                #panel_light_properties .lf-light-section-row > .light_manager_form_variant_group .custom_checkbox[aria-expanded="false"]:is(:hover,:active) {
+                    background: transparent;
+                }
+                /* The visible controls and title all sit on one World Brush-style surface. */
+                #panel_light_properties .lf-light-section-row:has(> .dialog_bar:not(.light_manager_form_variant_group,.form_bar_cast_shadows,.form_bar_key_light_enabled,.light_manager_panel_filter_hidden,[hidden],[style*="display: none"]), > .lf-form-subgroup > .dialog_bar:not(.light_manager_panel_filter_hidden,[hidden],[style*="display: none"])) {
+                    padding-bottom: 5px !important;
+                    background: var(--color-back) !important;
+                }
+                #panel_light_properties .lf-light-shadows-section > .lf-form-subgroup {
+                    display: flex;
+                    flex: 1 1 100%;
+                    flex-direction: column;
+                    min-width: 0;
+                    position: relative;
+                    margin: 5px 3px 0;
+                    padding-top: 3px;
+                    padding-inline-start: 8px;
+                    border-top: 1px solid var(--lf-light-divider);
+                    background: transparent;
+                }
+                #panel_light_properties .lf-form-subgroup:not(:has(> .dialog_bar:not(.light_manager_panel_filter_hidden,[hidden],[style*="display: none"]))) {
+                    display: none;
+                }
+                #panel_light_properties .lf-form-subgroup > .dialog_bar {
+                    width: 100% !important;
+                    min-width: 0 !important;
+                    flex: none !important;
+                    min-height: 30px !important;
+                    padding: 2px 3px !important;
+                    border: 0 !important;
+                    box-sizing: border-box;
+                    background: transparent !important;
+                }
+                #panel_light_properties .lf-light-section-row .light_manager_enum_select_input::before {
+                    display: grid;
+                    place-items: center;
+                    width: 16px;
+                    height: 16px;
+                    inset-inline-end: 6px;
+                    top: 50%;
+                    transform: translateY(-50%);
+                    font-size: 16px;
+                    line-height: 1;
+                }
+                #panel_light_properties :is(.lf-light-key-section,.lf-light-shadows-section) > :is(.form_bar_key_light_enabled,.form_bar_cast_shadows) {
+                    width: 30px !important;
+                    min-width: 30px !important;
+                    padding: 0 !important;
+                }
+                #panel_light_properties :is(.lf-light-section-row,.lf-light-value-row,.lf-light-primary-row) .action_toggle_btn {
+                    border: 1px solid var(--lf-light-divider);
+                    background: var(--lf-light-surface) !important;
+                }
+                #panel_light_properties :is(.lf-light-section-row,.lf-light-value-row,.lf-light-primary-row) .action_toggle_btn[aria-checked="true"] {
+                    border-color: color-mix(in srgb, var(--color-accent) 40%, var(--lf-light-divider));
+                }
+                #panel_light_properties :is(.lf-light-section-row,.lf-light-value-row,.lf-light-primary-row) .action_toggle_btn[aria-checked="true"] > i {
+                    color: var(--color-accent) !important;
+                }
+                #panel_light_properties :is(.lf-light-section-row,.lf-light-value-row,.lf-light-primary-row) .action_toggle_btn:hover {
+                    background: var(--lf-light-hover) !important;
+                }
+                #panel_light_properties :is(.lf-light-section-row,.lf-light-value-row,.lf-light-primary-row) .action_toggle_btn:active {
+                    background: var(--lf-light-press) !important;
+                }
+                #panel_light_properties :is(.lf-light-value-row,.lf-light-section-row) .light_manager_full_track_slider {
+                    row-gap: 0 !important;
+                    min-height: 0 !important;
+                }
+                #panel_light_properties :is(.lf-light-value-row,.lf-light-section-row) .light_manager_full_track_slider > .slider_input_combo {
+                    width: 100% !important;
+                    min-width: 0 !important;
+                }
+                #panel_light_properties :is(.lf-light-value-row,.lf-light-section-row) .light_manager_full_track_slider > .lf-slider-reset {
+                    grid-area: 1 / 3 !important;
+                    justify-self: center;
+                    width: 24px !important;
+                    height: 24px !important;
+                    justify-content: center;
+                }
+                #panel_light_properties.lf-art-key-inspector .lf-light-primary-row,
+                #right_bar.lightflow-right-workspace #panel_light_properties.lf-art-key-inspector .lf-light-primary-row {
+                    grid-template-columns: minmax(0, 1fr) 52px 30px !important;
+                    gap: 6px !important;
+                }
+                #panel_light_properties.lf-art-key-inspector .lf-light-primary-row > .form_bar_light_color {
+                    grid-column: auto !important;
+                }
+                #panel_light_properties .lf-light-primary-row > .form_bar_art_key_heading {
+                    min-width: 0 !important;
+                    padding-inline-start: 2px !important;
+                }
+                #panel_light_properties .lf-light-primary-row > .form_bar_art_key_heading .bar_display_content {
+                    font-weight: 600;
+                }
+                #panel_light_properties.lf-art-key-inspector .lf-light-primary-row > .form_bar_art_enabled {
+                    padding: 0 !important;
+                    min-width: 30px !important;
+                }
+                #panel_light_properties .lf-art-influence-section > .form_bar_art_scope {
+                    width: auto !important;
+                }
+                #panel_light_properties .lf-art-influence-section > .form_bar_art_targets {
+                    min-width: 30px !important;
+                    width: 30px !important;
+                    padding: 0 !important;
+                }
+                #panel_light_properties :is(.lf-art-source-section,.lf-art-influence-section) .lf-dropdown-row {
+                    gap: 6px !important;
+                    padding-left: 3px !important;
+                    padding-right: 3px !important;
+                }
+                #panel_light_properties :is(.lf-art-source-section,.lf-art-influence-section) .lf-dropdown-label {
+                    min-width: 0 !important;
+                    white-space: normal !important;
+                }
+                #panel_light_properties :is(.lf-art-source-section,.lf-art-influence-section) .dialog_form_description {
+                    display: none;
+                }
+                #panel_light_properties .form_bar_light_temperature .lf-slider-track::-webkit-slider-runnable-track {
+                    background: var(--color-grid);
+                }
+                #panel_light_properties .form_bar_shadow_softness_mode:not(.light_manager_panel_filter_hidden) {
+                    display: grid !important;
+                    grid-template-columns: minmax(0, 1fr);
+                    gap: 3px;
+                }
+                #panel_light_properties .form_bar_shadow_camera_quality:not(.light_manager_panel_filter_hidden) {
+                    display: grid !important;
+                    grid-template-columns: minmax(0, 1fr) minmax(112px, 1.35fr) !important;
+                    align-items: center;
+                    gap: 7px;
+                }
+                #panel_light_properties .form_bar_shadow_camera_quality > label {
+                    grid-area: 1 / 1 !important;
+                    margin: 0 !important;
+                }
+                #panel_light_properties .form_bar_shadow_camera_quality > .bb-select {
+                    grid-area: 1 / 2 !important;
+                    margin: 0 !important;
+                }
+                #panel_light_properties .form_bar_shadow_camera_quality .light_manager_control_separator {
+                    display: none;
+                }
+                #panel_light_properties :is(.form_bar_shadow_softness_mode,.form_bar_shadow_camera_quality) > :is(label,.bb-select) {
+                    width: 100% !important;
+                    min-width: 0 !important;
+                    max-width: 100% !important;
+                }
+                #panel_light_properties :is(.form_bar_shadow_softness_mode,.form_bar_shadow_camera_quality) > label > span:first-child {
+                    overflow: visible !important;
+                    white-space: normal !important;
+                }
+                #panel_light_properties .lf-slider-reset:focus-visible,
+                #panel_light_properties .action_toggle_btn:focus-visible,
+                #panel_light_properties .light_manager_form_variant_group .custom_checkbox:focus-visible {
+                    outline: 1px solid var(--color-accent);
+                    outline-offset: -1px;
                 }
                 #panel_light_properties .lf-light-panel {
                     display: flex;
@@ -28512,12 +31973,18 @@ function initializeLightManagerPlugin() {
                     text-align: center;
                 }
                 #panel_light_properties .lf-light-empty .material-icons { font-size: 30px; opacity: .65; }
-                #panel_light_properties::-webkit-scrollbar {
+                #panel_light_properties > .form::-webkit-scrollbar {
                     width: 4px;
                 }
-                #panel_light_properties::-webkit-scrollbar-thumb {
+                #panel_light_properties > .form::-webkit-scrollbar-track {
+                    background: transparent;
+                }
+                #panel_light_properties > .form::-webkit-scrollbar-thumb {
                     background-color: color-mix(in srgb, var(--color-text) 24%, transparent);
                     border-radius: 4px;
+                }
+                #panel_light_properties > .form:hover::-webkit-scrollbar-thumb {
+                    background-color: color-mix(in srgb, var(--color-text) 38%, transparent);
                 }
 
             `);
@@ -28532,8 +31999,31 @@ function initializeLightManagerPlugin() {
                     const newColor = tinycolor(color);
                     applyLightPanelValue('color', [newColor._r, newColor._g, newColor._b], translateLightManager('light_manager.undo.change_color'));
                 };
-                colorpicker.onBefore = () => beginLightEdit(translateLightManager('light_manager.undo.change_color'));
-                colorpicker.onAfter = () => finishLightEdit(translateLightManager('light_manager.undo.change_color'));
+                let transaction = null;
+                colorpicker.handlesCancelledPreview = true;
+                colorpicker.onBefore = () => {
+                    if (syncingLightSettings || activeLightUndoLabel) return;
+                    const snapshots = getSelectedLights().map(light => ({
+                        light, color: light.color.slice(), renderColor: Array.isArray(light.render_color) ? light.render_color.slice() : light.render_color
+                    }));
+                    beginLightEdit(translateLightManager('light_manager.undo.change_color'));
+                    transaction = {snapshots, undo: Undo.current_save};
+                };
+                colorpicker.onAfter = status => {
+                    const editing = transaction;
+                    transaction = null;
+                    if (!editing) return;
+                    if (status && (!status.changed || status.disposing)) {
+                        const restored = editing.snapshots.filter(({light, color}) => !lightValuesEqual(light.color, color));
+                        for (const {light, color, renderColor} of restored) {
+                            light.color = color;
+                            light.render_color = renderColor;
+                        }
+                        if (Undo.current_save === editing.undo) Undo.cancelEdit(false);
+                        activeLightUndoLabel = null;
+                        if (restored.length) window.update_light_element_callback?.({elements: restored.map(({light}) => light), shadows: false, scene: false, gizmos: true, cleanup: false, artKey: restored.some(({light}) => light.type === 'art_key')});
+                    } else if (Undo.current_save === editing.undo) finishLightEdit(translateLightManager('light_manager.undo.change_color'));
+                };
             };
             bindLightPanelColorControl();
             const lightPropertiesPanelListener = lightPropertiesPanel.form.on('change', ({ result: formResult, changed_keys }) => {
@@ -28594,7 +32084,9 @@ function initializeLightManagerPlugin() {
                 if (result.light_intensity !== undefined && !artLightCondition()) {
                     applyLightPanelValue('intensity', result.light_intensity);
                 }
-                if (result.art_glow_texture_mix !== undefined && artLightCondition()) applyLightPanelValue('art_glow_texture_mix', result.art_glow_texture_mix, artLabel('edit'));
+                if (result.art_edge_mode !== undefined && artLightCondition() && (!changedKeys.length || changedKeys.includes('art_edge_mode'))) applyLightPanelValue('art_edge_mode', result.art_edge_mode, artLabel('edit'));
+                if (result.art_glow_width !== undefined && artLightCondition() && (!changedKeys.length || changedKeys.includes('art_glow_width'))) applyLightPanelValue('art_glow_width', result.art_glow_width, artLabel('edit'));
+                    if (result.art_glow_texture_mix !== undefined && artLightCondition()) applyLightPanelValue('art_glow_texture_mix', result.art_glow_texture_mix, artLabel('edit'));
                 if (result.art_glow_color_source !== undefined && artLightCondition()) {
                     applyLightPanelValue('art_glow_color_source', result.art_glow_color_source, artLabel('edit'));
                 }
@@ -28680,15 +32172,21 @@ function initializeLightManagerPlugin() {
                 }
             });
 
+            const lightInspectorAcceptsSelection = () => !!window.Project &&
+                (Modes.render || lightManagerUIApi.workspace.isEditInspector('light_properties'));
             const syncLightSettingsPanel = (light) => {
-                if (!light) return;
-                if (!lightPropertiesPanel) return;
-                if (!lightPropertiesPanel.form.form_data) return;
+                const form=lightPropertiesPanel?.form;
+                if(!light || !form?.form_data || !lightInspectorAcceptsSelection()) return;
+                // Push one coherent inspector snapshot. Some native setters emit change
+                // synchronously, even though this operation must not edit the project.
+                const updateValues=form.updateValues;
                 syncingLightSettings = true;
+                form.updateValues=()=>{};
                 try {
                     const selectedCount = getSelectedLights().length;
+                    lightPropertiesPanel.node.classList.toggle('lf-art-key-inspector', artLightCondition());
                     lightPropertiesPanel.form.form_data.light_properties_label?.setValue?.(selectedCount > 1 ? `${selectedCount} · ${tl('panel.light_properties')}` : light.name);
-                    for (const property of ['art_mode', 'art_radius', 'art_scope', 'art_softness', 'art_glow_color_source', 'art_glow_texture_mix']) lightPropertiesPanel.form.form_data[property]?.setValue(light[property] ?? (property === 'art_glow_color_source' ? 'light' : undefined));
+                    for (const property of ['art_mode', 'art_radius', 'art_scope', 'art_softness', 'art_glow_color_source', 'art_glow_texture_mix', 'art_glow_width', 'art_edge_mode']) lightPropertiesPanel.form.form_data[property]?.setValue(light[property] ?? (property === 'art_glow_color_source' ? 'light' : undefined));
                     lightPropertiesPanel.form.form_data.art_strength?.setValue(light.intensity);
                     lightPropertiesPanel.form.form_data.art_enabled?.setValue(light.key_light_enabled !== false);
                     lightPropertiesPanel.form.form_data.art_influence?.setValue(light.key_light_weight ?? 1);
@@ -28697,7 +32195,9 @@ function initializeLightManagerPlugin() {
                     lightPropertiesPanel.form.form_data.key_light_enabled?.setValue(light.key_light_enabled !== false);
                     lightPropertiesPanel.form.form_data.key_light_weight?.setValue(light.key_light_weight ?? 1);
                     lightPropertiesPanel.form.form_data.light_target_state?.setValue((light.aim_target || [0, 0, 0]).slice());
-                    lightPropertiesPanel.form.form_data.light_color.setValue(LightManagerUtils.colorHex(light.color));
+                    const colorField=form.form_data.light_color, color=LightManagerUtils.colorHex(light.color);
+                    if(colorField && colorField.colorpicker?.value?.toHex8String?.()!==tinycolor(color).toHex8String())
+                        colorField.setValue(color);
 
                     let selectedTemp = light.temperature || 6500;
                     lightPropertiesPanel.form.form_data.light_temperature?.setValue(selectedTemp);
@@ -28723,14 +32223,16 @@ function initializeLightManagerPlugin() {
                     lightPropertiesPanel.form.form_data.shadow_normal_bias_auto?.setValue(light.shadow_normal_bias_auto !== false);
                     lightPropertiesPanel.form.form_data.shadow_normal_bias.setResetValue(LightManagerUtils.defaultShadowNormalBias(light));
                     lightPropertiesPanel.form.form_data.shadow_normal_bias.setValue(light.shadow_normal_bias);
+                    form.updateValues=updateValues;
+                    updateValues.call(form,{cause:'setup'});
                 } finally {
+                    form.updateValues=updateValues;
                     syncingLightSettings = false;
                 }
-                lightPropertiesPanel.form.update();
             };
 
             refreshLightPropertiesPanel = (light = getSelectedLight()) => {
-                if (!lightPropertiesPanel?.form) return;
+                if (!lightPropertiesPanel?.form || !lightInspectorAcceptsSelection()) return;
                 syncingLightSettings = true;
                 try {
                     lightPropertiesPanel.form.form_config = (window.LightManagerUI?.prepareForm || (form => form))(panelForm(light));
@@ -28742,6 +32244,12 @@ function initializeLightManagerPlugin() {
                 }
                 if (light) syncLightSettingsPanel(light);
             };
+
+            deletables.push(Blockbench.on('lightflow_classic_key_preview_changed', () => {
+                if (artLightCondition() && lightPropertiesPanel?.form?.node?.isConnected) {
+                    lightPropertiesPanel.form.updateValues({cause: 'setup'});
+                }
+            }));
 
             const syncLightManagerShadows = (options = {}) => {
                 markLightManagerShadowsDirty(options);
@@ -28924,6 +32432,7 @@ function initializeLightManagerPlugin() {
             });
 
             let lightPanelSelectionListener = Blockbench.on('update_selection', () => {
+                if(!lightInspectorAcceptsSelection()) return;
                 const light = getSelectedLight();
                 if (light && lightPropertiesPanel?.form?.form_data?.light_type) {
                     syncLightSettingsPanel(light);
@@ -29118,3 +32627,4 @@ scheduleLightManagerIconUpgrade(() => {
         console.warn('[Light Manager] Material icon upgrade failed; fallback icons remain active.', error);
     });
 });
+}

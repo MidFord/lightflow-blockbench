@@ -1,0 +1,358 @@
+{
+  "format": "lightflow_visual_shader_graph",
+  "formatVersion": 3,
+  "graph": {
+    "format": "lightflow_visual_shader_graph",
+    "formatVersion": 3,
+    "id": "cd7ca8a8-9783-2c14-8b65-9b0bbe6e7212",
+    "name": "Indigo Ghost (Texel Grid)",
+    "nodes": [
+      {
+        "id": "26d2e466-3059-cbaa-4eda-f2bd5382b945",
+        "type": "project_texture",
+        "title": "",
+        "x": 0,
+        "y": 0,
+        "data": {},
+        "inputValues": {},
+        "width": 170,
+        "collapsed": true
+      },
+      {
+        "id": "ddd967b3-9420-38c2-310f-4e356b79cb18",
+        "type": "uv",
+        "title": "",
+        "x": 0,
+        "y": 66,
+        "data": {},
+        "inputValues": {},
+        "width": 170,
+        "collapsed": true
+      },
+      {
+        "id": "13535910-7388-7af9-6276-65eb2fafdad3",
+        "type": "normalized_face_uv",
+        "title": "",
+        "x": 0,
+        "y": 193,
+        "data": {},
+        "inputValues": {},
+        "width": 176,
+        "collapsed": true
+      },
+      {
+        "id": "8e23c8ac-7a6c-7e7f-eb9b-8169de052b46",
+        "type": "float_parameter",
+        "title": "",
+        "x": 231,
+        "y": 312,
+        "data": {
+          "name": "Fade start",
+          "value": 0.21,
+          "min": 0.06,
+          "max": 0.8,
+          "step": 0.01,
+          "expose": true
+        },
+        "inputValues": {},
+        "width": 174,
+        "collapsed": true
+      },
+      {
+        "id": "09622aff-92a4-b1f6-1aaa-58fccfb7e3d0",
+        "type": "float_parameter",
+        "title": "",
+        "x": 231,
+        "y": 367,
+        "data": {
+          "name": "Interference",
+          "value": 0.43,
+          "min": 0,
+          "max": 1,
+          "step": 0.01,
+          "expose": true
+        },
+        "inputValues": {},
+        "width": 177,
+        "collapsed": true
+      },
+      {
+        "id": "8543549e-9a33-2ef7-63cd-b4d91a625679",
+        "type": "sample_texture",
+        "title": "",
+        "x": 231,
+        "y": 14,
+        "data": {},
+        "inputValues": {},
+        "width": 183,
+        "collapsed": true
+      },
+      {
+        "id": "7a8c09ac-b081-47c2-67cf-8c13f4ff25d2",
+        "type": "color_parameter",
+        "title": "",
+        "x": 231,
+        "y": 67,
+        "data": {
+          "name": "Phosphor blue",
+          "value": [
+            0.14901960784313725,
+            0.3607843137254902,
+            0.6784313725490196
+          ],
+          "hex": "#265cad",
+          "expose": true
+        },
+        "inputValues": {},
+        "width": 178,
+        "collapsed": true
+      },
+      {
+        "id": "72c6e3fb-ff14-5b6f-a1ee-7ae37fadd08e",
+        "type": "custom_expression",
+        "title": "Phosphor & static",
+        "x": 465,
+        "y": 43,
+        "data": {
+          "expression": "ghostSignal(A, B, C)",
+          "outputType": "color"
+        },
+        "inputValues": {},
+        "width": 200,
+        "collapsed": true
+      },
+      {
+        "id": "a6801082-224a-d9de-b1fb-2e2a76e80dec",
+        "type": "custom_expression",
+        "title": "Ordered fade",
+        "x": 465,
+        "y": 188,
+        "data": {
+          "expression": "ghostFade(A, B, C)",
+          "outputType": "float"
+        },
+        "inputValues": {},
+        "width": 200
+      },
+      {
+        "id": "01beea15-387c-ec7d-e65f-663ed8ff22d7",
+        "type": "surface_output",
+        "title": "",
+        "x": 729,
+        "y": 112,
+        "data": {
+          "lightingModel": "pbr",
+          "doubleSided": false,
+          "depthWrite": true
+        },
+        "inputValues": {
+          "alphaClip": 0.5,
+          "roughness": 0.69
+        },
+        "width": 195,
+        "collapsed": true
+      },
+      {
+        "id": "99c2548c-1cab-b9e6-54d5-ed4e7797b6e5",
+        "type": "texture_size",
+        "title": "",
+        "x": 0,
+        "y": 126,
+        "data": {},
+        "inputValues": {},
+        "width": 170,
+        "collapsed": true
+      },
+      {
+        "id": "a1592cd3-5efc-dd93-e65d-5bb89fc11467",
+        "type": "global_expression",
+        "title": "Texel math",
+        "x": 0,
+        "y": 301,
+        "data": {
+          "scope": "fragment",
+          "code": "// Snap to the currently assigned texture, not a viewport or arbitrary model-space grid.\nvec4 ghostSourceTexel(vec2 uv, vec2 dimensions, vec2 faceUv) {\n    vec2 size = max(dimensions, vec2(1.0));\n    vec2 cell = floor(uv * size + 0.00001);\n    vec2 shift = ((cell + 0.5) / size) - uv;\n    vec2 u = dFdx(uv), v = dFdy(uv);\n    float det = u.x * v.y - u.y * v.x;\n    vec2 faceCenter = faceUv;\n    if (abs(det) > 0.0000000001) {\n        vec2 screenDelta = vec2(shift.x * v.y - shift.y * v.x, u.x * shift.y - u.y * shift.x) / det;\n        faceCenter += dFdx(faceUv) * screenDelta.x + dFdy(faceUv) * screenDelta.y;\n    }\n    return vec4(cell, clamp(faceCenter, 0.0, 1.0));\n}\nfloat ghostB2(vec2 cell) {\n    return 2.0 * mod(cell.x + cell.y, 2.0) + cell.x;\n}\nfloat ghostFade(vec4 texel, float start, float interference) {\n    vec2 cell = texel.xy;\n    float row = fract(sin(cell.y * 23.746) * 3187.33) - .5;\n    float shift = interference * .56 * row;\n    float cutoff = 1.0 - clamp((texel.z + shift - start) / max(.985 - start, .01), 0.0, 1.0);\n    float bayer = (4.0 * ghostB2(mod(cell, 2.0)) + ghostB2(mod(floor(cell * .5), 2.0)) + .5) / 16.0;\n    return step(bayer, cutoff);\n}\nvec3 ghostSignal(vec3 source, vec4 texel, vec3 phosphor) {\n    vec2 i = texel.xy;\n    float row = fract(sin(i.y * 19.71) * 2186.23);\n    float segment = fract(sin(floor(i.x * .6) * 19.19 + i.y * 31.77) * 3286.44);\n    float noise = (.67 * smoothstep(.33, .83, row) + .33 * smoothstep(.54, .89, segment)) * .87;\n    vec3 base = phosphor * (0.08 + 1.21 * dot(source, vec3(.299, .587, .114)));\n    return clamp(base + vec3(.13, .25, .39) * (noise - .12), 0., 1.);\n}"
+        },
+        "inputValues": {},
+        "width": 170,
+        "collapsed": true
+      },
+      {
+        "id": "804adfc7-acc8-3544-1afd-595af5d60b84",
+        "type": "custom_expression",
+        "title": "Source texel",
+        "x": 231,
+        "y": 126,
+        "data": {
+          "expression": "ghostSourceTexel(A, B, C)",
+          "outputType": "vec4"
+        },
+        "inputValues": {},
+        "width": 174
+      }
+    ],
+    "edges": [
+      {
+        "id": "8b130dbd-62e2-cf3c-701d-fad42119db57",
+        "from": {
+          "node": "26d2e466-3059-cbaa-4eda-f2bd5382b945",
+          "port": "texture"
+        },
+        "to": {
+          "node": "8543549e-9a33-2ef7-63cd-b4d91a625679",
+          "port": "texture"
+        }
+      },
+      {
+        "id": "30f09a1a-d1de-1467-0e6a-a959342fcc81",
+        "from": {
+          "node": "ddd967b3-9420-38c2-310f-4e356b79cb18",
+          "port": "uv"
+        },
+        "to": {
+          "node": "8543549e-9a33-2ef7-63cd-b4d91a625679",
+          "port": "uv"
+        }
+      },
+      {
+        "id": "848af48b-5e5c-3d93-3821-28daf6e88496",
+        "from": {
+          "node": "8543549e-9a33-2ef7-63cd-b4d91a625679",
+          "port": "rgb"
+        },
+        "to": {
+          "node": "72c6e3fb-ff14-5b6f-a1ee-7ae37fadd08e",
+          "port": "a"
+        }
+      },
+      {
+        "id": "45f7cbca-14b2-378b-7ea8-3d0c5238b8a8",
+        "from": {
+          "node": "804adfc7-acc8-3544-1afd-595af5d60b84",
+          "port": "out"
+        },
+        "to": {
+          "node": "72c6e3fb-ff14-5b6f-a1ee-7ae37fadd08e",
+          "port": "b"
+        }
+      },
+      {
+        "id": "9d99943d-d88c-f01f-9dc7-174e07c8909e",
+        "from": {
+          "node": "7a8c09ac-b081-47c2-67cf-8c13f4ff25d2",
+          "port": "value"
+        },
+        "to": {
+          "node": "72c6e3fb-ff14-5b6f-a1ee-7ae37fadd08e",
+          "port": "c"
+        }
+      },
+      {
+        "id": "9e5c8d16-a452-67a5-b0a7-1ef58595515b",
+        "from": {
+          "node": "804adfc7-acc8-3544-1afd-595af5d60b84",
+          "port": "out"
+        },
+        "to": {
+          "node": "a6801082-224a-d9de-b1fb-2e2a76e80dec",
+          "port": "a"
+        }
+      },
+      {
+        "id": "65b0e97d-172f-6156-f737-f79d57af043d",
+        "from": {
+          "node": "8e23c8ac-7a6c-7e7f-eb9b-8169de052b46",
+          "port": "value"
+        },
+        "to": {
+          "node": "a6801082-224a-d9de-b1fb-2e2a76e80dec",
+          "port": "b"
+        }
+      },
+      {
+        "id": "727511a7-0141-e0f5-ecd4-0cc8c605d1e7",
+        "from": {
+          "node": "09622aff-92a4-b1f6-1aaa-58fccfb7e3d0",
+          "port": "value"
+        },
+        "to": {
+          "node": "a6801082-224a-d9de-b1fb-2e2a76e80dec",
+          "port": "c"
+        }
+      },
+      {
+        "id": "e5257f4e-5eab-2337-2ddf-874d061997c2",
+        "from": {
+          "node": "72c6e3fb-ff14-5b6f-a1ee-7ae37fadd08e",
+          "port": "out"
+        },
+        "to": {
+          "node": "01beea15-387c-ec7d-e65f-663ed8ff22d7",
+          "port": "baseColor"
+        }
+      },
+      {
+        "id": "deb80bce-0a18-9028-050b-b048303202fb",
+        "from": {
+          "node": "a6801082-224a-d9de-b1fb-2e2a76e80dec",
+          "port": "out"
+        },
+        "to": {
+          "node": "01beea15-387c-ec7d-e65f-663ed8ff22d7",
+          "port": "alpha"
+        }
+      },
+      {
+        "id": "5a58b7bd-68cd-7bb5-c58e-d68b9ce3bd4f",
+        "from": {
+          "node": "ddd967b3-9420-38c2-310f-4e356b79cb18",
+          "port": "uv"
+        },
+        "to": {
+          "node": "804adfc7-acc8-3544-1afd-595af5d60b84",
+          "port": "a"
+        }
+      },
+      {
+        "id": "974319ec-5549-8eee-a6cf-51ebbc4f73d3",
+        "from": {
+          "node": "99c2548c-1cab-b9e6-54d5-ed4e7797b6e5",
+          "port": "size"
+        },
+        "to": {
+          "node": "804adfc7-acc8-3544-1afd-595af5d60b84",
+          "port": "b"
+        }
+      },
+      {
+        "id": "e2c3cd51-9710-0e80-7895-a2b510e7aed0",
+        "from": {
+          "node": "13535910-7388-7af9-6276-65eb2fafdad3",
+          "port": "uv"
+        },
+        "to": {
+          "node": "804adfc7-acc8-3544-1afd-595af5d60b84",
+          "port": "c"
+        }
+      }
+    ],
+    "settings": {
+      "materialId": "vsg_material_cd7ca8a8_9783_2c14_8b65_9b0bbe6e7212",
+      "livePreview": true,
+      "alphaMode": "cutout",
+      "graphKind": "material",
+      "snapToGrid": false,
+      "spaceNodes": false,
+      "gridSize": 20
+    },
+    "groups": [],
+    "viewport": {
+      "x": 91.81761786600498,
+      "y": 28,
+      "zoom": 0.7766749379652605
+    },
+    "createdAt": 1797885087650,
+    "updatedAt": 1797885087651,
+    "revision": 1
+  }
+}

@@ -1,55 +1,20 @@
-# One slider for both halves of a gate
+# <img src="../assets/readme/0.2.0/brand/icons/scene-links.png" width="26" alt=""> Designer: build controls for your model
 
-[Manual](README.md) · [Use a linked model](SCENE_LINKS.md) · [More things to build](LINK_RECIPES.md)
+[Manual](README.md) · [Scene Links](SCENE_LINKS.md) · [Prop recipes](LINK_RECIPES.md)
 
-**Blockbench Desktop · Scene Links and Light Manager · Reframed**
+In Designer, I choose what someone can change without editing the model: the helmet texture, the item in a hand or the tilt of a lantern. Open the source model in Blockbench Desktop with **Scene Links** and **Light Manager** installed.
 
-Make a gate, save it once, and use it twice. The first gate will stand half open. The other will be wide open. You'll be able to change either one without hunting through its hinges in the Outliner.
-
-Work in the **source** project first. A **control** is the slider an artist will see. A **binding** tells a particular part what to do with that slider. **Preview** lets you try the result without changing what a new copy starts with.
-
-## Build a hinge you can test
-
-1. In a **Free Model**, put two thin panels side by side standing upright. Give them a texture. Group each separately. Name the groups **Left leaf** and **Right leaf**. Both groups should start at zero rotation.
-2. Put the pivot of Left leaf against its outside left edge and the pivot of Right leaf against its outside right edge. Leave both groups at the same depth. A post on either end makes the rotation easier to see.
-3. Rotate Left leaf by 30° around Y. If it spins through the middle instead of opening against the post, fix the **group pivot**. Return it to zero. Check Right leaf the same way.
-4. Save as `Gate.bbmodel`. Keep the two groups separate. Open **More modes → Designer** beside **Render**.
-
-## Create the slider
-
-In **Controls**, click **New control** (+). The dialog is called **New property**.
-
-| Field | Enter |
+| In the source | What you do there |
 | --- | --- |
-| Label | Gate angle |
-| v. | Leave blank if it suggests `gate_angle` |
-| Control | Slider |
-| Min / Max / Step | 0 / 90 / 1 |
-| Default | 0 |
-| Snap points | `0 = Closed; 45 = Half; 90 = Open` |
-| Hint | Opens both leaves. |
+| **Controls** | Name the choices and set their defaults. |
+| **Bindings** | Choose what moves or changes for each control. |
+| **Preview** | Try the controls on the source before linking it. |
 
-Confirm. You have a slider, but nothing should move yet.
+Once it's in the shot, [**This copy**](SCENE_LINKS.md#this-copy) changes only the selected actor. If the costume needs two choices, give it a dropdown rather than a slider.
 
-The label is what people read. The ID is what the bindings use. Leaving the ID blank accepts the suggestion. Two labels called **Gate angle** can become `gate_angle` and `gate_angle_2`. Check the actual ID before typing an expression. Don't put the `v.` prefix into the ID box. Renaming the label later keeps the original ID.
+## Bind the lantern, not the hand
 
-## Connect the two leaves
-
-1. Switch to **Bindings**. Drag **Left leaf** from the Outliner to **Drag an object from the Outliner**. Or click **Add binding**, choose the group in **Object**, and check the name.
-2. For **What changes**, choose **Rotation Y**. For **Driven by**, choose **Gate angle**. Click **Connect**.
-3. Add a binding to **Right leaf**. Choose **Rotation Y** again. In **Driven by**, choose **Expression…** and enter `-v.gate_angle`. Click **Connect**.
-4. Open **Preview**. Move the slider to **45** and look down from above. Both inside edges should swing to the same side of the fence. If one goes forward and one goes back, check the minus sign. If a post moves, check the selected group.
-5. Try 0°, 45° and 90°. **Alt + drag** snaps to a marked point; **Alt + arrow** jumps between points when the slider has focus. Choose **Restore defaults**. Return to **Controls**, make sure the default is still zero, and save the source.
-
-That minus sign is the only expression this gate needs. A second slider would let the leaves drift out of step.
-
-## Put two gates in a shot
-
-Save a separate project as `Courtyard.bbmodel`. Use **Edit → Create in scene → Link a scene…** twice and choose `Gate.bbmodel` both times. Name the links **West gate** and **East gate**. Move the second root clear of the first.
-
-Select **West gate** in the Outliner. In **Links → This copy**, set **Gate angle** to 45°. Set East gate to 90°. Right-click the West slider and choose **Reset to default**. Only West should close. Set it to 45° again, save, reopen and check both. The separate source should still start closed.
-
-If the gate has no slider, check that you saved **Controls** in the source, not just the receiving scene. An older link may need [Update from source](SCENE_LINKS.md#update-or-pin).
+[Follow the Lantern Keeper walkthrough from the first control](SCENE_LINKS.md#prepare-a-player-link-step-by-step), or [jump straight to the binding](SCENE_LINKS.md#4-bind-the-slider-to-the-lantern-group). That walkthrough is where you'll see the source rig and both linked keepers. If you're setting up character equipment instead, start with the wardrobe below.
 
 ## Organize a longer panel
 
@@ -73,6 +38,10 @@ Use a helmet group in a source rig and two textures that fit the **same UV layou
 5. In Preview switch Iron → Diamond → Iron. Check the helmet from both sides. If the chestplate changes too, bind the helmet's own group instead of their common parent. Repeat on the other armor pieces only if you want them to follow.
 
 **Want a bare head too?** Add `None` as a third option and bind helmet **Visibility** to `v.armor != 'None'`. Give every visible choice a valid texture. If the artist should choose any image rather than a fixed list, use a **Texture** control connected directly to **Texture** instead.
+
+![The Player Field Kit in Designer Preview with hand-item and armor controls visible.](../assets/readme/0.2.0/release-media/demos/designer-field-kit-wardrobe.webp)
+
+*The Player Field Kit in Preview. Try your equipment switches here before linking the rig into a shot.*
 
 ## Pose a whole rig
 

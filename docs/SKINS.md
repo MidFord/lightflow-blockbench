@@ -1,6 +1,10 @@
-# Give the same player two costumes
+# <img src="../assets/readme/0.2.0/brand/icons/skin-workshop.png" width="26" alt=""> Give the same player two costumes
 
-[Manual](README.md) · Skin Workshop requires Blockbench 5.2 and Light Manager
+[Manual](README.md) · [Pose a player in Scene Links](SCENE_LINKS.md#pose-a-player)
+
+**Skin Workshop** is the optional tool for converting and saving Wide or Slim textures. It needs Blockbench 5.2+ and **Light Manager**. The **Skin Pose Library** is separate and belongs to Light Manager.
+
+## Check a skin at both widths
 
 1. Create a **Minecraft Skin** project with a Wide player. Paint a stripe down the outside of one sleeve and save the texture as a 64 × 64 PNG. Use a copy. That stripe makes a useful seam test.
 2. Use **Skin Workshop** beside **Create Texture** on the **Textures** toolbar. Choose **Skin source → Local PNG → Choose PNG…**. Set **Source arms** to **Wide · 4 px** and **Output** to **Both**. Click **Generate**.
@@ -9,9 +13,19 @@
 
 On Desktop, **Player → Java username** looks up the player's active Java skin online. Use a local PNG on Web or if lookup fails. Check permission before sharing another player's artwork.
 
+![Skin Workshop loads MidFord327 from Minecraft Java and shows the Wide and Slim skin previews.](../assets/readme/0.2.0/release-media/demos/skin-workshop-player-midford327.webp)
+
+*Choose Both to check the sleeves at both widths before replacing a texture on your rig.*
+
 ## Keep a pose with the player
 
-Light Manager adds the pose library in Skin projects. Lift one arm, save the pose from the pose controls and give it a name. Open **Manage poses and groups…**, group the poses and switch between them to check the wrist. Save as `.bbmodel` and reopen. Export selected poses as JSON to reuse them with **Import skin poses from JSON…**. The PNG contains pixels only.
+In a Skin project, lift one arm, save the pose from the pose controls and give it a name. Open **Manage poses and groups…**, group the poses and switch between them to check the wrist. Save the project and reopen it.
+
+| File | Use it to carry |
+| --- | --- |
+| **PNG** | The painted skin. It doesn't carry the pose. |
+| **.bbmodel** | The player project with its pose library. |
+| **Pose JSON** | Just the selected poses. Bring them into another project with **Import skin poses from JSON…**. |
 
 ## Direct two characters
 

@@ -10,6 +10,7 @@ function shaderArchitectInlineText(key) { return typeof tl === 'function' ? tl(k
 (function () {
 
     'use strict';
+    if (globalThis.LightflowLifecycle?.reuseStartupFile?.('shader_architect')) return;
 
     /*
      * Material Studio edits MaterialManager definitions. ShaderEngine resolves
@@ -415,12 +416,19 @@ function shaderArchitectInlineText(key) { return typeof tl === 'function' ? tl(k
     }
 
     // Three r129 emits ALPHATEST into ShaderMaterial's program prefix even
-    // when the assembled shader never consumes it. Only normalize our known
-    // Lightflow compiler, and fail closed on unknown chunks or native hooks.
+    // when the assembled shader never consumes it. Owned coverage keeps the
+    // real cutoff uniform; native hooks and uncertain chunks keep their keys.
     function canNormalizeLightflowNativeAlphaTest(program, vertex, fragment, sourceMaterial, terrain, layered, glsl3, chunks = THREE.ShaderChunk) {
-        if (!glsl3 || terrain || layered || program?.family !== 'lightflow-surface-v6' ||
+        const family = program?.family;
+        const r129 = String(THREE.REVISION) === '129';
+        const pbr = family === 'pbr-surface-v7' && r129;
+        if (!glsl3 || layered || (!pbr && family !== 'lightflow-surface-v6') ||
             typeof fragment !== 'string' || typeof vertex !== 'string') return false;
-        if (sourceMaterial?.is_sa_cloned) {
+        const registeredTerrain = (r129 && typeof window !== 'undefined'
+            ? window.LightflowSceneLinks?.canShareTerrainCoverageProgram?.(sourceMaterial) : null) ?? null;
+        if (registeredTerrain === false || (terrain && registeredTerrain !== true) ||
+            ((pbr || terrain || registeredTerrain === true) && sourceMaterial?.alphaToCoverage)) return false;
+        if (sourceMaterial?.is_sa_cloned && registeredTerrain !== true) {
             const native = THREE.Material.prototype;
             const manager = typeof window !== 'undefined' ? window.LightManagerCameraShadows : null;
             const camera = manager?.materials?.get(sourceMaterial);
@@ -441,11 +449,12 @@ function shaderArchitectInlineText(key) { return typeof tl === 'function' ? tl(k
         // a third-party chunk replacement cannot silently change eligibility.
         const cache = canNormalizeLightflowNativeAlphaTest.sourceCache ||= new Map();
         const cached = cache.get(fragment);
-        if (cached?.vertex === vertex && cached.chunks === chunks &&
+        if (cached?.vertex === vertex && cached.chunks === chunks && cached.family === family &&
             [...cached.dependencies].every(([name, code]) => chunks?.[name] === code)) return cached.eligible;
         const dependencies = new Map();
+        const alphaDirectives = pbr ? /\b(?:ALPHATEST|SA_TEXTURE_ALPHA_OPAQUE)\b/ : /\bALPHATEST\b/;
         const hasNativeAlpha = code => {
-            if (typeof code !== 'string' || /\bALPHATEST\b/.test(code)) return true;
+            if (typeof code !== 'string' || alphaDirectives.test(code)) return true;
             for (const match of code.matchAll(/#include\s+<([\w./]+)>/g)) {
                 const name = match[1];
                 if (dependencies.has(name)) continue;
@@ -455,10 +464,18 @@ function shaderArchitectInlineText(key) { return typeof tl === 'function' ? tl(k
             }
             return false;
         };
-        const eligible = fragment.includes('// SA_LIGHTFLOW_RUNTIME_ALPHA') &&
-            /\btexel\.a\s*<=?\s*SA_ALPHA_CUTOFF\b/.test(fragment) &&
-            !hasNativeAlpha(vertex) && !hasNativeAlpha(fragment);
-        cache.set(fragment, {vertex, chunks, dependencies, eligible});
+        // Stock PBR includes the opaque macro but does not consume it, unlike
+        // Rendercraft. Blended MRT metadata still gets its own program.
+        const withoutUnusedOpaqueDefine = pbr
+            ? fragment.replace(/^#define SA_TEXTURE_ALPHA_OPAQUE [01]$/m, '')
+            : fragment;
+        const alphaContract = pbr
+            ? withoutUnusedOpaqueDefine !== fragment && fragment.includes('// SA_PBR_SURFACE_EXPORT') &&
+                /^#define SA_TEXTURE_ALPHA_TRANSLUCENT 0$/m.test(fragment)
+            : fragment.includes('// SA_LIGHTFLOW_RUNTIME_ALPHA');
+        const eligible = alphaContract && /\btexel\.a\s*<=?\s*SA_ALPHA_CUTOFF\b/.test(fragment) &&
+            !hasNativeAlpha(vertex) && !hasNativeAlpha(withoutUnusedOpaqueDefine);
+        cache.set(fragment, {vertex, chunks, family, dependencies, eligible});
         if (cache.size > 48) cache.delete(cache.keys().next().value);
         return eligible;
     }
@@ -1066,6 +1083,8 @@ function shaderArchitectInlineText(key) { return typeof tl === 'function' ? tl(k
         'shader_architect.native_textured_preview.off': 'Restore Lightflow Classic in Textured',
         'shader_architect.native_textured_preview.desc': 'Switch this project’s Textured viewport between native Blockbench materials and Lightflow Classic without changing its saved materials.',
         'shader_architect.key_preview': 'Preview Key Lights and Glow Rim',
+        'shader_architect.fast_start': 'Faster Rendercraft startup',
+        'shader_architect.fast_start.desc': 'Use the shared Rendercraft shader to show the first frame sooner. Restart Blockbench to apply.',
         'shader_architect.key_preview.desc': 'Show where key lights reach and sketch their lit edges in Textured or Classic.',
         'panel.global_renderer_properties': 'WORLD',
         'panel.material_properties': 'OVERRIDES',
@@ -1257,12 +1276,165 @@ function shaderArchitectInlineText(key) { return typeof tl === 'function' ? tl(k
         "action.sa_global_mode": "World Render Mode",
         "shader_architect.menu.material_studio": "Material Studio",
         "shader_architect.menu.material_studio.desc": "Create, edit, import, and export materials.",
+        "shader_architect.workspace.legacy": "Material Studio (Classic Dialog)",
+        "shader_architect.workspace.appearance": "Appearance",
+        "shader_architect.workspace.appearance_search": "Search exposed controls",
+        "shader_architect.workspace.appearance_empty": "No exposed controls match.",
+        "shader_architect.workspace.format_glsl": "Format GLSL",
+        "shader_architect.workspace.format_skipped": "Formatting skipped to preserve shader syntax.",
+        "shader_architect.workspace.try_project": "Test in project",
+        "shader_architect.workspace.try_saved_project": "Test saved version in project",
+        "shader_architect.workspace.restore_world": "Restore world material",
+        "shader_architect.workspace.try_project_hint": "Uses the saved shader as the world render material. Element assignments stay unchanged.",
+        "shader_architect.workspace.shader_options": "Shader options",
+        "shader_architect.workspace.receives_shadows": "Receive shadows",
+        "shader_architect.workspace.screen_access": "Screen access",
+        "shader_architect.workspace.screen_reflections": "Screen reflections (SSR)",
+        "shader_architect.workspace.screen_auto": "Automatic",
+        "shader_architect.workspace.screen_none": "Off",
+        "shader_architect.workspace.screen_color": "Color only",
+        "shader_architect.workspace.screen_color_depth": "Color and depth",
+        "shader_architect.workspace.shader_options_hint": "Saved with the material. Test lights and shadows are separate.",
+        "shader_architect.workspace.screen_access_hint": "The sample reads its own background; the project reads its own scene.",
+        "shader_architect.workspace.preview_screen_sample": "Sample scene buffers",
+        "shader_architect.workspace.preview_screen_no_depth": "Sample depth unavailable",
+        "shader_architect.workspace.preview_screen_unavailable": "Sample capture unavailable",
+        "shader_architect.workspace.preview_screen_off": "Screen access is off",
+        "shader_architect.workspace.preview_screen_help": "The sample reads its own backdrop. To test your scene, apply the shader to one surface and leave other objects behind it.",
+        "shader_architect.workspace.screen_reflections_hint": "Requires a shader that implements SSR. The sample does not run the project SSR pass.",
+        "shader_architect.workspace.uniform_array": "Array",
+        "shader_architect.workspace.uniform_matrix": "Matrix",
+        "shader_architect.workspace.uniform_array_add": "Add item",
+        "shader_architect.workspace.uniform_array_remove": "Remove item",
+        "shader_architect.workspace.uniform_page_prev": "Previous page",
+        "shader_architect.workspace.uniform_page_next": "Next page",
+        "shader_architect.workspace.uniform_array_empty": "Empty array",
+        "shader_architect.workspace.uniform_range": "Range",
+        "shader_architect.workspace.uniform_options": "Options",
+        "shader_architect.workspace.uniform_step": "Step",
+        "shader_architect.workspace.uniform_description": "Description",
+        "shader_architect.workspace.uniform_translations": "Translations",
+        "shader_architect.workspace.uniform_expose": "Visible in panels",
+        "shader_architect.workspace.uniforms": "Uniforms",
+        "shader_architect.workspace.uniform_search": "Search uniforms",
+        "shader_architect.workspace.uniform_native": "Native uniforms",
+        "shader_architect.workspace.uniform_empty": "No uniforms match.",
+        "shader_architect.workspace.uniform_add": "Add uniform",
+        "shader_architect.workspace.uniform_name": "Uniform name",
+        "shader_architect.workspace.uniform_settings": "Uniform settings",
+        "shader_architect.workspace.uniform_runtime": "Shader-provided",
+        "shader_architect.workspace.uniform_invalid_name": "Name already used or not valid GLSL.",
+        "shader_architect.workspace.uniform_invalid_value": "Invalid value or range.",
+        "shader_architect.workspace.uniform_declaration": "Find declaration",
+        "shader_architect.workspace.uniform_no_declaration": "No declaration found in Vertex or Fragment.",
+        "shader_architect.workspace.uniform_undo": "Undo material edit",
+        "shader_architect.workspace.uniform_redo": "Redo material edit",
+        "shader_architect.workspace.uniform_source_help": "Keep the GLSL declaration in sync when renaming, changing type, or removing a uniform.",
+        "shader_architect.workspace.uniform_options_help": "Options: value = label, one per line.",
+        "shader_architect.workspace.mode": "Material",
+        "shader_architect.workspace.materials": "Materials",
+        "shader_architect.workspace.find": "Find in shader",
+        "shader_architect.workspace.problems": "Problems",
+        "shader_architect.workspace.undo": "Undo",
+        "shader_architect.workspace.redo": "Redo",
+        "shader_architect.workspace.cut": "Cut",
+        "shader_architect.workspace.copy_text": "Copy",
+        "shader_architect.workspace.paste": "Paste",
+        "shader_architect.workspace.select_all": "Select all",
+        "shader_architect.workspace.find_selection": "Find selection",
+        "shader_architect.workspace.clipboard_unavailable": "Clipboard unavailable",
+        "shader_architect.workspace.error": "Error",
+        "shader_architect.workspace.warning": "Warning",
+        "shader_architect.workspace.errors": "Errors",
+        "shader_architect.workspace.warnings": "Warnings",
+        "shader_architect.workspace.compiler": "Compiler",
+        "shader_architect.workspace.no_problems": "No problems",
+        "shader_architect.workspace.go_to_issue": "Go to line",
+        "shader_architect.workspace.replace": "Replace",
+        "shader_architect.workspace.replace_one": "Replace current",
+        "shader_architect.workspace.replace_all": "Replace all",
+        "shader_architect.workspace.replace_toggle": "Toggle replace",
+        "shader_architect.workspace.match_case": "Match case",
+        "shader_architect.workspace.whole_word": "Whole word",
+        "shader_architect.workspace.next": "Next match",
+        "shader_architect.workspace.previous": "Previous match",
+        "shader_architect.workspace.no_matches": "No matches",
+        "shader_architect.workspace.close_find": "Close search",
+        "shader_architect.workspace.more_code": "More room for code",
+        "shader_architect.workspace.expand_editor": "Enlarge",
+        "shader_architect.workspace.restore_editor": "Restore",
+        "shader_architect.workspace.balance": "Restore split",
+        "shader_architect.workspace.shape": "Preview shape",
+        "shader_architect.workspace.test_rig": "Preview lighting",
+        "shader_architect.workspace.test_lights": "Test lights",
+        "shader_architect.workspace.test_art_key": "Art Key",
+        "shader_architect.workspace.test_shadows": "Shadows",
+        "shader_architect.workspace.choose_material": "Choose material",
+        "shader_architect.workspace.choose_copy_icon": "Choose icon for a copy",
+        "shader_architect.workspace.read_only": "Read-only",
+        "shader_architect.workspace.graph": "Visual Shader Graph",
+        "shader_architect.workspace.scene": "Project viewport",
+        "shader_architect.workspace.sample": "Material preview",
+        "shader_architect.workspace.search": "Search materials…",
+        "shader_architect.workspace.new": "New material",
+        "shader_architect.workspace.empty": "No matching materials",
+        "shader_architect.workspace.authored": "Custom",
+        "shader_architect.workspace.built_in": "Built-in",
+        "shader_architect.workspace.code": "Shader code",
+        "shader_architect.workspace.material_name": "Material name",
+        "shader_architect.workspace.copy_suffix": "Copy",
+        "shader_architect.workspace.copy": "Create copy",
+        "shader_architect.workspace.save": "Save",
+        "shader_architect.workspace.uniform_value": "Value",
+        "shader_architect.workspace.export": "Export .samat",
+        "shader_architect.workspace.delete": "Delete material",
+        "shader_architect.workspace.discard": "Discard draft",
+        "shader_architect.workspace.confirm_delete": "Delete this material? Assignments and overrides will stop using it.",
+        "shader_architect.workspace.manage_graph_materials": "Manage Saved Graph Materials",
+        "shader_architect.workspace.confirm_discard": "Discard this unsaved draft?",
+        "shader_architect.workspace.unsaved": "Unsaved draft",
+        "shader_architect.workspace.untitled": "Untitled material",
+        "shader_architect.workspace.preview": "Material preview",
+        "shader_architect.workspace.cube": "Cube",
+        "shader_architect.workspace.sphere": "Sphere",
+        "shader_architect.workspace.plane": "Plane",
+        "shader_architect.workspace.reset": "Reset orbit",
+        "shader_architect.workspace.live": "Live",
+        "shader_architect.workspace.compile": "Compile",
+        "shader_architect.workspace.compiled": "Preview up to date",
+        "shader_architect.workspace.pending": "Code changed",
+        "shader_architect.workspace.no_preview": "Preview unavailable",
+        "shader_architect.workspace.last_valid": "Showing the last valid preview",
+        "shader_architect.workspace.isolated": "Isolated preview. The scene is unchanged.",
+        "shader_architect.workspace.saved": "Material saved",
+        "shader_architect.workspace.conflict": "The library changed elsewhere. Create a copy to save this draft.",
+        "shader_architect.menu.search_materials": "Search materials…",
         "shader_architect.menu.performance": "Render Performance",
         "shader_architect.menu.performance.desc": "Inspect draw calls, batches, GPU resources, and costly effects.",
         "shader_architect.performance.title": "Render Performance",
         "shader_architect.performance.refresh": "Refresh",
         "shader_architect.performance.live_note": "One complete Lightflow frame. CPU measures JavaScript submission; GPU uses asynchronous timer queries when supported. Refresh again if GPU time is pending.",
         "shader_architect.performance.snapshot_help": "About this snapshot",
+        "shader_architect.performance.overview": "Overview",
+        "shader_architect.performance.tab_frame": "Frame",
+        "shader_architect.performance.resources": "GPU resources and overrides",
+        "shader_architect.performance.batching": "Batching and instancing",
+        "shader_architect.performance.evidence": "Measurement evidence",
+        "shader_architect.performance.actual_calls": "Draw calls",
+        "shader_architect.performance.frame_detail": "Frame details",
+        "shader_architect.performance.frame_caption": "Passes are listed in render order. CPU is submission time; GPU is measured separately.",
+        "shader_architect.performance.no_frame": "No profiled frame yet. Render a Lightflow preview, then refresh.",
+        "shader_architect.performance.gpu_disjoint": "The GPU timer was interrupted. Refresh after another frame.",
+        "shader_architect.performance.gpu_pending": "GPU timing is pending. Refresh after another frame.",
+        "shader_architect.performance.gpu_unavailable": "GPU timing is unavailable for this frame; CPU submission is still measured.",
+        "shader_architect.performance.no_passes": "No measured passes in this snapshot. Refresh after rendering a Lightflow frame.",
+        "shader_architect.performance.no_materials": "No material groups in this snapshot.",
+        "shader_architect.performance.no_effects": "No costly effects reported in this snapshot.",
+        "shader_architect.performance.budget_label": "Editing budget",
+        "shader_architect.performance.preset_adaptive": "Adaptive",
+        "shader_architect.performance.preset_full": "Full",
+        "shader_architect.performance.preset_balanced": "Balanced",
+        "shader_architect.performance.preset_light": "Light",
         "shader_architect.performance.scene": "Scene",
         "shader_architect.performance.elements": "Elements",
         "shader_architect.performance.visible_elements": "Visible elements",
@@ -1358,6 +1530,10 @@ function shaderArchitectInlineText(key) { return typeof tl === 'function' ? tl(k
         "shader_architect.performance.reason.nested": "inside an animated/group transform",
         "shader_architect.performance.reason.selected": "selected for editing",
         "shader_architect.performance.reason.hidden": "hidden",
+        "shader_architect.performance.reason.dynamic_billboard": "camera-facing billboard",
+        "shader_architect.performance.reason.designer_preview": "Designer preview object",
+        "shader_architect.performance.reason.prebatched_chunk": "terrain chunk already batched",
+        "shader_architect.performance.reason.art_key_per_object": "per-object Art Key lighting",
         "shader_architect.performance.reason.mesh": "unsupported mesh or geometry",
         "shader_architect.performance.reason.face_materials": "multiple face materials",
         "shader_architect.performance.reason.unpooled": "unique GPU material",
@@ -1563,7 +1739,7 @@ function shaderArchitectInlineText(key) { return typeof tl === 'function' ? tl(k
         "shader_architect.enum.toon_outline_extrusion": "Geometry Extrusion",
         "shader_architect.enum.toon_outline_textured_extrusion": "Textured Extrusion",
         "shader_architect.uniform.TOON_OUTLINE_ENABLED.desc": "Draw an exterior outline around the visible silhouette.",
-        "shader_architect.uniform.TOON_OUTLINE_COLOR": "Ink Color",
+        "shader_architect.uniform.TOON_OUTLINE_COLOR": "Ink",
         "shader_architect.uniform.TOON_OUTLINE_KEY_LIGHTS": "Use Key Light Color",
         "shader_architect.uniform.TOON_OUTLINE_KEY_LIGHTS.desc": "Tint the outline with nearby Key Lights and scoped Art Keys. The surface lighting stays independent.",
         "shader_architect.uniform.TOON_OUTLINE_WIDTH": "Thickness (px)",
@@ -1894,6 +2070,8 @@ function shaderArchitectInlineText(key) { return typeof tl === 'function' ? tl(k
         "shader_architect.viewport_gamma.title": "Viewport Gamma",
         "shader_architect.viewport_gamma.label": "Gamma",
         "shader_architect.viewport_gamma.desc": "Adjust this monitor’s preview. Above 1 brightens midtones; below 1 darkens them. Exports use the scene’s colors.",
+        "shader_architect.viewport_gamma.calibrate": "Calibrate viewport gamma",
+        "shader_architect.viewport_gamma.calibrate.desc": "Use the black, gray and white charts to check gamma on this monitor.",
         "shader_architect.viewport_gamma.black": "Black",
         "shader_architect.viewport_gamma.black.desc": "The dark stripes should be just visible against black.",
         "shader_architect.viewport_gamma.gray": "Gray",
@@ -2175,10 +2353,12 @@ function shaderArchitectInlineText(key) { return typeof tl === 'function' ? tl(k
         'action.view_mode.lightflow': 'Lightflow',
         'shader_architect.message.preview_materials': 'Para ver tus materiales, elige la vista Lightflow.',
         'shader_architect.message.preview_edit_performance': '¿Rendercraft va lento? Prueba la vista Textured para editar.',
-        'shader_architect.native_textured_preview.on': 'Usar materiales de Blockbench en Textured',
-        'shader_architect.native_textured_preview.off': 'Restaurar Lightflow Classic en Textured',
+        'shader_architect.native_textured_preview.on': 'Usar materiales de Blockbench en vista texturizada',
+        'shader_architect.native_textured_preview.off': 'Restaurar Lightflow Classic en vista texturizada',
         'shader_architect.native_textured_preview.desc': 'Alterna la vista Textured de este proyecto entre los materiales nativos y Lightflow Classic sin cambiar los materiales guardados.',
         'shader_architect.key_preview': 'Previsualizar Key Lights y Glow Rim',
+        'shader_architect.fast_start': 'Inicio rápido de Rendercraft',
+        'shader_architect.fast_start.desc': 'Reutiliza el shader de Rendercraft para mostrar antes el primer cuadro. Reinicia Blockbench para aplicar el cambio.',
         'shader_architect.key_preview.desc': 'Muestra qué zonas alcanzan las Key Lights y resalta sus aristas iluminadas en Textured o Classic.',
         'panel.global_renderer_properties': 'MUNDO',
         'panel.material_properties': 'REEMPLAZOS',
@@ -2370,12 +2550,165 @@ function shaderArchitectInlineText(key) { return typeof tl === 'function' ? tl(k
         "action.sa_global_mode": "Modo de Render",
         "shader_architect.menu.material_studio": "Estudio de Materiales",
         "shader_architect.menu.material_studio.desc": "Crea, edita, importa y exporta materiales.",
-        "shader_architect.menu.performance": "Rendimiento de Render",
+        "shader_architect.workspace.legacy": "Material Studio (diálogo clásico)",
+        "shader_architect.workspace.appearance": "Apariencia",
+        "shader_architect.workspace.appearance_search": "Buscar controles expuestos",
+        "shader_architect.workspace.appearance_empty": "No hay controles expuestos que coincidan.",
+        "shader_architect.workspace.format_glsl": "Formatear GLSL",
+        "shader_architect.workspace.format_skipped": "No se formateó para conservar la sintaxis del shader.",
+        "shader_architect.workspace.try_project": "Probar en proyecto",
+        "shader_architect.workspace.try_saved_project": "Probar versión guardada en proyecto",
+        "shader_architect.workspace.restore_world": "Restaurar material mundial",
+        "shader_architect.workspace.try_project_hint": "Usa el shader guardado como material mundial. No cambia las asignaciones por elemento.",
+        "shader_architect.workspace.shader_options": "Opciones del shader",
+        "shader_architect.workspace.receives_shadows": "Recibir sombras",
+        "shader_architect.workspace.screen_access": "Acceso a pantalla",
+        "shader_architect.workspace.screen_reflections": "Reflejos en pantalla (SSR)",
+        "shader_architect.workspace.screen_auto": "Automático",
+        "shader_architect.workspace.screen_none": "Desactivado",
+        "shader_architect.workspace.screen_color": "Solo color",
+        "shader_architect.workspace.screen_color_depth": "Color y profundidad",
+        "shader_architect.workspace.shader_options_hint": "Se guarda con el material. Las luces y sombras de prueba van aparte.",
+        "shader_architect.workspace.screen_access_hint": "La muestra lee su propio fondo; el proyecto lee su propia escena.",
+        "shader_architect.workspace.preview_screen_sample": "Captura de la muestra",
+        "shader_architect.workspace.preview_screen_no_depth": "Profundidad de muestra no disponible",
+        "shader_architect.workspace.preview_screen_unavailable": "Captura de muestra no disponible",
+        "shader_architect.workspace.preview_screen_off": "Acceso a pantalla desactivado",
+        "shader_architect.workspace.preview_screen_help": "La muestra lee su propio fondo. Para probar tu escena, aplica el shader a una superficie y deja otros objetos detrás.",
+        "shader_architect.workspace.screen_reflections_hint": "Requiere un shader compatible. La muestra no ejecuta la pasada SSR del proyecto.",
+        "shader_architect.workspace.uniform_array": "Arreglo",
+        "shader_architect.workspace.uniform_matrix": "Matriz",
+        "shader_architect.workspace.uniform_array_add": "Añadir elemento",
+        "shader_architect.workspace.uniform_array_remove": "Quitar elemento",
+        "shader_architect.workspace.uniform_page_prev": "Página anterior",
+        "shader_architect.workspace.uniform_page_next": "Página siguiente",
+        "shader_architect.workspace.uniform_array_empty": "Arreglo vacío",
+        "shader_architect.workspace.uniform_range": "Rango",
+        "shader_architect.workspace.uniform_options": "Opciones",
+        "shader_architect.workspace.uniform_step": "Paso",
+        "shader_architect.workspace.uniform_description": "Descripción",
+        "shader_architect.workspace.uniform_translations": "Traducciones",
+        "shader_architect.workspace.uniform_expose": "Mostrar en paneles",
+        "shader_architect.workspace.uniforms": "Uniforms",
+        "shader_architect.workspace.uniform_search": "Buscar uniforms",
+        "shader_architect.workspace.uniform_native": "Uniforms nativos",
+        "shader_architect.workspace.uniform_empty": "No hay uniforms que coincidan.",
+        "shader_architect.workspace.uniform_add": "Añadir uniform",
+        "shader_architect.workspace.uniform_name": "Nombre del uniform",
+        "shader_architect.workspace.uniform_settings": "Ajustes del uniform",
+        "shader_architect.workspace.uniform_runtime": "Del motor",
+        "shader_architect.workspace.uniform_invalid_name": "El nombre ya existe o no es válido en GLSL.",
+        "shader_architect.workspace.uniform_invalid_value": "Valor o rango no válido.",
+        "shader_architect.workspace.uniform_declaration": "Ir a la declaración",
+        "shader_architect.workspace.uniform_no_declaration": "No encontré la declaración en Vertex ni Fragment.",
+        "shader_architect.workspace.uniform_undo": "Deshacer edición del material",
+        "shader_architect.workspace.uniform_redo": "Rehacer edición del material",
+        "shader_architect.workspace.uniform_source_help": "Si cambias el nombre o tipo, o eliminas un uniform, actualiza también su declaración GLSL.",
+        "shader_architect.workspace.uniform_options_help": "Opciones: valor = etiqueta, una por línea.",
+        "shader_architect.workspace.mode": "Material",
+        "shader_architect.workspace.materials": "Materiales",
+        "shader_architect.workspace.find": "Buscar en el shader",
+        "shader_architect.workspace.problems": "Problemas",
+        "shader_architect.workspace.undo": "Deshacer",
+        "shader_architect.workspace.redo": "Rehacer",
+        "shader_architect.workspace.cut": "Cortar",
+        "shader_architect.workspace.copy_text": "Copiar",
+        "shader_architect.workspace.paste": "Pegar",
+        "shader_architect.workspace.select_all": "Seleccionar todo",
+        "shader_architect.workspace.find_selection": "Buscar selección",
+        "shader_architect.workspace.clipboard_unavailable": "Portapapeles no disponible",
+        "shader_architect.workspace.error": "Error",
+        "shader_architect.workspace.warning": "Aviso",
+        "shader_architect.workspace.errors": "Errores",
+        "shader_architect.workspace.warnings": "Avisos",
+        "shader_architect.workspace.compiler": "Compilador",
+        "shader_architect.workspace.no_problems": "Sin problemas",
+        "shader_architect.workspace.go_to_issue": "Ir a la línea",
+        "shader_architect.workspace.replace": "Reemplazar",
+        "shader_architect.workspace.replace_one": "Reemplazar coincidencia",
+        "shader_architect.workspace.replace_all": "Reemplazar todo",
+        "shader_architect.workspace.replace_toggle": "Mostrar u ocultar reemplazo",
+        "shader_architect.workspace.match_case": "Distinguir mayúsculas",
+        "shader_architect.workspace.whole_word": "Palabra completa",
+        "shader_architect.workspace.next": "Siguiente coincidencia",
+        "shader_architect.workspace.previous": "Coincidencia anterior",
+        "shader_architect.workspace.no_matches": "Sin coincidencias",
+        "shader_architect.workspace.close_find": "Cerrar búsqueda",
+        "shader_architect.workspace.more_code": "Más espacio para el código",
+        "shader_architect.workspace.expand_editor": "Ampliar",
+        "shader_architect.workspace.restore_editor": "Restaurar",
+        "shader_architect.workspace.balance": "Restaurar división",
+        "shader_architect.workspace.shape": "Forma de vista previa",
+        "shader_architect.workspace.test_rig": "Iluminación de prueba",
+        "shader_architect.workspace.test_lights": "Luces de prueba",
+        "shader_architect.workspace.test_art_key": "Art Key",
+        "shader_architect.workspace.test_shadows": "Sombras",
+        "shader_architect.workspace.choose_material": "Elegir material",
+        "shader_architect.workspace.choose_copy_icon": "Elegir icono para una copia",
+        "shader_architect.workspace.read_only": "Solo lectura",
+        "shader_architect.workspace.graph": "Visual Shader Graph",
+        "shader_architect.workspace.scene": "Vista del proyecto",
+        "shader_architect.workspace.sample": "Vista del material",
+        "shader_architect.workspace.search": "Buscar materiales…",
+        "shader_architect.workspace.new": "Material nuevo",
+        "shader_architect.workspace.empty": "No hay materiales que coincidan",
+        "shader_architect.workspace.authored": "Propios",
+        "shader_architect.workspace.built_in": "Incluidos",
+        "shader_architect.workspace.code": "Código del shader",
+        "shader_architect.workspace.material_name": "Nombre del material",
+        "shader_architect.workspace.copy_suffix": "Copia",
+        "shader_architect.workspace.copy": "Crear copia",
+        "shader_architect.workspace.save": "Guardar",
+        "shader_architect.workspace.uniform_value": "Valor",
+        "shader_architect.workspace.export": "Exportar .samat",
+        "shader_architect.workspace.delete": "Eliminar material",
+        "shader_architect.workspace.discard": "Descartar borrador",
+        "shader_architect.workspace.confirm_delete": "¿Eliminar este material? Las asignaciones y los ajustes dejarán de usarlo.",
+        "shader_architect.workspace.manage_graph_materials": "Administrar materiales de grafos",
+        "shader_architect.workspace.confirm_discard": "¿Descartar este borrador sin guardar?",
+        "shader_architect.workspace.unsaved": "Borrador sin guardar",
+        "shader_architect.workspace.untitled": "Material sin título",
+        "shader_architect.workspace.preview": "Vista previa del material",
+        "shader_architect.workspace.cube": "Cubo",
+        "shader_architect.workspace.sphere": "Esfera",
+        "shader_architect.workspace.plane": "Plano",
+        "shader_architect.workspace.reset": "Restablecer órbita",
+        "shader_architect.workspace.live": "En vivo",
+        "shader_architect.workspace.compile": "Compilar",
+        "shader_architect.workspace.compiled": "Vista previa al día",
+        "shader_architect.workspace.pending": "Código modificado",
+        "shader_architect.workspace.no_preview": "Vista previa no disponible",
+        "shader_architect.workspace.last_valid": "Mostrando la última vista válida",
+        "shader_architect.workspace.isolated": "Vista aislada. La escena no cambia.",
+        "shader_architect.workspace.saved": "Material guardado",
+        "shader_architect.workspace.conflict": "El material cambió fuera de este editor. Crea una copia para guardar el borrador.",
+        "shader_architect.menu.search_materials": "Buscar materiales…",
+        "shader_architect.menu.performance": "Rendimiento de renderizado",
         "shader_architect.menu.performance.desc": "Analiza draw calls, lotes, recursos GPU y efectos exigentes.",
-        "shader_architect.performance.title": "Rendimiento de Render",
+        "shader_architect.performance.title": "Rendimiento de renderizado",
         "shader_architect.performance.refresh": "Actualizar",
         "shader_architect.performance.live_note": "Un fotograma completo de Lightflow. CPU mide el envío desde JavaScript; GPU usa consultas asíncronas si el controlador las admite. Actualiza de nuevo si falta el resultado GPU.",
         "shader_architect.performance.snapshot_help": "Acerca de esta captura",
+        "shader_architect.performance.overview": "Resumen",
+        "shader_architect.performance.tab_frame": "Fotograma",
+        "shader_architect.performance.resources": "Recursos de GPU y sobrescrituras",
+        "shader_architect.performance.batching": "Agrupación e instancias",
+        "shader_architect.performance.evidence": "Datos de la medición",
+        "shader_architect.performance.actual_calls": "Llamadas de dibujo",
+        "shader_architect.performance.frame_detail": "Detalles del fotograma",
+        "shader_architect.performance.frame_caption": "Los pases siguen el orden de renderizado. La CPU mide el envío; la GPU se mide por separado.",
+        "shader_architect.performance.no_frame": "Aún no hay un fotograma medido. Renderiza una vista previa en Lightflow y actualiza.",
+        "shader_architect.performance.gpu_disjoint": "El temporizador de GPU se interrumpió. Actualiza tras otro fotograma.",
+        "shader_architect.performance.gpu_pending": "El tiempo de GPU está pendiente. Actualiza tras otro fotograma.",
+        "shader_architect.performance.gpu_unavailable": "El tiempo de GPU no está disponible para este fotograma; el envío de CPU se sigue midiendo.",
+        "shader_architect.performance.no_passes": "Esta captura no tiene pases medidos. Actualiza tras renderizar un fotograma en Lightflow.",
+        "shader_architect.performance.no_materials": "No hay grupos de materiales en esta captura.",
+        "shader_architect.performance.no_effects": "No se encontraron efectos costosos en esta captura.",
+        "shader_architect.performance.budget_label": "Presupuesto de edición",
+        "shader_architect.performance.preset_adaptive": "Adaptativo",
+        "shader_architect.performance.preset_full": "Completo",
+        "shader_architect.performance.preset_balanced": "Equilibrado",
+        "shader_architect.performance.preset_light": "Ligero",
         "shader_architect.performance.scene": "Escena",
         "shader_architect.performance.elements": "Elementos",
         "shader_architect.performance.visible_elements": "Elementos visibles",
@@ -2471,6 +2804,10 @@ function shaderArchitectInlineText(key) { return typeof tl === 'function' ? tl(k
         "shader_architect.performance.reason.nested": "esta dentro de un grupo/transform animable",
         "shader_architect.performance.reason.selected": "esta seleccionado para editar",
         "shader_architect.performance.reason.hidden": "esta oculto",
+        "shader_architect.performance.reason.dynamic_billboard": "billboard orientado a la cámara",
+        "shader_architect.performance.reason.designer_preview": "objeto de vista previa de Designer",
+        "shader_architect.performance.reason.prebatched_chunk": "chunk de terreno ya agrupado",
+        "shader_architect.performance.reason.art_key_per_object": "iluminación Art Key por objeto",
         "shader_architect.performance.reason.mesh": "mesh o geometria no compatible",
         "shader_architect.performance.reason.face_materials": "usa varios materiales por cara",
         "shader_architect.performance.reason.unpooled": "usa un material GPU unico",
@@ -2676,7 +3013,7 @@ function shaderArchitectInlineText(key) { return typeof tl === 'function' ? tl(k
         "shader_architect.enum.toon_outline_extrusion": "Extrusión de geometría",
         "shader_architect.enum.toon_outline_textured_extrusion": "Extrusión con textura",
         "shader_architect.uniform.TOON_OUTLINE_ENABLED.desc": "Dibuja un contorno exterior alrededor de la silueta visible.",
-        "shader_architect.uniform.TOON_OUTLINE_COLOR": "Color de tinta",
+        "shader_architect.uniform.TOON_OUTLINE_COLOR": "Tinta",
         "shader_architect.uniform.TOON_OUTLINE_KEY_LIGHTS": "Usar color de Key Lights",
         "shader_architect.uniform.TOON_OUTLINE_KEY_LIGHTS.desc": "Tiñe el contorno con las Key Lights cercanas y las Art Keys que afectan a esta pieza. La iluminación de la superficie es independiente.",
         "shader_architect.uniform.TOON_OUTLINE_WIDTH": "Grosor (px)",
@@ -2903,6 +3240,8 @@ function shaderArchitectInlineText(key) { return typeof tl === 'function' ? tl(k
         "shader_architect.viewport_gamma.title": "Gamma del visor",
         "shader_architect.viewport_gamma.label": "Gamma",
         "shader_architect.viewport_gamma.desc": "Ajusta la vista para este monitor. Más de 1 aclara los medios tonos y menos de 1 los oscurece. Las exportaciones usan el color de la escena.",
+        "shader_architect.viewport_gamma.calibrate": "Calibrar gamma del visor",
+        "shader_architect.viewport_gamma.calibrate.desc": "Usa los patrones negro, gris y blanco para comprobar la gamma de este monitor.",
         "shader_architect.viewport_gamma.black": "Negro",
         "shader_architect.viewport_gamma.black.desc": "Las franjas oscuras apenas deben distinguirse del negro.",
         "shader_architect.viewport_gamma.gray": "Gris",
@@ -4559,7 +4898,7 @@ vec4 saSampleBaseMap(vec2 uv) {
         );
     }
 
-    function injectTerrainVertexAO(vertexShader, fragmentShader) {
+    function injectTerrainVertexAO(vertexShader, fragmentShader, attribute = 'bedrockBlockAo') {
         if (vertexShader.includes('SA_TERRAIN_VERTEX_AO')) return {vertexShader,fragmentShader};
         const prepend = (source, header) => {
             const version = source.match(/^[\t ]*#version[^\n]*\n/);
@@ -4568,8 +4907,8 @@ vec4 saSampleBaseMap(vec2 uv) {
         const end = fragmentShader.lastIndexOf('}');
         if (end < 0) return {vertexShader,fragmentShader};
         const stage = vertexShader.includes('#version 300 es') ? ['out','in'] : ['varying','varying'];
-        vertexShader = prepend(vertexShader, `\n// SA_TERRAIN_VERTEX_AO\nattribute float bedrockBlockAo;\n${stage[0]} float vLightflowTerrainAo;\n`)
-            .replace(/void\s+main\s*\(\s*\)\s*\{/, match=>match+'\n vLightflowTerrainAo=bedrockBlockAo;\n');
+        vertexShader = prepend(vertexShader, `\n// SA_TERRAIN_VERTEX_AO\nattribute float ${attribute};\n${stage[0]} float vLightflowTerrainAo;\n`)
+            .replace(/void\s+main\s*\(\s*\)\s*\{/, match=>match+`\n vLightflowTerrainAo=${attribute};\n`);
         const gate = `\n#if !defined(SA_RENDERCRAFT_RIM_GLOW) && !defined(SA_RENDERCRAFT_GLOW_BLOOM) && !defined(SA_RENDERCRAFT_STUDIO_BLOOM)\n if (!EMISSIVE) gl_FragColor.rgb *= clamp(vLightflowTerrainAo,0.0,1.0);\n#endif\n`;
         // Shade terrain before the lit atmosphere call. Atmosphere now shares
         // its math in a top-level GLSL function, so its old internal comment
@@ -4582,6 +4921,25 @@ vec4 saSampleBaseMap(vec2 uv) {
         const emissive = /uniform\s+bool[^;]*\bEMISSIVE\b/.test(fragmentShader) ? '' : 'uniform bool EMISSIVE;\n';
         fragmentShader = prepend(fragmentShader, `\n${stage[1]} float vLightflowTerrainAo;\n${emissive}`);
         return {vertexShader,fragmentShader};
+    }
+
+
+    // AO retains its native quantization. A separate attribute prevents a
+    // neutral binding from changing the scope of Terrain's Classic AO path.
+    function prepareSharedRendercraftAo(geometry, userData) {
+        if (userData?.bedrockStructurePrebatched !== true) return false;
+        const count = geometry.getAttribute('position')?.count;
+        const source = geometry.getAttribute('bedrockBlockAo');
+        if (!count || source && (source.itemSize !== 1 || source.count !== count)) return false;
+        const previous = geometry.getAttribute('lightflowSurfaceAo');
+        if (source) {
+            if (previous !== source) geometry.setAttribute('lightflowSurfaceAo', source);
+        } else if (!previous || previous.count !== count || previous.isLightflowNeutralAo !== true) {
+            const neutral = new THREE.BufferAttribute(new Uint8Array(count).fill(255),1,true);
+            neutral.isLightflowNeutralAo = true;
+            geometry.setAttribute('lightflowSurfaceAo',neutral);
+        }
+        return true;
     }
 
     // Built-in surfaces can derive their world-space normal transform from the
@@ -6041,7 +6399,7 @@ uniform float PROMO_RIM_WIDTH;
         source = `${declaration}\n${source}`;
         source = source.replace(
             /void\s+main\s*\([^)]*\)\s*\{/,
-            match => `${match}
+            (match, offset, fullSource) => `${match}
     vec3 saMRTDefaultNormal = normalize(vSA_MRTViewNormal);
     if (!gl_FrontFacing) saMRTDefaultNormal *= -1.0;
     saMRTSurface = vec4(saMRTDefaultNormal * 0.5 + 0.5, 0.5);
@@ -6051,7 +6409,7 @@ uniform float PROMO_RIM_WIDTH;
 #endif
 #if SA_LIGHTFLOW_MRT5_RIM_DEPTH_ENABLED == 1
     saMRTRimDepth = vec4(1.0);
-#endif`
+#endif${/^[^\S\r\n]*(?:\r?\n|$)/.test(fullSource.slice(offset + match.length)) ? '' : '\n'}`
         );
         source = source.replace('// SA_UNLIT_EMISSION_EXPORT', `// SA_UNLIT_EMISSION_EXPORT
     saMRTEmission = vec4(log2(vec3(1.0) + clamp(saUnlitEmission, vec3(0.0), vec3(16.0))) * 0.2446505421, 0.0);
@@ -9300,6 +9658,27 @@ float lfGetLightShadow(
             .filter(Boolean)
             .join('\n');
 
+        // Reduce driver-input bytes without changing shader algebra or renaming public
+        // uniforms, varyings, or tokens consumed by Lightflow's string decorators.
+        // Fixed map: every spelling has one reversible alias across all families.
+        const rcPrivateNames = 'elementToMapJacobian localLightDirection boundaryHeightDelta rcDirectionalLightType faceTexelCount bevelGeometry projectPhysicalGlow safeTextureSize negativeLightTransmission tiledFaceTexelCount positiveDirection rcConnectedClipSample glowAxisWidth glowIntensity connectedRampValid normalizedBoundarySlope explicitDetailCompatibility absoluteWidth axisInfluence edgeGlowColor glowShadowInfluence internalPixelFootprint rcSampleReliefNeighbor rcGetConnectedEdgeKeepMask connectedEdgeKeepMask bevelCoverage physicalGlow rcReliefHeight glowOpacityBudget rcOutlineNeighbor finalLinear localTexelIndex centerLinear faceGradientCoordinate rcUsesCalibratedKeyart bloomLinear reliefBitangent centerHeight sourceTransitionMask normalDotView glowBand rcEdgeCoverage aoEdgeBands boundaryColorDelta tileLocalUv rcOutlineCorner tiledTexelIndex directionLengthSquared longitudinalX longitudinalY rcGetConnectedAxisRamp reliefTangent rcProjectPhysicalGlow hotBevelEnergy normalDotLight reliefCoverage bevelHighlightEnergy boundaryStrength longitudinalGlowRamp minificationFade tiledTexelCoordinate rcResolveEmissionFromNative edgeGlowA normalDotHalf preGlowLinear rcConnectedClipAxis rcHasGlowBand boundedFaceTexelCoordinate reliefLightType safeSize alphaBands localSample merEmission normalDotDirection normalizedKeyColor rcAdjustSaturation texelPhase continuousType litGlowBands neighborLinear rcApplyTransparencyColor tangentLight transitionMask wrappedDiffuse rawNormalDotLight rcCalibratedKeyartGrade activeRamp edgeInfluence exactGlowOpacity inverseViewDenominator rcReliefTexelFootprint reliefColorCount texelsPerUnit columnStart glowBlended keyEnergy configuredReliefWidth bevelLayerColor rcCreativeBlend rcFaceLightGain reliefLineCount texelCoordinate artMasks localTexelCoordinate minimumResolvedWidth rcLinearLightingTint shadowedGlow connectedRampX connectedRampY directionalGradient directionalStrength edgeFacingGate faceAmount finalPixelFootprint finalTexelsPerPixel geometryDenominator glowWidth4 lineSlope manualFaceGain modelPixelFootprint neighborHeight neighborTexelCenter rcFaceGradient rcPrepareBevel reliefHighlightMask reliefLighting safeTransition tiledElementUv bevelHighlightMask diffuseSchlickBase lineWeights neighborTexelIndex rcFresnelRoughness sampleCompensation texelsPerModelUnit alphaGlowBand connectedSpan diffuseAlbedo negativeLight tangentWeight widthJacobian directionalByEdge rcDistributionGGX edgeTypes bottomLinear faceNormalWeight hardCoverage inactiveAxis rcComputeVoxelAO rcFallback rcMaterialUv rcNeutralToneMap reliefShadowMask sourceColorDelta aoAbsoluteWidth bevelShadowMask bottomRightStep ggxAlphaSquared lightTransition profileExponent repeatMagnitude saturationShift translucentMask useFallbackGlow glowSupport inverseRate reliefSlope rightLinear areaBlend bottomLeftStep faceCoordinate hemisphereTint mapAxisXTexels mapAxisYTexels neighborColors rcApplyOutline rcChromaFilmic rcEvaluateRamp rcFilmShoulder specularWeight activeSupport artLayerCount bandWeight bevelScale glowActive leftLinear opacityBudget pixelWidth rcApplyRelief rcCellMask rcGeometryGGX sourceAxis validNeighbor artModes baseGlowAxis cornerWeight faceNormalAO geometryView glowCoverage glowSoftRamp rampFraction rcLongUv rcRampDomain rcReliefRamp softCoverage specularView topRightStep ggxRadius glowBands haloColor lightSide safeCurve safeValue topLinear worldAxis atlasSample edgeTangent elementUvDx elementUvDy faceWeights normalCatch pixelFilter rawCoverage sampleMapUv texelOffset topLeftStep viewDotHalf bevelCatch blendColor bottomStep edgeValues fresnelMax ggxAlpha glowBase rcCellAA rcHsvToRgb rcRgbToHsv slopeMix valueShift alphaMask hasBottom hueWeight rampStart rightStep chooseY rcCellD schlick worldDx worldDy artBlend faceGain faceRamp hasRight leftStep rcFilmic reliefHi bevelHi glowAA hasLeft rcPow5 topStep cavity hasTop rcACES'.split(' ');
+        const rcPrivateAliases = new Map(rcPrivateNames.map((name, i) => [name, 'rq' + i.toString(36)]));
+        const rcPrivatePattern = new RegExp('\\b(?:' + rcPrivateNames.join('|') + ')\\b', 'g');
+        // A future module can introduce new spellings. Never alias a preexisting
+        // name. GLSL includes/decorators in this plugin reserve the rq namespace.
+        const compactPrivateGlsl = text => /\brq[0-9a-z]+\b/.test(text) ? text :
+            text.replace(rcPrivatePattern, name => rcPrivateAliases.get(name));
+        const driverSources = new WeakMap();
+        const driverSourceFor = source => {
+            let fragment = driverSources.get(source);
+            if (fragment === undefined) {
+                fragment = compactPrivateGlsl(source.fragmentShader);
+                driverSources.set(source, fragment);
+            }
+            return fragment;
+        };
+
+
         const specializeRendercraftPass = (source, features) => String(source || '')
             .replace(
                 /#if\s+RC_BLOOM_PASS\s*==\s*0\s*\r?\n([\s\S]*?)#endif/g,
@@ -9644,7 +10023,7 @@ ${branches.join('\n')}
             return Number.isFinite(value) ? value : fallback;
         };
         const isRendercraft = shader => {
-            const id = String(shader?.baseMaterialId || shader?.id || '').toLowerCase();
+            const id = getMaterialRuntimeProgramId(shader).toLowerCase();
             return id === 'cinematic_craft' || id === 'luma_forge';
         };
 
@@ -9685,6 +10064,10 @@ ${branches.join('\n')}
             // The auxiliary pass also projects the whole key packet whenever
             // it can emit Glow. Emissive-only variants need no light loop.
             const usesLightPacket = !bloom || bevel;
+            const rcKernel = globalThis.ShaderEngine?.rcPacketExperiment === true &&
+                typeof globalThis.LightManagerCameraShadows?.normalizeRcSkinIO === 'function' &&
+                String(globalThis.THREE?.REVISION) === '129' && globalThis.LightManagerCameraShadows.getFilterFeatures?.() === 0;
+            const rcCombineCoverage = rcKernel;
             const dynamicLightLoop = usesLightPacket && isLightflowMRTAvailable();
             const lightSlots = usesLightPacket
                 ? (dynamicLightLoop ? 16 : resolveProgramLightSlotBucket(lightSlotsRequested))
@@ -9693,8 +10076,9 @@ ${branches.join('\n')}
             // as SSR enable/intensity must never alter a program recipe/key.
             return Object.freeze({
                 bevel,
-                alphaBevel: bevel && alphaClass !== 'opaque' && enabled(shader, 'BEVEL_ALPHA_ENABLED', true),
-                alphaOutline: !bloom && alphaClass !== 'opaque' && enabled(shader, 'OUTLINE_ALPHA_ENABLED', false),
+                rcKernel: rcKernel && dynamicLightLoop,
+                alphaBevel: bevel && ((rcCombineCoverage && dynamicLightLoop) || (alphaClass !== 'opaque' && enabled(shader, 'BEVEL_ALPHA_ENABLED', true))),
+                alphaOutline: !bloom && (alphaClass !== 'opaque' || (rcCombineCoverage && dynamicLightLoop)) && enabled(shader, 'OUTLINE_ALPHA_ENABLED', false),
                 // Glow and Connected Clip are uniform-controlled branches of the
                 // bevel family. Keeping their capability compiled avoids a new
                 // program whenever an artist toggles either control.
@@ -9731,6 +10115,7 @@ ${branches.join('\n')}
 
         const featureKey = features => [
             features.bloom ? 'bloom' : 'beauty',
+            ...(features.rcKernel ? ['rc-packet'] : []),
             features.bevel ? 'bevel' : 'flat',
             features.alphaBevel ? 'alpha-bevel' : '',
             features.alphaOutline ? 'alpha-outline' : '',
@@ -9917,6 +10302,10 @@ uniform int uArtKeySceneCount;
 uniform vec3 uArtKeyVector[8];
 uniform vec3 uArtKeyColor[8];
 uniform float uArtKeyTextureMix[8];
+// Width in multiples of the profile. A negative sign selects the shared
+// edge bisector without consuming another 8 fragment uniform vectors.
+uniform float uArtKeyWidth[8];
+uniform float uArtKeyMaxWidth;
 uniform vec3 uArtKeyParams[8];
 uniform int uLightObjectMask[RC_LIGHT_ARRAY_SLOTS];
 uniform int uLightObjectIndices[RC_LIGHT_ARRAY_SLOTS];
@@ -10485,7 +10874,10 @@ vec3 rcCreativeGlowBlend(vec3 b,vec3 c,float a,int m,float s,float v,float h,flo
 }
 `;
 
-        const BEVEL = /* glsl */`
+        // Build the reference and the new WebGL2 packet kernels once. The reference
+        // remains the input to Classic, older contexts and authored shadow filters.
+        const buildSurfaceKernels = (packet, projected = false) => {
+            const BEVEL = /* glsl */`
 uniform bool BEVEL_ENABLED;
 uniform bool BEVEL_ALPHA_ENABLED;
 uniform bool BEVEL_CONSTANT_SCREEN_SIZE;
@@ -10537,40 +10929,24 @@ uniform float BEVEL_SHADOW_VALUE_SHIFT;
 uniform float BEVEL_SHADOW_SATURATION;
 
 // Each CPU-baked compact row records an inclusive binary run per edge.
-// Linear reconstruction of its two endpoints exactly matches a linearly
-// filtered binary atlas. Multiple disjoint runs retain the full source row.
-vec2 rcConnectedClipRun(float columnStart, float resolution, float rowUv, float channel) {
-    vec4 bytes = floor(texture2D(SA_BEVEL_JOIN_MASK, vec2(
-        (columnStart + resolution + channel + 0.5) / SA_BEVEL_JOIN_MASK_SIZE.x, rowUv)) * 255.0 + 0.5);
-    return vec2(bytes.r * 256.0 + bytes.g, bytes.b * 256.0 + bytes.a);
-}
-
-vec2 rcConnectedClipSample(vec2 uv, float p, vec4 bounds, bool horizontal) {
-    if (bounds.x >= 0.0) return clamp(min(vec2(p) - bounds.xz + 1.0, bounds.yw + 1.0 - vec2(p)), 0.0, 1.0);
+vec2 rcConnectedClipSample(vec2 uv, bool horizontal) {
     vec4 coverage = texture2D(SA_BEVEL_JOIN_MASK, uv);
     return horizontal ? coverage.ba : coverage.rg;
 }
 
 vec2 rcConnectedClipAxis(float columnStart, float resolution, float rowUv,
-    float coordinate, float offset, float fade, bool horizontal, bool compact) {
-    vec4 bounds = vec4(-1.0);
-    if (compact) {
-        float firstChannel = horizontal ? 2.0 : 0.0;
-        vec2 a = rcConnectedClipRun(columnStart, resolution, rowUv, firstChannel);
-        vec2 b = rcConnectedClipRun(columnStart, resolution, rowUv, firstChannel + 1.0);
-        if (max(a.x, b.x) < 65535.0) bounds = vec4(a, b);
-    }
+    float coordinate, float offset, float fade, bool horizontal) {
     vec3 p = clamp(vec3(coordinate, coordinate - offset, coordinate + offset), 0.0, 1.0) * (resolution - 1.0);
     vec3 x = (columnStart + p + 0.5) / SA_BEVEL_JOIN_MASK_SIZE.x;
-    vec2 center = rcConnectedClipSample(vec2(x.x, rowUv), p.x, bounds, horizontal);
+    vec2 center = rcConnectedClipSample(vec2(x.x, rowUv), horizontal);
     if (dot(center, vec2(1.0)) == 0.0) return center;
-    vec2 before = rcConnectedClipSample(vec2(x.y, rowUv), p.y, bounds, horizontal);
-    vec2 after = rcConnectedClipSample(vec2(x.z, rowUv), p.z, bounds, horizontal);
+    vec2 before = rcConnectedClipSample(vec2(x.y, rowUv), horizontal);
+    vec2 after = rcConnectedClipSample(vec2(x.z, rowUv), horizontal);
     vec2 hardCoverage = min(center, min(before, after));
     if (fade <= 0.0) return hardCoverage;
     vec2 softCoverage = center * (before + after +
-        2.0 * rcConnectedClipSample(vec2(mix(x.x, x.y, 0.5), rowUv), mix(p.x, p.y, 0.5), bounds, horizontal) +
-        2.0 * rcConnectedClipSample(vec2(mix(x.x, x.z, 0.5), rowUv), mix(p.x, p.z, 0.5), bounds, horizontal)) / 6.0;
+        2.0 * rcConnectedClipSample(vec2(mix(x.x, x.y, 0.5), rowUv), horizontal) +
+        2.0 * rcConnectedClipSample(vec2(mix(x.x, x.z, 0.5), rowUv), horizontal)) / 6.0;
     return mix(hardCoverage, softCoverage, fade);
 }
 
@@ -10595,15 +10971,13 @@ vec4 rcGetConnectedEdgeKeepMask(vec2 absoluteWidth, float softness) {
     vec2 guard = vec2(1.5 / max(resolution - 1.0, 1.0));
     vec2 offset = clamp(absoluteWidth / safeSize + guard, vec2(0.0), vec2(1.0));
     vec2 coordinate = clamp(vPromoElementUv, vec2(0.0), vec2(1.0));
-    float stride = floor(SA_BEVEL_JOIN_MASK_SIZE.x / columns + 0.5);
-    bool compact = stride >= resolution + 4.0;
-    float columnStart = column * stride;
+    float columnStart = column * resolution;
     float rowUv = (row + 0.5) / SA_BEVEL_JOIN_MASK_SIZE.y;
     float fade = clamp(BEVEL_CONNECTED_CLIP_FADE, 0.0, 1.0);
 
     // The atlas stores vertical L/R coverage in RG and horizontal B/T in BA.
-    vec2 vertical = rcConnectedClipAxis(columnStart, resolution, rowUv, coordinate.y, offset.y, fade, false, compact);
-    vec2 horizontal = rcConnectedClipAxis(columnStart, resolution, rowUv, coordinate.x, offset.x, fade, true, compact);
+    vec2 vertical = rcConnectedClipAxis(columnStart, resolution, rowUv, coordinate.y, offset.y, fade, false);
+    vec2 horizontal = rcConnectedClipAxis(columnStart, resolution, rowUv, coordinate.x, offset.x, fade, true);
     return clamp(vec4(
         1.0 - vertical.r, 1.0 - vertical.g,
         1.0 - horizontal.x, 1.0 - horizontal.y
@@ -10612,6 +10986,9 @@ vec4 rcGetConnectedEdgeKeepMask(vec2 absoluteWidth, float softness) {
 
 #if SA_TEXTURE_ALPHA_OPAQUE == 0
 vec4 rcGetGlowBands(vec4 distanceToEdge, vec4 glowWidth, float softness);
+vec4 rcCellMask = vec4(0.0);
+vec4 rcCellD = vec4(0.0);
+vec4 rcCellAA = vec4(0.0);
 
 // Distance to the current texel cell boundary along each face-local axis.
 // The signed UV basis retains mirrored/rotated islands and Auto Tile scale.
@@ -10726,6 +11103,10 @@ vec4 rcGetAlphaBands(
         rcAlphaCellDistances(phase, elementToMapJacobian[0] * repeatCount.x * texelSize / safeSize.x),
         rcAlphaCellDistances(phase, elementToMapJacobian[1] * repeatCount.y * texelSize / safeSize.y)
     );
+    // Keep coverage independent from each key. Sample the atlas only once.
+    rcCellMask = alphaBands;
+    rcCellD = edgeDistance;
+    rcCellAA = fwidth(edgeDistance) * 0.75;
     glowBands = alphaBands * rcGetGlowBands(edgeDistance,
         vec4(glowWidth.x, glowWidth.x, glowWidth.y, glowWidth.y), BEVEL_GLOW_SOFTNESS);
     return alphaBands * step(edgeDistance,
@@ -10772,7 +11153,71 @@ float rcGetWeightedEdgeValue(
         : fallback;
 }
 
-float rcGetConnectedAxisRamp(
+${packet ? `// Reuse the face/connected coordinate selection across all directional lights.
+// The gradient is nonlinear. Select by the binary validity of each axis first;
+// never average two endpoints or clamp an unclamped, connected world coordinate.
+vec2 rcLongUv;
+vec2 rcRampDomain(vec3 u, vec3 v) {
+    vec2 face = clamp(vPromoElementUv, vec2(0.0), vec2(1.0));
+#if RC_CONNECTED_BEVEL == 1
+    if (BEVEL_CONNECTED_CLIP_ENABLED) {
+        vec3 reach = max(vPromoBevelRampHalfSize, vec3(0.0));
+        vec2 extent = vec2(dot(abs(u), reach), dot(abs(v), reach));
+        vec3 xyz = vPromoWorldPosition - vPromoBevelRampCenter;
+        vec2 live = 0.5 + vec2(dot(xyz, u), dot(xyz, v)) / (2.0 * max(extent, vec2(0.00001)));
+        return vec2(extent.x >= 0.00001 ? live.x : face.x, extent.y >= 0.00001 ? live.y : face.y);
+    }
+#endif
+    return face;
+}
+vec4 rcEvaluateRamp(vec2 d, out vec4 weight) {
+    vec2 positive = smoothstep(vec2(-0.0001), vec2(0.0001), d);
+    vec2 t = mix(1.0 - rcLongUv, rcLongUv, positive);
+    weight = smoothstep(vec2(0.0001), vec2(0.05), abs(d)).yyxx;
+    return vec2(rcShapeDirectionalGradient(t.x, BEVEL_DIRECTIONAL_GRADIENT_CURVE),
+                rcShapeDirectionalGradient(t.y, BEVEL_DIRECTIONAL_GRADIENT_CURVE)).yyxx;
+}
+
+vec4 rcGetLongitudinalEdgeRamp(
+    vec2 localUv,
+    vec2 localLightDirection,
+    float curve,
+    out vec4 edgeInfluence
+) {
+    vec2 faceUv = clamp(localUv, vec2(0.0), vec2(1.0));
+    vec2 positiveDirection = smoothstep(
+        vec2(-0.0001),
+        vec2(0.0001),
+        localLightDirection
+    );
+    vec2 axisInfluence = smoothstep(
+        vec2(0.0001),
+        vec2(0.05),
+        abs(localLightDirection)
+    );
+    float longitudinalX = rcShapeDirectionalGradient(
+        mix(1.0 - faceUv.x, faceUv.x, positiveDirection.x),
+        curve
+    );
+    float longitudinalY = rcShapeDirectionalGradient(
+        mix(1.0 - faceUv.y, faceUv.y, positiveDirection.y),
+        curve
+    );
+    edgeInfluence = vec4(
+        axisInfluence.y,
+        axisInfluence.y,
+        axisInfluence.x,
+        axisInfluence.x
+    );
+    return vec4(
+        longitudinalY,
+        longitudinalY,
+        longitudinalX,
+        longitudinalX
+    );
+}
+
+` : `float rcGetConnectedAxisRamp(
     vec3 worldAxis,
     float localLightDirection,
     float curve,
@@ -10837,14 +11282,15 @@ vec4 rcGetLongitudinalEdgeRamp(
     );
 }
 
-vec4 rcGetGlowBands(
+`}vec4 rcGetGlowBands(
     vec4 distanceToEdge,
     vec4 glowWidth,
-    float softness
+    float softness,
+    vec4 pixelFilter
 ) {
     vec4 glowWidth4 = max(glowWidth, vec4(0.00001));
     vec4 glowAA = min(
-        max(fwidth(distanceToEdge) * 0.75, vec4(0.00001)),
+        max(pixelFilter, vec4(0.00001)),
         glowWidth4 * 0.5
     );
     vec4 glowSupport = 1.0 - smoothstep(
@@ -10862,6 +11308,22 @@ vec4 rcGetGlowBands(
         glowSoftRamp * glowSupport,
         clamp(softness, 0.0, 1.0)
     );
+}
+
+vec4 rcGetGlowBands(vec4 distanceToEdge, vec4 glowWidth, float softness) {
+    return rcGetGlowBands(distanceToEdge, glowWidth, softness, fwidth(distanceToEdge) * 0.75);
+}
+
+// The outer band culls interior fragments once. A narrower key reuses
+// distances, derivatives, topology and the alpha stencil; no extra taps.
+vec4 rcEdgeD, rcEdgeAA, rcEdgeKeep, rcEdgeW;
+vec4 rcArtBandAt(float scale, float softness) {
+    vec4 width = rcEdgeW * scale;
+    vec4 band = rcGetGlowBands(rcEdgeD, width, softness, rcEdgeAA);
+    #if SA_TEXTURE_ALPHA_OPAQUE == 0
+    band = max(band, rcCellMask * rcGetGlowBands(rcCellD, width, softness, rcCellAA));
+    #endif
+    return band * rcEdgeKeep;
 }
 
 // A point source can project inside an edge. A sign-selected endpoint ramp
@@ -10944,9 +11406,11 @@ RCBevelGeometry rcPrepareBevel(vec3 surfaceNormal, vec3 tangentU, vec3 tangentV,
             : vec2(max(BEVEL_GLOW_WIDTH * bevelScale, 0.00001));
         if (!BEVEL_MATCH_RELIEF_WIDTH && !BEVEL_GLOW_ALLOW_OVERFLOW) glowAxisWidth = min(glowAxisWidth, configured);
     }
+    vec2 baseGlowAxis = glowAxisWidth;
+    if (uArtKeyCount > 0 && uArtKeyMaxWidth > 1.0) glowAxisWidth *= uArtKeyMaxWidth;
     vec4 alphaGlowBand = vec4(0.0);
 #if SA_TEXTURE_ALPHA_OPAQUE == 0
-    if (BEVEL_ALPHA_ENABLED && sourceAlpha > 0.0001) {
+    ${packet ? `if (!LF_RC_IS_SOLID && BEVEL_ALPHA_ENABLED && sourceAlpha > 0.0001) {` : `if (BEVEL_ALPHA_ENABLED && sourceAlpha > 0.0001) {`}
         bands = max(
             bands,
             rcGetAlphaBands(sourceAlpha, configured, glowAxisWidth, alphaGlowBand)
@@ -10979,6 +11443,10 @@ RCBevelGeometry rcPrepareBevel(vec3 surfaceNormal, vec3 tangentU, vec3 tangentV,
         // Linked widths share the relief footprint; Glow may deliberately be
         // wider while the physical bevel normal stays unchanged.
         vec4 glowWidth = vec4(glowAxisWidth.x, glowAxisWidth.x, glowAxisWidth.y, glowAxisWidth.y);
+        rcEdgeD = distanceToEdge;
+        rcEdgeAA = fwidth(distanceToEdge) * 0.75;
+        rcEdgeW = baseGlowAxis.xxyy;
+        rcEdgeKeep = connectedEdgeKeepMask;
         glowBand = rcGetGlowBands(
             distanceToEdge,
             glowWidth,
@@ -11019,7 +11487,9 @@ void rcEvaluateBevelLight(RCBevelGeometry data, vec3 surfaceNormal, vec3 tangent
         localLightDirection
     );
     vec4 longitudinalInfluence;
-    vec4 longitudinalByEdge = rcGetLongitudinalEdgeRamp(
+    ${packet ? `vec4 longitudinalByEdge = rcEvaluateRamp(localLightDirection, longitudinalInfluence);
+
+` : `vec4 longitudinalByEdge = rcGetLongitudinalEdgeRamp(
         vPromoElementUv,
         localLightDirection,
         BEVEL_DIRECTIONAL_GRADIENT_CURVE,
@@ -11063,7 +11533,7 @@ void rcEvaluateBevelLight(RCBevelGeometry data, vec3 surfaceNormal, vec3 tangent
     }
 #endif
 
-#if RC_BLOOM_PASS == 0
+`}#if RC_BLOOM_PASS == 0
     // Bloom only consumes the hot-bevel emission. Strip the ordinary bevel
     // classification from that program before ANGLE parses and lowers it.
     if (classifyBevel) {
@@ -11197,7 +11667,7 @@ bool rcHasGlowBand(RCBevelGeometry data) {
 
 // Project each physical key onto the prepared bevel. A local source peaks
 // nearest its projection on the edge; directional lights use the tangent ramp.
-vec4 rcProjectPhysicalGlow(RCBevelGeometry data, vec3 surfaceNormal, vec3 tangentU,
+${projected ? `` : `vec4 rcProjectPhysicalGlow(RCBevelGeometry data, vec3 surfaceNormal, vec3 tangentU,
     vec3 tangentV, int lightIndex) {
     vec3 keyColor = uLightColor[lightIndex];
     float weight = max(uLightIntensity[lightIndex], 0.0) * max(uLightKeyWeight[lightIndex], 0.0)
@@ -11238,7 +11708,7 @@ vec4 rcProjectPhysicalGlow(RCBevelGeometry data, vec3 surfaceNormal, vec3 tangen
     return vec4(color * opacity, opacity);
 }
 
-void rcFinishPhysicalGlow(vec4 glow, float opacityBudget, out vec3 color, out float opacity) {
+`}void rcFinishPhysicalGlow(vec4 glow, float opacityBudget, out vec3 color, out float opacity) {
     color = glow.a > 0.000001 ? glow.rgb / glow.a : vec3(0.0);
     opacity = glow.a / opacityBudget;
 }
@@ -11250,10 +11720,14 @@ void rcResolveBevel(
     out float lightType, out vec3 glowColor, out float glowOpacity, vec3 sourceColor,
     out RCBevelGeometry data
 ) {
-    data = rcPrepareBevel(surfaceNormal, tangentU, tangentV, sourceAlpha);
+    ${packet ? `rcLongUv = rcRampDomain(tangentU, tangentV);
+    data = rcPrepareBevel(surfaceNormal, tangentU, tangentV, sourceAlpha);` : `data = rcPrepareBevel(surfaceNormal, tangentU, tangentV, sourceAlpha);`}
     bevelNormal = data.normal;
     coverage = data.coverage;
-    bool useFallbackGlow = uArtKeyCount == 0 && max_light_number == 0 &&
+${projected ? `    rcEvaluateBevelLight(data, surfaceNormal, tangentU, tangentV, keyDirection, keyColor,
+        vec3(0.0), false, true, false, lightType, glowColor, glowOpacity);
+}
+` : `    bool useFallbackGlow = uArtKeyCount == 0 && max_light_number == 0 &&
         uArtKeySceneCount == 0 && uPromoKeyEnergy > 0.000001;
     rcEvaluateBevelLight(data, surfaceNormal, tangentU, tangentV, keyDirection, keyColor,
         vec3(0.0), false, true, useFallbackGlow, lightType, glowColor, glowOpacity);
@@ -11264,6 +11738,8 @@ void rcResolveBevel(
     if (uArtKeyCount > 0 && BEVEL_GLOW_ENABLED && rcHasGlowBand(data)) {
         vec3 radiance = vec3(0.0);
         float opacity = 0.0;
+        vec3 faceWeights = data.edgeWeights;
+        vec4 outerBand = data.glowBand;
         // The sampled texture's saturation does not depend on the Art Key.
         // Evaluate this once per fragment instead of expanding the same HSV
         // conversion into all eight unrolled light iterations in ANGLE/FXC.
@@ -11284,6 +11760,14 @@ void rcResolveBevel(
         for (int i = 0; i < 8; i++) {
             if (i >= uArtKeyCount) break;
 #endif
+            float width = abs(uArtKeyWidth[i]); if(width==0.)width=1.;
+            data.glowBand = width == max(uArtKeyMaxWidth, 1.0)
+                ? outerBand : rcArtBandAt(width, BEVEL_GLOW_SOFTNESS);
+            // The bisector of the two planes gives the *same* normal to either
+            // side of a convex edge. Do not change geometry, alpha or the surface
+            // normal. Keep face-local bevel lighting as the compatibility default.
+            bool jointEdge = uArtKeyWidth[i] < 0.0;
+            data.edgeWeights = jointEdge ? vec3(1.0, 1.0, 0.70710678) : faceWeights;
             bool directionalKey = uArtKeyParams[i].x > 0.5;
             vec3 toSource = directionalKey ? uArtKeyVector[i] : uArtKeyVector[i] - vPromoWorldPosition;
             // Included objects still obey the source sphere, per fragment. A
@@ -11296,7 +11780,7 @@ void rcResolveBevel(
             float cutoff = 1.0 - x2 * x2;
             float sourceReach = cutoff * cutoff;
             vec3 direction = rcSafeNormalize(toSource, vec3(0.0, 1.0, 0.0));
-            if (!directionalKey && radius > 0.0001) {
+            if (!jointEdge && !directionalKey && radius > 0.0001) {
                 float areaBlend = clamp(radius / max(sourceDistance + radius, 0.0001), 0.0, 0.88);
                 // A finite source covers a wider family of incident angles. Biasing
                 // toward the surface normal approximates that spread in one sample,
@@ -11321,10 +11805,10 @@ void rcResolveBevel(
     }
 #endif
 }
-
+`}
 `;
 
-        const RELIEF = /* glsl */`
+            const RELIEF = /* glsl */`
 uniform bool TEXTURE_RELIEF_ENABLED;
 uniform float TEXTURE_RELIEF_STRENGTH;
 uniform float TEXTURE_RELIEF_THRESHOLD;
@@ -11757,7 +12241,7 @@ vec3 rcApplyRelief(
     return result;
 }
 `;
-        const TRANSPARENCY = /* glsl */`
+            const TRANSPARENCY = /* glsl */`
 vec3 rcApplyTransparencyColor(vec3 baseColor, float alpha, vec3 surfaceNormal, vec3 viewDirection) {
 #if SA_TEXTURE_ALPHA_TRANSLUCENT == 1
     // One translucent texel selects this variant for the whole atlas.
@@ -11779,7 +12263,7 @@ vec3 rcApplyTransparencyColor(vec3 baseColor, float alpha, vec3 surfaceNormal, v
 }
 `;
 
-        const OUTLINE = /* glsl */`
+            const OUTLINE = /* glsl */`
 uniform bool OUTLINE_ELEMENT_ENABLED, OUTLINE_ALPHA_ENABLED;
 uniform bool OUTLINE_ALPHA_CLAMP_TO_ELEMENT, OUTLINE_ALPHA_DIAGONAL_ONLY;
 uniform bool OUTLINE_CONSTANT_SCREEN_SIZE, OUTLINE_AFFECTED_BY_LIGHT;
@@ -11820,7 +12304,7 @@ vec3 rcApplyOutline(vec3 color, float alpha) {
 #endif
     float mask = OUTLINE_ELEMENT_ENABLED ? max(max(bands.x,bands.y),max(bands.z,bands.w)) : 0.0;
 #if SA_TEXTURE_ALPHA_OPAQUE == 0
-    if (OUTLINE_ALPHA_ENABLED && mask < 1.0 && rcPreparedUvValid) {
+${packet ? `    if (!LF_RC_IS_SOLID && OUTLINE_ALPHA_ENABLED && mask < 1.0 && rcPreparedUvValid) {` : `    if (OUTLINE_ALPHA_ENABLED && mask < 1.0 && rcPreparedUvValid) {`}
             vec2 stepUv = vec2(width)/size;
             float left = rcOutlineNeighbor(vec2(-stepUv.x,0.0),alpha);
             float right = rcOutlineNeighbor(vec2(stepUv.x,0.0),alpha);
@@ -11849,12 +12333,13 @@ vec3 rcApplyOutline(vec3 color, float alpha) {
 }
 `;
 
-        const BEAUTY_MAIN = /* glsl */`
+            const BEAUTY_MAIN = /* glsl */`
 void main() {
     vec2 materialUv = rcMaterialUv();
     vec4 sampledColor = saApplyNativePBRBaseColor(texture2D(map, materialUv));
 #if SA_TEXTURE_ALPHA_OPAQUE == 0
-    if (sampledColor.a <= 0.0 || sampledColor.a < SA_ALPHA_CUTOFF) discard;
+${packet ? `    if (LF_RC_IS_SOLID) sampledColor.a = 1.0;
+    else if (sampledColor.a <= 0.0 || sampledColor.a < SA_ALPHA_CUTOFF) discard;` : `    if (sampledColor.a <= 0.0 || sampledColor.a < SA_ALPHA_CUTOFF) discard;`}
 #else
     sampledColor.a = 1.0;
 #endif
@@ -12205,7 +12690,7 @@ void main() {
             negativeLightDensity += absorption * min(-uLightIntensity[lightIndex] * attenuation * shadow, 64.0);
             continue;
         }
-#if RC_GLOW == 1
+${projected ? `` : `#if RC_GLOW == 1
         if (projectPhysicalGlow) {
             vec4 contribution = rcProjectPhysicalGlow(bevelGeometry, surfaceNormal,
                 tangentU, tangentV, lightIndex);
@@ -12213,7 +12698,7 @@ void main() {
             // Apply the shadow already sampled for this light to its own tint.
             if (glowShadowInfluence > 0.0) shadowedGlow += contribution * shadow;
         }
-#endif
+#endif`}
         if (shadow <= 0.0 || max(normalDotLight, wrappedDiffuse) <= 0.0) continue;
 
         vec3 radiance =
@@ -12336,7 +12821,97 @@ void main() {
     );
     vec3 preGlowLinear = rcApplyOutline(finalLinear + emission, sampledColor.a);
 #if RC_GLOW == 1
-    // Limit overlap to material strength. Keys that miss this edge cannot
+${projected ? `    // Single projection lane. Light, authored Art Key and fallback are exclusive.
+    // Lighting and native shadow eligibility use the original ordered packet.
+    bool rcArt = uArtKeyCount > 0 && BEVEL_GLOW_ENABLED && rcHasGlowBand(bevelGeometry);
+    bool rcFallback = uArtKeyCount == 0 && max_light_number == 0 && uArtKeySceneCount == 0 && uPromoKeyEnergy > 0.000001;
+    if (projectPhysicalGlow || rcArt || rcFallback) {
+        RCBevelGeometry data = bevelGeometry;
+        vec3 textureGlow = sourceAlbedoLinear;
+        if (rcArt && BEVEL_GLOW_MODE == 0 && BEVEL_GLOW_BLEND_MODE >= 23 && BEVEL_GLOW_BLEND_MODE <= 25) {
+            float peak = max(max(textureGlow.r,textureGlow.g),textureGlow.b);
+            float sat = (peak-min(min(textureGlow.r,textureGlow.g),textureGlow.b))/max(peak,0.0001);
+            float shift = BEVEL_GLOW_BLEND_MODE == 23 ? 0.0 : BEVEL_GLOW_SATURATION_SHIFT*BEVEL_GLOW_BLEND_STRENGTH;
+            if (shift > 0.0) shift *= smoothstep(0.0,0.08,sat);
+            textureGlow = mix(vec3(max(peak,0.0001)),textureGlow,clamp(sat+shift,0.0,1.0)/max(sat,0.0001));
+        }
+        vec4 total=vec4(0.0);
+        int count = rcArt ? min(uArtKeyCount,8) : (rcFallback ? 1 : uLightObjectCount);
+        for(int i=0;i<count;++i) {
+            vec3 position=vec3(0.0), direction=keyDirection, tint=keyColor;
+            bool pointSource=false;
+            float weight=1.0, visibility=1.0;
+            if(rcArt) {
+                float width=abs(uArtKeyWidth[i]); if(width==0.0) width=1.0;
+                data.glowBand=width==max(uArtKeyMaxWidth,1.0)?bevelGeometry.glowBand:rcArtBandAt(width,BEVEL_GLOW_SOFTNESS);
+                bool joint=uArtKeyWidth[i]<0.0;
+                data.edgeWeights=joint?vec3(1.0,1.0,0.70710678):bevelGeometry.edgeWeights;
+                position=uArtKeyVector[i];
+                pointSource=!(uArtKeyParams[i].x>0.5);
+                vec3 delta=pointSource?position-vPromoWorldPosition:position;
+                float radius=uArtKeyParams[i].z;
+                float span=pointSource?length(delta):0.0;
+                if(pointSource && span>=radius)continue;
+                float x=pointSource?span/radius:0.0;
+                float x2=x*x;
+                float cutoff=1.0 - x2*x2;
+                weight=max(uArtKeyParams[i].y,0.0)*(cutoff*cutoff);
+                direction=rcSafeNormalize(delta,vec3(0.0,1.0,0.0));
+                if(!joint && pointSource && radius>0.0001){
+                    float areaBlend=clamp(radius/max(span+radius,0.0001),0.0,0.88);
+                    direction=rcSafeNormalize(mix(direction,surfaceNormal,areaBlend),direction);
+                }
+                tint=uArtKeyColor[i];
+                if(BEVEL_GLOW_MODE==0 && uArtKeyTextureMix[i]>0.0) tint=mix(tint,textureGlow,clamp(uArtKeyTextureMix[i],0.0,1.0));
+            } else if(projectPhysicalGlow) {
+                int idx=uLightObjectIndices[i];
+                tint=uLightColor[idx];
+                weight=max(uLightIntensity[idx],0.0)*max(uLightKeyWeight[idx],0.0)*max(max(tint.r,tint.g),tint.b);
+                if(weight<=0.0)continue;
+                int kind=uLightType[idx];
+                vec3 axis=uLightDir[idx];
+                position=uLightPos[idx];
+                pointSource=kind!=SA_LIGHT_DIRECTIONAL;
+                direction=-axis;
+                if(pointSource){
+                    vec3 delta=position-vPromoWorldPosition;
+                    float span=length(delta);
+                    direction=span>0.0001?delta/span:vec3(0.0,1.0,0.0);
+                    float radius=uLightDistance[idx];
+                    if(radius>0.0){
+                        if(span>=radius)continue;
+                        float x=span/radius;
+                        float x2=x*x;
+                        float cutoff=1.0 - x2*x2;
+                        weight*=cutoff*cutoff;
+                    }
+                    if(kind==SA_LIGHT_SPOT){
+                        float outer=uLightOuterCos[idx];
+                        float inner=max(uLightInnerCos[idx],outer+0.0001);
+                        weight*=smoothstep(outer,inner,dot(-direction,axis));
+                    }
+                    vec3 ray; float attenuation;
+                    rcResolveLight(idx,vPromoWorldPosition,ray,attenuation);
+                    if(weight<=0.0||attenuation<=0.0)continue;
+                }
+    #if RC_SHADOWS == 1
+                if(glowShadowInfluence>0.0 && SHADOWS && uShadowStrength>0.0 && uShadowFloor<1.0) visibility=lfGetLightShadow(idx,kind,pixelatedShadowByType);
+    #endif
+            }
+            float unusedType, alpha;
+            vec3 color;
+            rcEvaluateBevelLight(data,surfaceNormal,tangentU,tangentV,direction,tint,position,pointSource,false,true,unusedType,color,alpha);
+            if(rcFallback){edgeGlowColor=color;edgeGlowA=alpha;}
+            if(rcArt) color=max(tint,vec3(0.0));
+            alpha*=weight;
+            vec4 term=vec4(color*alpha,alpha);
+            total+=term;
+            if(projectPhysicalGlow && glowShadowInfluence>0.0)shadowedGlow+=term*visibility;
+        }
+        if(rcArt){edgeGlowA=total.a;edgeGlowColor=total.a>0.000001?total.rgb/total.a:vec3(0.0);}
+        if(projectPhysicalGlow)physicalGlow=total;
+    }
+` : ''}    // Limit overlap to material strength. Keys that miss this edge cannot
     // dilute another key's color or steal its share of the opacity budget.
     float glowOpacityBudget = 1.0;
     if (projectPhysicalGlow) {
@@ -12409,12 +12984,19 @@ void main() {
     );
 #endif
 }`;
-        const BLOOM_MAIN = /* glsl */`
+            const BLOOM_MAIN = /* glsl */`
 void main() {
     vec2 materialUv = rcMaterialUv();
     vec4 sampledColor = saApplyNativePBRBaseColor(texture2D(map, materialUv));
 #if SA_TEXTURE_ALPHA_OPAQUE == 0
-    if (sampledColor.a <= 0.0 || sampledColor.a < SA_ALPHA_CUTOFF) discard;
+${packet ? `    #ifdef LF_RC_PACKET_COVERAGE
+    if (lfRcSolid) {
+#ifdef SA_RENDERCRAFT_RIM_GLOW_KEY
+        sampledColor.a = 1.0;
+#endif
+    } else
+#endif
+    if (sampledColor.a <= 0.0 || sampledColor.a < SA_ALPHA_CUTOFF) discard;` : `    if (sampledColor.a <= 0.0 || sampledColor.a < SA_ALPHA_CUTOFF) discard;`}
 #elif defined(SA_RENDERCRAFT_RIM_GLOW_KEY)
     sampledColor.a = 1.0;
 #endif
@@ -12484,6 +13066,13 @@ void main() {
 #endif
 }`;
 
+            return { BEVEL, RELIEF, TRANSPARENCY, OUTLINE, BEAUTY_MAIN, BLOOM_MAIN };
+        };
+        const referenceKernels = buildSurfaceKernels(false);
+        // Do not allocate experimental source packs on the production route.
+        let packetKernels, projectedKernels;
+        const { BEVEL, RELIEF, TRANSPARENCY } = referenceKernels;
+
         const validateAssembledSource = (fragmentShader, pass = 'beauty') => {
             const errors = [];
             const uniformCounts = new Map();
@@ -12543,6 +13132,9 @@ void main() {
                 runtime,
                 vertexShader: source.vertexShader,
                 fragmentShader: source.fragmentShader,
+                // The artist-facing source remains readable (including .samat export).
+                // Hash and upload the compact form for native Rendercraft rendering.
+                get driverFragmentShader() { return driverSourceFor(source); },
                 sourceValidation: source.sourceValidation
             });
             const cachedSource = sourceCache.get(structuralKey);
@@ -12555,11 +13147,16 @@ void main() {
             sourceCacheMisses++;
             const blendModule = CREATIVE_BLEND;
             // These two modules contain flat, alpha-only preprocessor blocks.
+            const projected = features.rcKernel && features.bevel && features.glow && pass === "beauty";
+            const { BEVEL, OUTLINE, BEAUTY_MAIN, BLOOM_MAIN } = projected ? (projectedKernels ||= buildSurfaceKernels(true, true)) :
+                features.rcKernel ? (packetKernels ||= buildSurfaceKernels(true)) : referenceKernels;
             const selectAlphaEdges = (source, active) => active ? source
                 : source.replace(/\n#if SA_TEXTURE_ALPHA_OPAQUE == 0\n[\s\S]*?\n#endif/g, '');
             const localGeometry = source => specializeLocalGeometry(source, features);
-            const bevelSource = features.dynamicLightLoop && features.glow && pass === 'beauty'
+            // Classic still extracts its standalone helper from BEVEL.
+            const bevelSource = !projected && features.dynamicLightLoop && features.glow && pass === 'beauty'
                 ? specializeArtKeyOpacity(BEVEL) : BEVEL;
+
             const bevelModule = features.bevel ? localGeometry(selectAlphaEdges(bevelSource, features.alphaBevel)) : '';
             const outlineModule = localGeometry(selectAlphaEdges(OUTLINE, features.alphaOutline));
             const defines = [
@@ -12624,6 +13221,7 @@ void main() {
             // deterministic compact assembly. Removing indentation and empty
             // lines reduces parser/link input without brittle identifier mangling.
             let assembledFragment = fragmentParts.filter(Boolean).join('\n');
+            if (assembledFragment.includes('LF_RC_IS_SOLID')) assembledFragment = '#ifdef LF_RC_PACKET_COVERAGE\n#define LF_RC_IS_SOLID lfRcSolid\n#elif SA_TEXTURE_ALPHA_OPAQUE == 1\n#define LF_RC_IS_SOLID true\n#else\n#define LF_RC_IS_SOLID false\n#endif\n' + assembledFragment;
             if (cachedRegularShadows) {
                 assembledFragment = PbrProgramCompiler.prepareRegularShadowCache(assembledFragment, 'rendercraft');
                 if (!assembledFragment.includes('lfPrepareShadowCache(normal, RC_GLOW == 1);') ||
@@ -12673,7 +13271,7 @@ void main() {
             const cachedSources = Array.from(sourceCache.entries()).map(([key, source]) => ({
                 key,
                 vertexChars: source.vertexShader.length,
-                fragmentChars: source.fragmentShader.length
+                fragmentChars: (driverSources.get(source) || source.fragmentShader).length
             }));
             const totalVertexChars = cachedSources.reduce((sum, item) => sum + item.vertexChars, 0);
             const totalFragmentChars = cachedSources.reduce((sum, item) => sum + item.fragmentChars, 0);
@@ -12696,9 +13294,37 @@ void main() {
             });
         };
 
+        // Keep the cheap Classic preview on the very same color, face and
+        // bevel equations, without pulling in Beauty, shadows or post passes.
+        // Select complete GLSL definitions, not prototypes. This runs once
+        // when Classic is registered, never per frame or per key.
+        const classicGlowHelpers = () => {
+            const glslFunction = (source, name) => {
+                const start = source.search(new RegExp('^(?:vec[234]|float|void) ' + name + '\\([^;{]*\\)\\s*\\{', 'm'));
+                const end = source.indexOf('\n}', start);
+                if (start < 0 || end < 0) throw Error('Missing Rendercraft preview helper: ' + name);
+                return source.slice(start, end+2);
+            };
+            return [
+                COMMON.match(/^#define TM_.+$/gm).join('\n'),
+                ...['rcSafeNormalize','rcSRGBToLinear','rcFaceFrame','rcShapeDirectionalGradient']
+                    .map(name => glslFunction(COMMON,name)),
+                ...['rcGetBevelEdgeLightDots','rcGetLongitudinalEdgeRamp','rcGetPointGlowRamp']
+                    .map(name => glslFunction(BEVEL,name)),
+                '#if SA_TEXTURE_ALPHA_OPAQUE == 0',
+                BEVEL.slice(BEVEL.indexOf('vec4 rcGetGlowBands(vec4 distanceToEdge'),BEVEL.indexOf('// Distance to the current texel')),
+                ...['rcAlphaCellDistances','rcSampleAlphaNeighbor','rcGetAlphaBands']
+                    .map(name => glslFunction(BEVEL,name)),
+                '#endif',
+                BEVEL.slice(BEVEL.indexOf('vec4 rcGetGlowBands(\n'),BEVEL.indexOf('// A point source can project')),
+                CREATIVE_BLEND, BEAUTY_COLOR
+            ].join('\n');
+        };
+
         return Object.freeze({
             version: FAMILY_VERSION,
             isRendercraft,
+            classicGlowHelpers,
             resolveFeatures,
             featureKey,
             clearSourceCache: () => sourceCache.clear(),
@@ -12753,8 +13379,7 @@ void main() {
             return Number.isFinite(value) ? value : fallback;
         };
         const isPbr = shader => {
-            const id = shader?.baseMaterialId || shader?.id || '';
-            return PBR_IDS.has(id);
+            return PBR_IDS.has(getMaterialRuntimeProgramId(shader));
         };
         const resolveFeatures = (shader, sourceState = {}) => {
             const lightSlotsRequested = getProgramLightSlotRequest(shader);
@@ -14500,8 +15125,7 @@ vec3 saApplyBlockbenchRenderModeEmission(vec3 litColor, vec3 baseColor, float al
 
         const sourceFamilies = new Set();
         const isLightflowSurface = shader => {
-            const id = shader?.baseMaterialId || shader?.id || '';
-            return SURFACE_IDS.has(id);
+            return SURFACE_IDS.has(getMaterialRuntimeProgramId(shader));
         };
         const resolveFeatures = (shader, sourceState = {}) => {
             const enabled = shader?.uniforms?.uSSREnabled?.value === true &&
@@ -16023,237 +16647,106 @@ ${loops}
         .sa-shader-warmup-preview-feedback::after { transition:none!important; }
     }
 
-    #sa_performance_dialog .dialog_content {
-        padding: 0 !important;
-        overflow: hidden;
-    }
+    #sa_performance_dialog { min-width:0; max-width:calc(100vw - 24px); box-sizing:border-box; }
+    #sa_performance_dialog .dialog_content { margin:0!important; padding:0!important; overflow:hidden; }
     #sa_performance_dialog .sa-performance {
-        display: flex;
-        flex-direction: column;
-        gap: 12px;
-        max-height: min(720px, calc(100vh - 150px));
-        padding: 12px;
-        overflow: auto;
-        scrollbar-gutter: stable;
+        display:flex; flex-direction:column; min-width:0; min-height:0;
+        max-height:min(500px, calc(100vh - 192px)); color:var(--color-text);
+        --sa-perf-radius:var(--lf-radius-control, 8px);
+        --sa-perf-surface:var(--color-ui); --sa-perf-muted:var(--color-subtle_text);
     }
-    #sa_performance_dialog .sa-performance-header {
-        display: flex;
-        align-items: flex-start;
-        justify-content: space-between;
-        gap: 16px;
+    #sa_performance_dialog .sa-performance-tabs { flex:none; margin:0; padding:0 10px; }
+    #sa_performance_dialog .sa-performance-tabs .lf-tabs { width:100%; }
+    #sa_performance_dialog .sa-performance-tabs [role="tab"] { min-width:0; flex:1 1 0; }
+    #sa_performance_dialog .sa-performance-scroll {
+        padding:6px 12px 8px; overflow:auto; min-width:0; min-height:0; scrollbar-gutter:auto;
     }
-    #sa_performance_dialog .sa-performance-note {
-        max-width: 720px;
-        margin: 0;
-        color: var(--color-subtle_text);
-        line-height: 1.4;
+    #sa_performance_dialog .sa-performance-tools {
+        display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap;
+        gap:4px 12px; padding:5px 12px; background:var(--sa-perf-surface);
     }
-    #sa_performance_dialog .sa-performance-refresh {
-        flex: 0 0 auto;
-        min-height: 32px;
-        padding: 5px 10px;
-        border: 1px solid var(--color-border);
-        border-radius: 4px;
-        background: var(--color-ui);
-        color: var(--color-text);
+    #sa_performance_dialog .sa-performance-budget { display:flex; align-items:center; gap:6px; min-width:0; }
+    #sa_performance_dialog .sa-performance-budget.lf-inline-enum { flex:0 1 auto; flex-flow:row nowrap!important; margin:0; padding:0; }
+    #sa_performance_dialog .sa-performance-budget.lf-inline-enum > label { flex:0 0 auto!important; }
+    #sa_performance_dialog .sa-performance-budget > .lf-inline-enum-control { flex:0 1 auto!important; min-width:0; }
+    #sa_performance_dialog .sa-performance-budget .bb-select { min-height:26px; min-width:110px; align-content:center; }
+    #sa_performance_dialog .sa-performance-snapshot { display:flex; gap:8px; align-items:center; }
+    #sa_performance_dialog .sa-performance-stamp { color:var(--sa-perf-muted); font-variant-numeric:tabular-nums; }
+    #sa_performance_dialog .sa-performance-refresh { display:inline-flex; align-items:center; justify-content:center;
+        gap:5px; min-height:26px; padding:0 9px; box-shadow:none; background:var(--color-button); color:var(--color-text);
+        border:none; border-radius:var(--sa-perf-radius); }
+    #sa_performance_dialog .sa-performance-refresh:hover { background:var(--color-light); color:var(--color-text); }
+    #sa_performance_dialog .sa-performance-refresh i { font-size:16px; }
+    #sa_performance_dialog :is(summary,button,.bb-select,[role="tab"]):focus-visible { outline:2px solid var(--color-accent); outline-offset:-2px; }
+    #sa_performance_dialog .sa-performance-page { min-width:0; }
+    #sa_performance_dialog .sa-performance-page > * + * { margin-top:6px; }
+    #sa_performance_dialog .sa-performance-overview { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(132px,100%),1fr));
+        gap:2px; border-radius:var(--sa-perf-radius); overflow:hidden; }
+    #sa_performance_dialog .sa-performance-metric { min-width:0; padding:5px 8px; background:var(--sa-perf-surface); }
+    #sa_performance_dialog .sa-performance-metric span { display:block; }
+    #sa_performance_dialog .sa-performance-label { color:var(--sa-perf-muted); font-size:var(--font-size-small,12px); }
+    #sa_performance_dialog .sa-performance-value { font-variant-numeric:tabular-nums; font-weight:600; font-size:1.2em;
+        margin-top:2px; overflow-wrap:anywhere; }
+    #sa_performance_dialog .sa-performance-unit { font-size:.76em; font-weight:normal; color:var(--sa-perf-muted); }
+    #sa_performance_dialog .sa-performance-limiter { border-radius:var(--sa-perf-radius); padding:5px 8px; background:var(--sa-perf-surface); }
+    #sa_performance_dialog .sa-performance-limiter .sa-performance-next { color:var(--sa-perf-muted); }
+    #sa_performance_dialog .sa-performance-limiter-head { display:flex; align-items:center; gap:7px; }
+    #sa_performance_dialog .sa-performance-limiter-head i { font-size:18px; color:var(--sa-perf-muted); }
+    #sa_performance_dialog .sa-performance-confidence { margin-inline-start:auto; color:var(--sa-perf-muted); font-variant-numeric:tabular-nums; text-align:end; }
+    #sa_performance_dialog .sa-performance-limiter p { margin:3px 0; line-height:1.35; }
+    #sa_performance_dialog .sa-performance-limiter ol { padding-inline-start:18px; margin:5px 0; }
+    #sa_performance_dialog .sa-performance-limiter li + li { margin-top:3px; }
+    #sa_performance_dialog .sa-performance-note, #sa_performance_dialog .sa-performance-empty { color:var(--sa-perf-muted); margin:0; line-height:1.4; }
+    #sa_performance_dialog .sa-performance-empty { padding:8px 0; }
+    #sa_performance_dialog .sa-performance-note:not(:first-child) { margin-top:7px; }
+    #sa_performance_dialog .sa-performance-group { margin:4px 0; min-width:0; }
+    #sa_performance_dialog .sa-performance-group > summary {
+        cursor:pointer; display:flex; gap:7px; align-items:center; list-style:none; min-height:30px;
+        padding:3px 8px; border-radius:calc(var(--sa-perf-radius) - 1px); line-height:1.3;
     }
-    #sa_performance_dialog .sa-performance-refresh:hover {
-        border-color: var(--color-accent);
-        color: var(--color-accent);
+    #sa_performance_dialog .sa-performance-group > summary::-webkit-details-marker { display:none; }
+    #sa_performance_dialog .sa-performance-group > summary > .lf-subsection-title { flex:1 1 auto; min-width:0; overflow-wrap:anywhere; }
+    #sa_performance_dialog .sa-performance-group > summary > i {
+        flex:0 0 16px; width:16px; height:16px; display:inline-grid; place-items:center;
+        margin:0; font-size:16px; line-height:1; color:var(--sa-perf-muted); pointer-events:none;
     }
-    #sa_performance_dialog .sa-performance-limiter {
-        padding: 10px;
-        border: 1px solid var(--color-border);
-        border-radius: 2px;
-        background: var(--color-back);
+    #sa_performance_dialog .sa-performance-group > summary > .sa-performance-caret {
+        transition:transform var(--lf-control-motion,120ms) ease;
     }
-    #sa_performance_dialog .sa-performance-limiter[data-limiter="collecting"] {
-        border-left-color: #d8a522;
+    #sa_performance_dialog .sa-performance-group[open] > summary > .sa-performance-caret { transform:rotate(90deg); }
+    #sa_performance_dialog .sa-performance-count { color:var(--sa-perf-muted); font-variant-numeric:tabular-nums; }
+    #sa_performance_dialog .sa-performance-group > .sa-performance-folder-body {
+        box-sizing:border-box; min-width:0; margin:0; padding:6px 8px 3px; overflow-wrap:anywhere;
     }
-    #sa_performance_dialog .sa-performance-limiter-head {
-        display: flex;
-        align-items: center;
-        gap: 10px;
+    #sa_performance_dialog .sa-performance-folder-body > :is(.sa-performance-note,.sa-performance-empty,.sa-performance-list,.sa-performance-defs) { margin:0; }
+    #sa_performance_dialog .sa-performance-folder-body > * + * { margin-block-start:6px; }
+    #sa_performance_dialog .sa-performance-folder-body > .sa-performance-empty { padding:0; }
+    @media(prefers-reduced-motion:reduce){
+        #sa_performance_dialog .sa-performance-group > summary > .sa-performance-caret { transition:none; }
     }
-    #sa_performance_dialog .sa-performance-limiter-head > .material-icons {
-        flex: 0 0 auto;
-        color: var(--color-accent);
-        font-size: 28px;
-    }
-    #sa_performance_dialog .sa-performance-limiter-title {
-        min-width: 0;
-        flex: 1 1 auto;
-    }
-    #sa_performance_dialog .sa-performance-limiter-title small {
-        display: block;
-        color: var(--color-subtle_text);
-        font-size: 0.78em;
-        font-weight: 600;
-        letter-spacing: 0.04em;
-        text-transform: uppercase;
-    }
-    #sa_performance_dialog .sa-performance-limiter-title strong {
-        display: block;
-        margin-top: 1px;
-        font-size: 1.18em;
-    }
-    #sa_performance_dialog .sa-performance-confidence {
-        flex: 0 0 auto;
-        padding: 4px 8px;
-        border-radius: 2px;
-        background: var(--color-button);
-        font-size: 0.82em;
-        font-variant-numeric: tabular-nums;
-    }
-    #sa_performance_dialog .sa-performance-limiter-summary {
-        margin: 10px 0 12px;
-        color: var(--color-subtle_text);
-        line-height: 1.4;
-    }
-    #sa_performance_dialog .sa-performance-limiter-metrics {
-        display: grid;
-        grid-template-columns: repeat(4, minmax(110px, 1fr));
-        gap: 6px;
-        margin-bottom: 10px;
-    }
-    #sa_performance_dialog .sa-performance-limiter-metrics > div {
-        padding: 7px 9px;
-        border-radius: 4px;
-        background: color-mix(in srgb, var(--color-back) 62%, transparent);
-    }
-    #sa_performance_dialog .sa-performance-limiter-metrics strong,
-    #sa_performance_dialog .sa-performance-limiter-metrics span {
-        display: block;
-    }
-    #sa_performance_dialog .sa-performance-limiter-metrics strong {
-        font-variant-numeric: tabular-nums;
-    }
-    #sa_performance_dialog .sa-performance-limiter-metrics span {
-        margin-top: 1px;
-        color: var(--color-subtle_text);
-        font-size: 0.78em;
-    }
-    #sa_performance_dialog .sa-performance-limiter-actions {
-        margin: 0;
-        padding-left: 20px;
-        color: var(--color-text);
-        line-height: 1.45;
-    }
-    #sa_performance_dialog .sa-performance-grid {
-        display: grid;
-        grid-template-columns: repeat(4, minmax(120px, 1fr));
-        gap: 8px;
-    }
-    #sa_performance_dialog .sa-performance-metric {
-        min-width: 0;
-        padding: 6px 8px;
-        border-bottom: 1px solid var(--color-border);
-        background: var(--color-back);
-    }
-    #sa_performance_dialog .sa-performance-value {
-        display: block;
-        overflow: hidden;
-        color: var(--color-text);
-        font-size: 1.35em;
-        font-weight: 650;
-        font-variant-numeric: tabular-nums;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-    }
-    #sa_performance_dialog .sa-performance-label {
-        display: block;
-        margin-top: 2px;
-        color: var(--color-subtle_text);
-        font-size: 0.86em;
-    }
-    #sa_performance_dialog .sa-performance-section h3 {
-        margin: 0 0 8px;
-        font-size: 1em;
-        font-weight: 650;
-    }
-    #sa_performance_dialog .sa-performance-list {
-        display: flex;
-        flex-direction: column;
-        gap: 6px;
-        margin: 0;
-        padding: 0;
-        list-style: none;
-    }
-    #sa_performance_dialog .sa-performance-list li {
-        display: flex;
-        gap: 8px;
-        align-items: flex-start;
-        padding: 8px 10px;
-        border-left: 3px solid var(--color-border);
-        background: color-mix(in srgb, var(--color-ui) 72%, transparent);
-        line-height: 1.35;
-    }
-    #sa_performance_dialog .sa-performance-list li.warning {
-        border-left-color: #d8a522;
-    }
-    #sa_performance_dialog .sa-performance-list .material-icons {
-        flex: 0 0 auto;
-        font-size: 18px;
-    }
-    #sa_performance_dialog .sa-performance-table-wrap {
-        border: 1px solid var(--color-border);
-        border-radius: 5px;
-        overflow: auto;
-    }
-    #sa_performance_dialog .sa-performance-table {
-        width: 100%;
-        border-collapse: collapse;
-        font-size: 0.91em;
-    }
-    #sa_performance_dialog .sa-performance-table th,
-    #sa_performance_dialog .sa-performance-table td {
-        padding: 8px 10px;
-        border-bottom: 1px solid var(--color-border);
-        text-align: left;
-        vertical-align: middle;
-    }
-    #sa_performance_dialog .sa-performance-table th {
-        position: sticky;
-        top: 0;
-        z-index: 1;
-        background: var(--color-ui);
-        color: var(--color-subtle_text);
-        font-weight: 600;
-    }
-    #sa_performance_dialog .sa-performance-table tr:last-child td {
-        border-bottom: 0;
-    }
-    #sa_performance_dialog .sa-batch-status {
-        display: inline-flex;
-        align-items: center;
-        gap: 5px;
-        white-space: nowrap;
-    }
-    #sa_performance_dialog .sa-batch-status .material-icons {
-        font-size: 17px;
-    }
-    #sa_performance_dialog .sa-batch-status.batched { color: #62c887; }
-    #sa_performance_dialog .sa-batch-status.minimum { color: #e0b64f; }
-    #sa_performance_dialog .sa-batch-status.blocked { color: #df7777; }
-    #sa_performance_dialog details > summary { cursor:pointer; padding:8px 0; color:var(--color-text); font-weight:600; display:flex; align-items:center; gap:6px; list-style:none; }
-    #sa_performance_dialog details > summary::-webkit-details-marker { display:none; }
-    #sa_performance_dialog details > summary::before { content:'chevron_right'; font-family:'Material Icons'; font-size:18px; font-weight:400; line-height:1; }
-    #sa_performance_dialog details[open] > summary::before { content:'expand_more'; }
-    #sa_performance_dialog details > summary:focus-visible { outline:1px solid var(--color-accent); }
-    #sa_performance_dialog .sa-performance-help { min-width:0; flex:1; }
-    #sa_performance_dialog .sa-performance-help > summary { padding:5px 0; font-weight:400; color:var(--color-subtle_text); }
-    #sa_performance_dialog .sa-performance-help p { margin:6px 0 0; }
-    #sa_performance_dialog .sa-performance-limiter-head { flex-wrap:wrap; }
-    @media (max-width: 760px) {
-        #sa_performance_dialog .sa-performance-grid {
-            grid-template-columns: repeat(2, minmax(110px, 1fr));
-        }
-        #sa_performance_dialog .sa-performance-header {
-            flex-direction: column;
-        }
-        #sa_performance_dialog .sa-performance-limiter-metrics {
-            grid-template-columns: repeat(2, minmax(110px, 1fr));
-        }
+    #sa_performance_dialog .sa-performance-defs { margin:3px 4px 7px; display:grid; grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr)); column-gap:20px; }
+    #sa_performance_dialog .sa-performance-defs > div { min-width:0; display:flex; justify-content:space-between; gap:10px; align-items:baseline; border-bottom:1px solid var(--color-border); padding:4px 0; }
+    #sa_performance_dialog .sa-performance-defs dt { min-width:0; color:var(--sa-perf-muted); }
+    #sa_performance_dialog .sa-performance-defs dd { margin:0; font-variant-numeric:tabular-nums; text-align:end; }
+    #sa_performance_dialog .sa-performance-list { list-style:none; margin:4px 5px 8px; padding:0; }
+    #sa_performance_dialog .sa-performance-list li { display:flex; align-items:baseline; gap:6px; line-height:1.35; padding:3px 0; }
+    #sa_performance_dialog .sa-performance-list i { flex:none; font-size:15px; align-self:flex-start; margin-top:2px; color:var(--sa-perf-muted); }
+    #sa_performance_dialog .sa-performance-list .warning i { color:var(--color-warning,var(--color-text)); }
+    #sa_performance_dialog .sa-performance-table-wrap { max-width:100%; overflow-x:auto; }
+    #sa_performance_dialog .sa-performance-table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+    #sa_performance_dialog .sa-performance-table th, #sa_performance_dialog .sa-performance-table td {
+        padding:5px 8px; border-bottom:1px solid var(--color-border); text-align:end; vertical-align:middle; }
+    #sa_performance_dialog .sa-performance-table th { background:var(--sa-perf-surface); color:var(--sa-perf-muted); font-weight:600; }
+    #sa_performance_dialog .sa-performance-table :is(td,th):first-child, #sa_performance_dialog .sa-performance-material td:last-child { text-align:start; overflow-wrap:anywhere; }
+    #sa_performance_dialog .sa-performance-table th:last-child, #sa_performance_dialog .sa-performance-material td:last-child { text-align:start; }
+    #sa_performance_dialog .sa-performance-passes :is(th,td):last-child { text-align:end; }
+    #sa_performance_dialog .sa-batch-status { display:inline-flex; align-items:center; gap:4px; }
+    #sa_performance_dialog .sa-batch-status i { flex:none; color:var(--sa-perf-muted); font-size:16px; }
+    @media(max-width:540px){
+        #sa_performance_dialog .sa-performance-scroll { padding:8px; }
+        #sa_performance_dialog .sa-performance-tools { padding:6px 8px; }
+        #sa_performance_dialog .sa-performance-table :is(th,td) { padding:4px; }
+        #sa_performance_dialog .sa-performance-stamp { font-size:var(--font-size-small,12px); }
     }
     `;
 
@@ -16317,6 +16810,136 @@ ${loops}
         return target;
     }
 
+    function isOwnedVisualShaderGraphMaterial(material) {
+        const owner = material.uniforms?.uVSGGraphOwner;
+        return !!(material.vsgGraphId || (material.isCustom && (
+            (owner?.type === 'float' && Number.isInteger(owner.value) && owner.value >= 0 && owner.value <= 0xffffffff) ||
+            (material.id.startsWith('vsg_material_') && /^\[Graph\]/i.test(material.name))
+        )));
+    }
+
+    // A material's assignment id is not its renderer program family.
+    // Version only the optional recipe, keeping the existing .samat format.
+    const MATERIAL_PROGRAM_RECIPE_VERSION = 1;
+    const MATERIAL_PROGRAM_RECIPE_IDS = new Set([
+        'classic', 'lightflow', 'pbr_metallic_roughness', 'vibrant_visuals_pbr', 'cinematic_craft'
+    ]);
+    const materialProgramRecipeCache = new WeakMap();
+    function normalizeMaterialProgramId(id) {
+        if (id === 'shaded_lightflow') return 'lightflow';
+        if (id === 'luma_forge') return 'cinematic_craft';
+        return id;
+    }
+    const materialProgramText = text => typeof text === 'string' ? text.replace(/\r\n/g, '\n') : '';
+    const sameMaterialProgramText = (a, b) => a === b || materialProgramText(a) === materialProgramText(b);
+
+    function materialProgramSourceSignature(vertex, fragment) {
+        return [vertex, fragment].map(source => {
+            const text = materialProgramText(source);
+            let hash = 2166136261;
+            for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619);
+            return text.length + ':' + (hash >>> 0).toString(16);
+        }).join('/');
+    }
+
+    function normalizePortableMaterialProgramRecipe(value) {
+        if (!value || value.version !== MATERIAL_PROGRAM_RECIPE_VERSION ||
+            !MATERIAL_PROGRAM_RECIPE_IDS.has(value.materialId)) return null;
+        const recipe = {version: MATERIAL_PROGRAM_RECIPE_VERSION, materialId: value.materialId};
+        if (value.materialId === 'classic' || value.materialId === 'cinematic_craft') {
+            if (typeof value.source !== 'string' || !/^\d+:[a-f\d]{1,8}\/\d+:[a-f\d]{1,8}$/.test(value.source)) return null;
+            recipe.source = value.source;
+        }
+        return Object.freeze(recipe);
+    }
+
+    function getUnassembledMaterialProgramId(vertex, fragment) {
+        if (typeof fragment !== 'string' || !fragment.includes('_INLINE_SSR_MODULE')) return '';
+        const source = fragment.replace(/\/\*[\s\S]*?\*\//g, '');
+        // Recognize the exact legacy source ABI, not a material title.
+        // A hand-authored output always wins, even if markers were left behind.
+        const markerCount = name => (source.match(new RegExp('^[ \\t]*// ' + name + '[ \\t]*\\r?$', 'gm')) || []).length;
+        const lightflow = markerCount('SA_LIGHTFLOW_INLINE_SSR_MODULE') === 1 &&
+            markerCount('SA_LIGHTFLOW_COLOR_OUTPUT') === 1;
+        const pbr = markerCount('SA_PBR_INLINE_SSR_MODULE') === 1 &&
+            markerCount('SA_PBR_COLOR_OUTPUT') === 1;
+        if (lightflow === pbr) return '';
+        // PBR's stock fallback is deliberately writable when inline SSR is off.
+        // Strip only the assignment the native compiler is designed to replace.
+        const scan = pbr ? source.replace(
+            /^([ \t]*\/\/ SA_PBR_COLOR_OUTPUT[ \t]*\r?\n)[ \t]*gl_FragColor = vec4\(color, EMISSIVE \? 1\.0 : texel\.a\);[ \t]*\r?$/m,
+            '$1'
+        ) : source;
+        const code = scan.replace(/\/\/[^\r\n]*/g, '');
+        if (/\b(?:gl_FragColor|gl_FragData)\b/.test(code) ||
+            /^[ \t]*(?:layout\s*\([^)]*\)\s*)?out\s+(?:(?:lowp|mediump|highp)\s+)?vec[234]\s+\w+(?:[ \t]*\[[^\]\r\n]*\])?(?:[ \t]*,[ \t]*\w+(?:[ \t]*\[[^\]\r\n]*\])?)*[ \t]*;/m.test(code)) return '';
+        if (!/\bvSA_SSRViewPosition\b/.test(vertex) || !/\bvec4\s+texel\b/.test(code)) return '';
+        if (lightflow) return /\bvec3\s+finalColor\b/.test(code) ? 'lightflow' : '';
+        if (!/\bvec3\s+color\b/.test(code)) return '';
+        return /^#define[ \t]+SA_UNCALIBRATED_VIBRANT_PBR[ \t]+1\b/m.test(code)
+            ? 'vibrant_visuals_pbr' : 'pbr_metallic_roughness';
+    }
+
+    function describePortableMaterialProgram(material) {
+        if (!material || typeof material !== 'object') return null;
+        const {vertex, fragment, programRecipe} = material;
+        const ownerId = material.baseMaterialId || material.id;
+        const cached = materialProgramRecipeCache.get(material);
+        if (cached && cached.vertex === vertex && cached.fragment === fragment && cached.metadata === programRecipe &&
+            cached.ownerId === ownerId && cached.custom === material.isCustom) return cached.result;
+
+        const metadata = normalizePortableMaterialProgramRecipe(programRecipe);
+        let materialId = getUnassembledMaterialProgramId(vertex, fragment);
+        let source;
+        let exact = false;
+        const sameAsBuiltIn = target => {
+            const stock = MaterialManager.materials[target];
+            return !!stock && typeof vertex === 'string' && typeof fragment === 'string' &&
+                sameMaterialProgramText(stock.vertex, vertex) && sameMaterialProgramText(stock.fragment, fragment);
+        };
+        if (materialId) {
+            exact = sameAsBuiltIn(materialId);
+        } else if (typeof fragment === 'string' && fragment.includes('RC_DYNAMIC_LIGHT_LOOP') && sameAsBuiltIn('cinematic_craft')) {
+            // The Rendercraft generator ignores edited GLSL. Recover the
+            // implicit legacy recipe only for an exact match of both stages.
+            materialId = 'cinematic_craft';
+            exact = true;
+        } else if (ownerId === 'classic' && material.isCustom === false && sameAsBuiltIn('classic')) {
+            materialId = 'classic';
+            exact = true;
+        } else if (metadata?.source && materialProgramSourceSignature(vertex, fragment) === metadata.source) {
+            materialId = metadata.materialId;
+            exact = sameAsBuiltIn(materialId);
+            source = metadata.source;
+        }
+        if (materialId === 'classic' || materialId === 'cinematic_craft') {
+            source ||= materialProgramSourceSignature(vertex, fragment);
+        }
+        const result = materialId ? {
+            exact,
+            recipe: Object.freeze({
+                version: MATERIAL_PROGRAM_RECIPE_VERSION, materialId,
+                ...(source ? {source} : {})
+            })
+        } : null;
+        materialProgramRecipeCache.set(material, {vertex, fragment, metadata: programRecipe, ownerId, custom: material.isCustom, result});
+        return result;
+    }
+
+    function getMaterialRuntimeProgramId(material) {
+        if (material?.isMaterialInstanceRender && material.baseMaterial) {
+            return getMaterialRuntimeProgramId(material.baseMaterial);
+        }
+        const id = material?.baseMaterialId || material?.id || material?.name || '';
+        if (material?.isCustom !== true) return id;
+        return describePortableMaterialProgram(material)?.recipe.materialId ||
+            (MATERIAL_PROGRAM_RECIPE_IDS.has(normalizeMaterialProgramId(id)) ? material.id || id : id);
+    }
+
+    function usesExactStockMaterialProgram(material) {
+        return material?.isCustom !== true || describePortableMaterialProgram(material)?.exact === true;
+    }
+
     class FancyShaderMaterial {
         constructor(props) {
             this.id = props.id || guid();
@@ -16326,9 +16949,13 @@ ${loops}
             this.fragment = props.fragment || "";
             this.uniforms = props.uniforms || {};
             this.isCustom = props.isCustom !== undefined ? props.isCustom : true;
+            // Old graph definitions serialized the stock icon. Leave other materials alone.
+            if (this.icon === "schema" && isOwnedVisualShaderGraphMaterial(this)) this.icon = "lightflow:shader_graph";
             if (typeof props.baseMaterialId === 'string' && /^[a-zA-Z0-9_-]{1,96}$/.test(props.baseMaterialId)) {
                 this.baseMaterialId = props.baseMaterialId;
             }
+            const programRecipe = normalizePortableMaterialProgramRecipe(props.programRecipe);
+            if (programRecipe) this.programRecipe = programRecipe;
             this.enableShadows = props.enableShadows !== undefined ? props.enableShadows : false;
             this.overrideOnly = props.overrideOnly === true;
             this.supportsScreenSpaceReflections = props.supportsScreenSpaceReflections !== undefined
@@ -16358,6 +16985,7 @@ ${loops}
                 serializedUniforms[key].value = val;
             }
 
+            const programRecipe = describePortableMaterialProgram(this)?.recipe;
             return {
                 sa_format_version: "2.0",
                 id: this.id,
@@ -16365,6 +16993,7 @@ ${loops}
                 icon: this.icon,
                 isCustom: this.isCustom,
                 ...(this.baseMaterialId ? { baseMaterialId: this.baseMaterialId } : {}),
+                ...(programRecipe ? {programRecipe} : {}),
                 enableShadows: this.enableShadows,
                 supportsScreenSpaceReflections: this.supportsScreenSpaceReflections,
                 screenAccess: this.screenAccess,
@@ -16400,6 +17029,7 @@ ${loops}
                 icon: data.icon,
                 isCustom: data.isCustom,
                 baseMaterialId: data.baseMaterialId,
+                programRecipe: data.programRecipe,
                 enableShadows: data.enableShadows,
                 supportsScreenSpaceReflections: data.supportsScreenSpaceReflections,
                 screenAccess: data.screenAccess,
@@ -16656,13 +17286,17 @@ ${loops}
         },
 
         register(mat) {
-            const isNewMaterial = !this.materials[mat.id];
+            const previous = this.materials[mat.id];
             this.materials[mat.id] = mat;
             this.revalidateMaterialInstancesForMaterial(mat.id, { save: false });
             this.saveCustomMaterials();
             this.saveMaterialInstances();
-            if (isNewMaterial) {
+            if (!previous) {
                 this.dispatchGlobalMaterialListUpdate('add', mat);
+            } else if (previous.name !== mat.name || previous.icon !== mat.icon || previous.overrideOnly !== mat.overrideOnly ||
+                previous.isCustom !== mat.isCustom || previous.vsgGraphId !== mat.vsgGraphId ||
+                previous.uniforms?.uVSGGraphOwner?.value !== mat.uniforms?.uVSGGraphOwner?.value) {
+                this.dispatchGlobalMaterialListUpdate('update', mat);
             }
         },
 
@@ -16881,6 +17515,12 @@ ${loops}
             this.revalidateMaterialInstancesForMaterial(material.id, { save: false });
             ShaderEngine.updateAllUniforms('set_screen_space_reflection_uniform');
             return def;
+        },
+
+        getExposedRendercraftPresetValues(material) {
+            return JSON.stringify(Object.entries(material.uniforms).filter(([, definition]) =>
+                definition.expose === true).map(([name, definition]) =>
+                [name, this.serializeUniformValue(definition.value)]));
         },
 
         serializeUniformValue(value) {
@@ -17275,6 +17915,10 @@ ${loops}
             }
 
             return `${baseName} ${guid().slice(0, 4)}`;
+        },
+
+        getMaterialOverrideIconPresets() {
+            return MATERIAL_OVERRIDE_ICON_PRESETS.map(option => ({...option, label: tl(option.label)}));
         },
 
         normalizeMaterialInstanceIcon(icon, fallbackIcon = 'texture') {
@@ -18445,7 +19089,13 @@ ${loops}
             );
             const alphaStateChanged = ['uSAAlphaMode', 'uSAOpacity'].some(key =>
                 previousRenderMaterial?.uniforms?.[key]?.value !== nextRenderMaterial?.uniforms?.[key]?.value);
-            if (alphaStateChanged) window.LightflowSceneLinks?.refreshTerrainMaterialBatching?.(instance.id);
+            const baseSampler = material => {
+                const def = material?.uniforms?.map;
+                return def?.saLinkedTexture?.map || def?.texture_uuid || def?.textureUuid || null;
+            };
+            const samplerChanged = cause === 'update_material_instance_texture' || cause === 'set_material_instance_map' ||
+                cause === 'reset_material_instance_map' || baseSampler(previousRenderMaterial) !== baseSampler(nextRenderMaterial);
+            if (alphaStateChanged || samplerChanged) window.LightflowSceneLinks?.refreshTerrainMaterialBatching?.(instance.id);
             const users = this.getMaterialInstanceUsers(instance);
             if (!users.length) return false;
             // Blending/depth-write and alpha specialization must be rebuilt as well
@@ -18459,6 +19109,9 @@ ${loops}
                 });
                 return result;
             };
+            // A sampler change can alter Auto's coverage class and must rebind
+            // the depth/distance maps even when both images share a class.
+            if (samplerChanged) return rebuildUsers();
             if (alphaStateChanged) {
                 const alphaCause = 'material_instance_alpha_state';
                 if (ShaderEngine.canUpdateMaterialAlphaUniforms(users, nextRenderMaterial)) {
@@ -18811,7 +19464,9 @@ ${loops}
                     attribute float autoTile;
                     attribute vec4 autoTileBasis;
                     attribute vec2 normalizedFaceUv;
+                    attribute vec2 faceSize;
                     attribute vec2 globalFaceSize;
+                    varying vec2 vClassicKeySize;
                     attribute vec2 uvSize;
 
                      uniform bool SHADE;
@@ -18855,7 +19510,8 @@ ${loops}
                         vAutoTileBasis = autoTileBasis;
 
                          if (saClassicKeyCount > 0) {
-                            vClassicKeyPosition = (modelMatrix * vec4(position, 1.0)).xyz;
+                            vClassicKeySize = faceSize;
+                        vClassicKeyPosition = (modelMatrix * vec4(position, 1.0)).xyz;
                             vClassicKeyNormal = (vec4(normalMatrix * normal, 0.0) * viewMatrix).xyz;
                          }
                          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
@@ -18868,10 +19524,10 @@ ${loops}
                      uniform bool EMISSIVE;
                      uniform vec3 LIGHTCOLOR;
                      uniform int saClassicKeyCount;
-                     uniform vec4 saClassicKeySource[4];
-                     uniform vec4 saClassicKeyColor[4];
-                     uniform vec4 saClassicKeyCone[4];
-                     uniform vec4 saClassicKeyShape[4];
+                     uniform vec4 saClassicKeySource[8];
+                     uniform vec4 saClassicKeyColor[8];
+                     uniform vec4 saClassicKeyCone[8];
+                     uniform vec4 saClassicKeyShape[8];
                      uniform vec4 saClassicKeyRim;
                      varying vec3 vClassicKeyPosition;
                      varying vec3 vClassicKeyNormal;
@@ -18885,72 +19541,201 @@ ${loops}
                      varying float light;
                      varying float lift;
 
-                     vec3 saApplyClassicKeys(vec3 classicColor, vec3 albedo) {
-                        vec3 N = normalize(vClassicKeyNormal) * (gl_FrontFacing ? 1.0 : -1.0);
-                        vec3 tint = vec3(0.0), glow = vec3(0.0);
-                        vec4 band = vec4(0.0);
-                        vec3 U = vec3(0.0), V = vec3(0.0);
-                        if (saClassicKeyRim.x > 0.0 && min(vFaceSize.x, vFaceSize.y) > 0.0) {
-                            vec2 faceUv = clamp(vNormalizedFaceUv, 0.0, 1.0);
-                            vec2 dx = dFdx(vNormalizedFaceUv), dy = dFdy(vNormalizedFaceUv);
-                            vec2 pixel = abs(dx) + abs(dy);
-                            vec2 width = min(vec2(0.25), max(pixel, saClassicKeyRim.x / vFaceSize));
-                            vec2 softWidth = min(width, max(pixel, width * saClassicKeyRim.z));
-                            band = 1.0 - smoothstep(vec4(width - softWidth, width - softWidth),
-                                vec4(width, width) + 0.00001, vec4(faceUv, 1.0 - faceUv));
-                            float orientation = sign(dx.x * dy.y - dx.y * dy.x);
-                            vec3 px = dFdx(vClassicKeyPosition), py = dFdy(vClassicKeyPosition);
-                            vec3 u = (px * dy.y - py * dx.y) * orientation;
-                            vec3 v = (py * dx.x - px * dy.x) * orientation;
-                            U = u * inversesqrt(max(dot(u, u), 1e-20));
-                            V = v * inversesqrt(max(dot(v, v), 1e-20));
-                            band *= abs(orientation);
-                        }
-                        for (int i = 0; i < 4; i++) {
-                            if (i >= saClassicKeyCount) break;
-                            vec4 source = saClassicKeySource[i];
-                            vec4 key = saClassicKeyColor[i];
-                            vec3 L = source.xyz;
-                            float reach = 1.0;
-                            // A zero range encodes directional keys; negative is an unlimited point/spot.
-                            if (source.w != 0.0) {
-                                vec3 delta = source.xyz - vClassicKeyPosition;
-                                float distanceToKey = length(delta);
-                                L = distanceToKey > 0.0001 ? delta / distanceToKey : N;
-                                if (source.w > 0.0) {
-                                    float t = min(1.0, distanceToKey / source.w);
-                                    float cutoff = 1.0 - t * t * t * t;
-                                    reach = cutoff * cutoff;
-                                }
-                                vec4 cone = saClassicKeyCone[i];
-                                if (cone.w >= 0.0) reach *= smoothstep(cone.w,
-                                    max(cone.w + 0.0001, saClassicKeyShape[i].x), dot(-L, cone.xyz));
-                            }
-                            if (reach <= 0.0) continue;
-                            float facing = dot(N, L);
-                            float strength = key.a * reach;
-                            tint += key.rgb * (max(facing, 0.0) * strength);
-                            if (any(greaterThan(band, vec4(0.0)))) {
-                                vec2 along = vec2(dot(U, L), dot(V, L));
-                                vec4 edge = 0.5 * facing + 0.866 * vec4(-along, along);
-                                float threshold = saClassicKeyRim.w;
-                                vec4 lit = band * clamp(edge, 0.0, 1.0) *
-                                    smoothstep(vec4(threshold - 0.15), vec4(threshold + 0.15), edge);
-                                float rim = max(max(lit.x, lit.y), max(lit.z, lit.w));
-                                vec3 rimColor = mix(key.rgb, albedo, saClassicKeyShape[i].y);
-                                glow += rimColor * (rim * strength);
-                            }
-                        }
-                        vec3 influence = min(tint, vec3(1.0));
-                        float peak = max(max(influence.r, influence.g), influence.b);
-                        return classicColor * (1.0 - 0.18 * peak) + influence * (0.25 * albedo + 0.06)
-                            + min(glow * saClassicKeyRim.y, vec3(1.0));
+                     // Same receiver order, bevel geometry, point spread, hotspot and color
+                     // response as Rendercraft. Classic keeps its own low-cost diffuse light.
+                     // Some Classic previews draw the unspecialized material. Keep cutout
+                     // edges there; texture variants supply their own 0/1 before this guard.
+                     #ifndef SA_TEXTURE_ALPHA_OPAQUE
+                     #define SA_TEXTURE_ALPHA_OPAQUE 0
+                     #endif
+                     uniform vec4 saClassicKeyProfile[5];
+                     varying vec2 vClassicKeySize;
+                     #define vPromoElementUv vNormalizedFaceUv
+                     #define vPromoElementSize vClassicKeySize
+                     #define vPromoWorldPosition vClassicKeyPosition
+                     #define vPromoMapUv vUv
+                     #define vPromoGlobalFaceSize vFaceSize
+                     #define vPromoElementUvSize vUvSize
+                     #define vPromoAutoTile vAutoTile
+                     #define BEVEL_ALPHA_ENABLED (saClassicKeyProfile[4].w > 0.0)
+                     #define BEVEL_GLOW_SOFTNESS saClassicKeyRim.z
+                     mat2 rcPreparedUvJacobian;
+                     bool rcPreparedUvValid;
+                     #define uCalibratedLook int(saClassicKeyProfile[3].z)
+                     #define uToneMapping int(saClassicKeyProfile[3].w)
+                     #define uExposure saClassicKeyProfile[4].x
+                     void rcFaceRampDomain(vec3 U, vec3 V, out vec2 uv, out vec2 span) {
+                         uv = clamp(vNormalizedFaceUv, vec2(0.0), vec2(1.0));
+                         span = max(abs(vClassicKeySize), vec2(0.0001));
+                     }
+                     ${RendercraftProgramCompiler.classicGlowHelpers()}
+                     #undef uCalibratedLook
+                     #undef uToneMapping
+                     #undef uExposure
+                     #undef vPromoElementUv
+                     #undef vPromoElementSize
+                     #undef vPromoWorldPosition
+                     #undef vPromoMapUv
+                     #undef vPromoGlobalFaceSize
+                     #undef vPromoElementUvSize
+                     #undef vPromoAutoTile
+                     #undef BEVEL_ALPHA_ENABLED
+                     #undef BEVEL_GLOW_SOFTNESS
+
+                     vec3 saApplyClassicKeys(vec3 classicColor, vec3 albedo, float sourceAlpha) {
+                         vec3 N = rcSafeNormalize(vClassicKeyNormal, vec3(0.0, 1.0, 0.0));
+                         vec4 profile = saClassicKeyProfile[0];
+                         vec4 settings = saClassicKeyProfile[1];
+                         vec4 blend = saClassicKeyProfile[2];
+                         vec2 ratios = saClassicKeyProfile[3].xy;
+                         vec2 size = max(abs(vClassicKeySize), vec2(0.0001));
+                         vec2 local = clamp(vNormalizedFaceUv, 0.0, 1.0) * size;
+                         vec2 width = vec2(saClassicKeyRim.x), bevelWidth = vec2(saClassicKeyProfile[4].z);
+                         if (ratios.x > 0.0) {
+                             vec2 dx = dFdx(local), dy = dFdy(local);
+                             vec2 footprint = vec2(length(vec2(dx.x,dy.x)),length(vec2(dx.y,dy.y)));
+                             bevelWidth = max(bevelWidth, 0.75 * footprint * ratios.x);
+                             if (rcPreparedUvValid) {
+                                 vec2 tx = max(TEXTURE_SIZE, vec2(1.0));
+                                 vec2 faceTexels = max(floor(vec2(length(rcPreparedUvJacobian[0]*tx),
+                                     length(rcPreparedUvJacobian[1]*tx)) + .5),vec2(1.0));
+                                 vec2 repeats = max(abs(lfResolveTextureTiling(vFaceSize, vUvSize, vAutoTile)), vec2(.000001));
+                                 bevelWidth = min(bevelWidth,.49 * size * ratios.x / (faceTexels*repeats));
+                             }
+                             width = bevelWidth * ratios.y;
+                         }
+                         vec4 distances = vec4(local.x, size.x-local.x, local.y, size.y-local.y);
+                         float outerWidth = max(saClassicKeyShape[0].z, 1.0);
+                         vec2 outer = width * outerWidth;
+                         vec4 band = rcGetGlowBands(distances, outer.xxyy, saClassicKeyRim.z);
+                         #if SA_TEXTURE_ALPHA_OPAQUE == 0
+                         if (saClassicKeyProfile[4].w > 0.0 && saClassicKeyRim.x > 0.0) {
+                             vec4 alphaGlow;
+                             rcGetAlphaBands(sourceAlpha, bevelWidth, outer, alphaGlow);
+                             band = max(band, alphaGlow);
+                         }
+                         #endif
+                         rcEdgeD = distances;
+                         rcEdgeAA = fwidth(distances)*.75;
+                         rcEdgeW = width.xxyy;
+                         rcEdgeKeep = vec4(1.0);
+                         vec4 outerBand = band;
+                         bool hasBand = saClassicKeyRim.x > 0.0 && min(vClassicKeySize.x,vClassicKeySize.y) > 0.0 &&
+                             any(greaterThan(band, vec4(0.0)));
+                         vec3 U, V;
+                         rcFaceFrame(N, U, V);
+                         bool art = saClassicKeyShape[0].z > .5;
+                         // Interior pixels don't need to visit any authored Art Key.
+                         if (art && !hasBand) return classicColor;
+                         float slope = clamp(profile.x * 0.5, 0.0, 1.0);
+                         float side = slope * .70710678;
+                         vec2 weights = vec2(1.0 - slope + side, side);
+                         vec3 edgeWeights = vec3(weights, inversesqrt(max(dot(weights, weights), .000001)));
+                         vec3 surface = rcSRGBToLinear(albedo);
+                         vec3 textureGlow = surface;
+                         int blendMode = int(settings.z);
+                         if (settings.y < .5 && blendMode >= 23 && blendMode <= 25) {
+                             float peak = max(max(surface.r, surface.g), surface.b);
+                             float sat = (peak-min(min(surface.r,surface.g),surface.b))/max(peak,.0001);
+                             float shift = blendMode == 23 ? 0.0 : blend.z*blend.x;
+                             if (shift>0.0) shift *= smoothstep(0.0,.08,sat);
+                             textureGlow = mix(vec3(max(peak,.0001)),surface,clamp(sat+shift,0.0,1.0)/max(sat,.0001));
+                         }
+                         vec3 tinted = vec3(0.0), radiance = vec3(0.0);
+                         float opacity = 0.0;
+                         #if __VERSION__ >= 300
+                         for (int i = 0; i < min(saClassicKeyCount,8); ++i) {
+                         #else
+                         for (int i = 0; i < 8; ++i) {
+                             if (i >= saClassicKeyCount) break;
+                         #endif
+                             vec4 source = saClassicKeySource[i], key = saClassicKeyColor[i];
+                             // For Art Keys the spot cone is disabled; X carries edge mode.
+                             bool jointEdge = art && saClassicKeyShape[i].x > .5;
+                             vec3 L = source.xyz;
+                             float reach = 1.0;
+                             if (source.w != 0.0) {
+                                 vec3 delta = source.xyz - vClassicKeyPosition;
+                                 float distanceToKey = length(delta);
+                                 L = rcSafeNormalize(delta, vec3(0.0, 1.0, 0.0));
+                                 if (source.w > 0.0) {
+                                     if (distanceToKey >= source.w) continue;
+                                     float t = distanceToKey / source.w;
+                                     float t2 = t*t, cutoff = 1.0 - t2*t2;
+                                     reach = cutoff * cutoff;
+                                     if (art && !jointEdge) {
+                                         float spread = clamp(source.w/max(distanceToKey+source.w,.0001),0.0,.88);
+                                         L = rcSafeNormalize(mix(L,N,spread),L);
+                                     }
+                                 }
+                                 vec4 cone = saClassicKeyCone[i];
+                                 if (cone.w >= 0.0) reach *= smoothstep(cone.w,
+                                     max(cone.w+.0001,saClassicKeyShape[i].x),dot(-L,cone.xyz));
+                             }
+                             if (reach <= 0.0) continue;
+                             if (!art) tinted += key.rgb * (max(dot(N,L),0.0) * key.a/(1.0+key.a) * reach);
+                             if (!hasBand) continue;
+                             float factor = saClassicKeyShape[i].w;
+                             band = factor == outerWidth ? outerBand : rcArtBandAt(factor, saClassicKeyRim.z);
+                             vec2 direction;
+                             vec4 edge = rcGetBevelEdgeLightDots(N,U,V,L,jointEdge ? vec3(1.0,1.0,.70710678) : edgeWeights,direction);
+                             vec4 lit = clamp(edge,0.0,1.0);
+                             if (saClassicKeyProfile[4].y < .5) {
+                                 vec3 sideNormal = rcSafeNormalize(N-U*band.x+U*band.y-V*band.z+V*band.w,N);
+                                 lit = vec4(clamp(dot(rcSafeNormalize(mix(N,sideNormal,slope),N),L),0.0,1.0));
+                             }
+                             vec4 energy = mix(vec4(1.0), lit, profile.y);
+                             if (settings.x > 0.0) {
+                                 vec4 ramp;
+                                 if (source.w != 0.0) ramp = rcGetPointGlowRamp(U,V,source.xyz,profile.z);
+                                 else {
+                                     vec4 influence;
+                                     vec4 edgeRamp = rcGetLongitudinalEdgeRamp(vNormalizedFaceUv,direction,profile.z,influence);
+                                     ramp = mix(vec4(1.0),edgeRamp,influence);
+                                 }
+                                 energy *= mix(vec4(1.0),ramp,settings.x);
+                             }
+                             float threshold = saClassicKeyRim.w;
+                             vec4 gate = smoothstep(vec4(threshold-.15),vec4(threshold+.15),edge);
+                             vec4 coverage = band * pow(clamp(energy*gate,0.0,1.0),vec4(max(profile.w,.25)));
+                             float alpha = max(max(coverage.x,coverage.y),max(coverage.z,coverage.w)) * saClassicKeyRim.y * key.a * reach;
+                             if (!art) alpha *= max(max(key.r,key.g),key.b);
+                             vec3 glow = settings.y > .5 ? key.rgb : mix(key.rgb,textureGlow,saClassicKeyShape[i].y);
+                             radiance += max(glow,vec3(0.0))*alpha;
+                             opacity += alpha;
+                         }
+                         if (!art) {
+                             vec3 tint = min(tinted,vec3(1.0));
+                             float peak = max(max(tint.r,tint.g),tint.b);
+                             classicColor = classicColor*(1.0-.18*peak)+tint*(.25*albedo+.06);
+                         }
+                         if (opacity <= .000001) return classicColor;
+                         vec3 color = radiance / opacity;
+                         if (!art) opacity = min(opacity,saClassicKeyRim.y);
+                         vec3 base = rcSRGBToLinear(classicColor);
+                         vec3 result;
+                         if (settings.y > .5) result = mix(base,color,clamp(opacity,0.0,1.0));
+                         else {
+                             vec3 origin = settings.w > .5 ? base : surface;
+                             vec3 mixed = rcCreativeGlowBlend(origin,color,opacity,blendMode,blend.x,blend.y,blend.z,blend.w);
+                             result = settings.w > .5 ? mixed : base + max(mixed - origin,vec3(0.0));
+                         }
+                         // Preserve the unlit Classic surface, not a second complete Beauty pass.
+                         vec3 display = rcLinearToSRGB(rcToneMap(result));
+                         vec3 delta = display - rcLinearToSRGB(rcToneMap(base));
+                         // Ease from Classic into the calibrated display response as the
+                         // highlight takes over. The base never changes at zero energy.
+                         vec3 energy = abs(result-base);
+                         float hit = smoothstep(0.0,.18,max(energy.r,max(energy.g,energy.b)));
+                         return clamp(mix(classicColor+delta,display,hit),0.0,1.0);
                      }
 
                      void main() {
                         vec2 materialUv = vUv;
                         mat2 localToAtlas;
-                        if (lfResolveUv(vNormalizedFaceUv, vUv, vAutoTileBasis, localToAtlas)) {
+                        rcPreparedUvValid = lfResolveUv(vNormalizedFaceUv, vUv, vAutoTileBasis, localToAtlas);
+                        rcPreparedUvJacobian = localToAtlas;
+                        if (rcPreparedUvValid) {
                             // MSAA can evaluate the pixel center outside the covered
                             // face. Keep that extrapolation inside its own UV island
                             // before repeating, without shrinking the model's UVs.
@@ -18986,7 +19771,7 @@ ${loops}
                         }
 
                         if (saClassicKeyCount > 0 && !EMISSIVE) {
-                            gl_FragColor.rgb = saApplyClassicKeys(gl_FragColor.rgb, color.rgb);
+                            gl_FragColor.rgb = saApplyClassicKeys(gl_FragColor.rgb, color.rgb, color.a);
                         }
                         if (lift > 0.2) {
                             gl_FragColor.rg *= vec2(0.6, 0.7);
@@ -19002,11 +19787,12 @@ ${loops}
                     "AUTO_TILE": { type: "bool", value: false, expose: true },
                     "TILING": { type: "vec2", value: new THREE.Vector2(1, 1), expose: true, min: 0.1, max: 10.0, step: 0.1 },
                     saClassicKeyCount: { type: 'int', value: 0, expose: false },
-                    saClassicKeySource: { type: 'vec4[4]', value: Array(16).fill(0), expose: false },
-                    saClassicKeyColor: { type: 'vec4[4]', value: Array(16).fill(0), expose: false },
-                    saClassicKeyCone: { type: 'vec4[4]', value: Array(16).fill(0), expose: false },
-                    saClassicKeyShape: { type: 'vec4[4]', value: Array(16).fill(0), expose: false },
+                    saClassicKeySource: { type: 'vec4[8]', value: Array(32).fill(0), expose: false },
+                    saClassicKeyColor: { type: 'vec4[8]', value: Array(32).fill(0), expose: false },
+                    saClassicKeyCone: { type: 'vec4[8]', value: Array(32).fill(0), expose: false },
+                    saClassicKeyShape: { type: 'vec4[8]', value: Array(32).fill(0), expose: false },
                     saClassicKeyRim: { type: 'vec4', value: new THREE.Vector4(), expose: false },
+                    saClassicKeyProfile: { type: 'vec4[5]', value: [0.88,1,1.35,1.63, 1,0,24,0, 4,2,.2,1, 0,0,0,7, 1,1,0,0], expose: false },
                     "TEXTURE_SIZE": { type: "vec2", value: new THREE.Vector2(16, 16), expose: false }
                 }
             });
@@ -21700,6 +22486,9 @@ void main() {
                 uArtKeySceneCount: { type: 'int', value: 0, expose: false },
                 uArtKeyVector: { type: 'vec3v', value: Array.from({length: 8}, () => new THREE.Vector3()), expose: false },
                 uArtKeyColor: { type: 'vec3v', value: Array.from({length: 8}, () => new THREE.Vector3()), expose: false },
+                
+                uArtKeyWidth: { type: 'floatv', value: Array(8).fill(1), expose: false },
+                uArtKeyMaxWidth: { type: 'float', value: 1, expose: false },
                 uArtKeyTextureMix: { type: 'floatv', value: Array(8).fill(0), expose: false },
                 uArtKeyParams: { type: 'vec3v', value: Array.from({length: 8}, () => new THREE.Vector3()), expose: false },
                 uLightKeyWeight: { type: 'floatv', value: Array(16).fill(1), expose: false },
@@ -21940,6 +22729,12 @@ void main() {
             this.materials['pbr_metallic_roughness'] = pbrMetallicRoughness;
             this.materials['vibrant_visuals_pbr'] = vibrantVisualsPbr;
             this.materials['cinematic_craft'] = cinematicCraft;
+            this.defaultRendercraftPreset = Object.freeze({
+                material: cinematicCraft,
+                vertex: cinematicCraft.vertex,
+                fragment: cinematicCraft.fragment,
+                uniforms: this.getExposedRendercraftPresetValues(cinematicCraft)
+            });
             // Classic and Lightflow provide the visible surface. Each override
             // chooses alpha coverage or a depth-tested geometry extrusion.
             const createToonOutlineUniforms = base => {
@@ -22262,7 +23057,7 @@ void main() {
 
         pruneInactivePreviews(activePreviews) {
             this.states.forEach((state, preview) => {
-                if (activePreviews.has(preview)) return;
+                if (activePreviews.has(preview) || preview.keepWorkspaceScreenCapture?.()) return;
                 this.releasePreview(preview, {
                     contextLost: !!LightflowRendererCore.getCapabilities(state?.renderer)?.lost
                 });
@@ -22799,39 +23594,41 @@ void main() {
         },
 
         capturePreview(preview, activeMaterials = null, options = {}) {
-            if (this.disposed || !preview?.renderer || !Canvas?.scene) return false;
+            const sourceScene = options.workspaceScene || Canvas?.scene;
+            if (this.disposed || !preview?.renderer || !sourceScene) return false;
             const materials = Array.isArray(activeMaterials) ? activeMaterials : this.collectActiveMaterials();
             if (!materials.length) return false;
             const state = this.getPreviewState(preview);
             if (!state || state.capturing) return false;
-            state.capturing = true;
             const renderer = state.renderer;
             const camera = options.camera || preview.camera;
-            // When capture is triggered immediately before the consuming scene
-            // draw, this snapshot is the exact destination target + viewport of
-            // that draw. It also gives us the state to restore after capture.
+            // Snapshot the exact destination and its physical viewport.
             const rendererState = options.rendererState || LightflowRendererCore.snapshotRendererState(renderer);
-            this.resizeTarget(state, rendererState);
-            const previousBackground = Canvas.scene.background;
+            const previousBackground = sourceScene.background;
             const previousShadowAutoUpdate = renderer.shadowMap?.autoUpdate;
             const previousShadowNeedsUpdate = renderer.shadowMap?.needsUpdate;
             const shadowLightStates = [];
-            Canvas.scene.traverse?.(object => {
-                if (!object?.shadow) return;
-                shadowLightStates.push({ shadow: object.shadow, needsUpdate: object.shadow.needsUpdate });
-                object.shadow.needsUpdate = false;
-            });
-            if (renderer.shadowMap) {
-                renderer.shadowMap.autoUpdate = false;
-                renderer.shadowMap.needsUpdate = false;
-            }
-            const suppressed = this.suppressScreenReaders(Canvas.scene);
+            let suppressed = [];
             let succeeded = false;
+            state.capturing = true;
             try {
+                this.resizeTarget(state, rendererState);
+                sourceScene.traverse?.(object => {
+                    if (!object?.shadow) return;
+                    shadowLightStates.push({ shadow: object.shadow, needsUpdate: object.shadow.needsUpdate });
+                    object.shadow.needsUpdate = false;
+                });
+                if (renderer.shadowMap) {
+                    renderer.shadowMap.autoUpdate = false;
+                    renderer.shadowMap.needsUpdate = false;
+                }
+                suppressed = this.suppressScreenReaders(sourceScene);
                 camera?.updateMatrixWorld?.(true);
                 renderer.autoClear = true;
                 renderer.setScissorTest?.(false);
-                Canvas.scene.background = null;
+                // Keep the authored sample backdrop; the project's existing
+                // transparent capture policy stays unchanged.
+                if (!options.workspaceScene) sourceScene.background = null;
                 // setRenderTarget() applies captureTarget.viewport directly in physical
                 // pixels. Do NOT follow this with renderer.setViewport(): in Three r129
                 // that API multiplies by pixelRatio and would double-apply DPI scaling.
@@ -22841,7 +23638,7 @@ void main() {
                 const renderScene = typeof options.renderScene === 'function'
                     ? options.renderScene
                     : ((scene, renderCamera) => renderer.render(scene, renderCamera));
-                renderScene(Canvas.scene, camera);
+                renderScene(sourceScene, camera);
                 state.frameId += 1;
                 succeeded = true;
                 state.captureFailureReported = false;
@@ -22852,7 +23649,7 @@ void main() {
                 }
             } finally {
                 LightflowRendererCore.restoreRendererState(renderer, rendererState);
-                Canvas.scene.background = previousBackground;
+                sourceScene.background = previousBackground;
                 this.restoreSuppressed(suppressed);
                 shadowLightStates.forEach(entry => { entry.shadow.needsUpdate = entry.needsUpdate; });
                 if (renderer.shadowMap) {
@@ -25288,6 +26085,15 @@ void main() {
                         ? ['Lightflow_FrameSceneColorHistory', 'Lightflow_FrameSurfaceHistory', 'Lightflow_FrameEmissionHistory', 'Lightflow_FrameRimGlowHistory', 'Lightflow_FrameRimDepthHistory'][index]
                         : ['Lightflow_FrameSceneColor', 'Lightflow_FrameSurface', 'Lightflow_FrameEmission', 'Lightflow_FrameRimGlow', 'Lightflow_FrameRimDepth'][index];
                 });
+                // r129 builds a linear program key for an MRT array, but its
+                // per-draw check reads target.texture.encoding directly. Keep
+                // those reads consistent on our own linear attachment arrays.
+                if (THREE.REVISION === '129' && Array.isArray(target.texture) &&
+                    THREE.LinearEncoding !== undefined && !('encoding' in textures)) {
+                    Object.defineProperty(textures, 'encoding', {
+                        value: THREE.LinearEncoding, configurable: true, writable: true
+                    });
+                }
                 return target;
             };
             const createSceneTarget = (attachmentCount = 1, history = false) => {
@@ -28168,14 +28974,14 @@ void main() {
             return true;
         },
 
-        getJoinAttributeSignature(attribute) {
+        getJoinAttributeSignature(attribute, version) {
             if (!attribute) return '';
             if (!this.joinAttributeIds) {
                 this.joinAttributeIds = new WeakMap();
                 this.nextJoinAttributeId = 1;
             }
             if (!this.joinAttributeIds.has(attribute)) this.joinAttributeIds.set(attribute, this.nextJoinAttributeId++);
-            return `${this.joinAttributeIds.get(attribute)}:${attribute.count}:${attribute.itemSize}:${attribute.normalized ? 1 : 0}:${attribute.version ?? attribute.data?.version ?? 0}`;
+            return `${this.joinAttributeIds.get(attribute)}:${attribute.count}:${attribute.itemSize}:${attribute.normalized ? 1 : 0}:${version ?? attribute.version ?? attribute.data?.version ?? 0}`;
         },
 
         getSceneSignature() {
@@ -28649,7 +29455,13 @@ void main() {
             this.terrainBakeCache ||= new WeakMap();
             const signature = meshes.map(mesh => {
                 mesh.updateWorldMatrix(true, false);
-                return [mesh.geometry.uuid, ['position','normal','uv','bedrockTileUv'].map(name => this.getJoinAttributeSignature(mesh.geometry.getAttribute(name))),
+                return [mesh.geometry.uuid, ['position','normal','uv','bedrockTileUv'].map(name => {
+                    const attribute = mesh.geometry.getAttribute(name);
+                    // Moving to the next frame of a strip translates UVs, but
+                    // does not change the connected edges or the UV scale.
+                    const frame = name === 'uv' && attribute?.bedrockFlipbookRevision;
+                    return this.getJoinAttributeSignature(attribute, frame && frame.upload === attribute.version ? frame.layout : undefined);
+                }),
                     this.getJoinAttributeSignature(mesh.geometry.index), mesh.matrixWorld.toArray(), layerByMesh?.get(mesh),
                     mesh.geometry.userData.saLogicalFaceRanges?.map(range => [range.start,range.count,range.cursors,range.materialIndex,range.noTextureRepeat]), mesh.geometry.groups];
             });
@@ -28677,9 +29489,16 @@ void main() {
                 }
                 baker.rebuild();
                 if (baker.stats.overflowFaces || baker.stats.attributeConflicts) throw new Error('Terrain connected clip exceeds its atlas or vertex ownership budget.');
+                const byMesh = new Map();
+                for (const face of baker.bakedFaces) {
+                    if (!face.target || !(face.row >= 0)) continue;
+                    let list = byMesh.get(face.mesh);
+                    if (!list) byMesh.set(face.mesh, list = []);
+                    list.push(face);
+                }
                 for (const element of elements) {
                     const mesh = element.mesh, inverse = mesh.matrixWorld.clone().invert();
-                    const faces = baker.bakedFaces.filter(face => face.mesh === mesh && face.target && face.row >= 0);
+                    const faces = byMesh.get(mesh) || [];
                     const resolution = baker.stats.resolution, data = new Uint8Array(faces.length*resolution*4);
                     const records = faces.map((face, index) => {
                         const x = (face.row % baker.textureLayout.y)*(baker.textureSize.x/baker.textureLayout.y), y = Math.floor(face.row/baker.textureLayout.y);
@@ -29580,7 +30399,7 @@ void main() {
             }
             let columns = Math.max(
                 1,
-                Math.floor(maximumTextureSize / (resolution + 4))
+                Math.floor(maximumTextureSize / resolution)
             );
             columns = Math.min(columns, Math.max(1, targetFaces.length));
             let supportedFaces = columns * maximumTextureSize;
@@ -29591,7 +30410,7 @@ void main() {
                 resolution = Math.max(64, Math.floor(resolution / 2));
                 columns = Math.max(
                     1,
-                    Math.floor(maximumTextureSize / (resolution + 4))
+                    Math.floor(maximumTextureSize / resolution)
                 );
                 supportedFaces = columns * maximumTextureSize;
             }
@@ -29604,9 +30423,8 @@ void main() {
                 columns,
                 Math.max(1, activeTargetFaces.length)
             );
-            const stride = resolution + 4;
             const width = activeTargetFaces.length
-                ? stride * textureColumns
+                ? resolution * textureColumns
                 : 1;
             const height = activeTargetFaces.length
                 ? Math.ceil(activeTargetFaces.length / textureColumns)
@@ -29657,7 +30475,7 @@ void main() {
             activeTargetFaces.forEach(face => {
                 const textureColumn = face.row % textureColumns;
                 const textureRow = Math.floor(face.row / textureColumns);
-                const byteOffset = (textureRow * width + textureColumn * stride) * 4;
+                const byteOffset = (textureRow * width + textureColumn * resolution) * 4;
 
                 if (face.bakedClip) {
                     const baked = face.bakedClip;
@@ -29822,7 +30640,7 @@ void main() {
 
                     for (let sample = 0; sample < resolution; sample++) {
                         const sampleColumn =
-                            textureColumn * stride +
+                            textureColumn * resolution +
                             sample;
                         if (mask[sample]) {
                             const texel = (
@@ -29846,32 +30664,6 @@ void main() {
                     coplanar: coplanarClippedSamples - initialCounts[1], concave: concaveClippedSamples - initialCounts[2] });
             });
 
-            let compactClipAxes = 0;
-            activeTargetFaces.forEach(face => {
-                const base = (Math.floor(face.row / textureColumns) * width + (face.row % textureColumns) * stride) * 4;
-                const simple = [];
-                for (let channel = 0; channel < 4; channel++) {
-                    let start = 65534, end = 0, runs = 0, previous = false, binary = true;
-                    for (let sample = 0; sample < resolution; sample++) {
-                        const value = data[base + sample * 4 + channel];
-                        const active = value === 255;
-                        if (value !== 0 && !active) binary = false;
-                        if (active) {
-                            if (!previous) { runs++; start = sample; }
-                            end = sample;
-                        }
-                        previous = active;
-                    }
-                    if (runs > 1 || !binary) start = 65535;
-                    simple.push(start !== 65535);
-                    const meta = base + (resolution + channel) * 4;
-                    data[meta] = start >>> 8;
-                    data[meta + 1] = start & 255;
-                    data[meta + 2] = end >>> 8;
-                    data[meta + 3] = end & 255;
-                }
-                compactClipAxes += Number(simple[0] && simple[1]) + Number(simple[2] && simple[3]);
-            });
             this.assignConnectedRampDomains(
                 targetFaces,
                 findConnectedRoot
@@ -29915,7 +30707,6 @@ void main() {
                 ...this.faceSpatialStats,
                 rowReuses,
                 rowBuilds,
-                compactClipAxes,
                 textureUploaded,
                 textureReallocated: !sameLayout,
                 bakedFaces: targetFaces.filter(face => face.bakedClip).length,
@@ -32903,6 +33694,28 @@ void main() {
                 ? ShaderEngine.configureRenderBatchAtlasAuxMaterial(maskMaterial, sourceMaterial) : maskMaterial;
         },
 
+        // The auxiliary halo pass uses the same alpha-class binding as beauty,
+        // but has no transparency response. Keep its framebuffer and culling.
+        prepareRcHaloPacket(source, packet) {
+            if (!packet || !source.includes('#define RC_BLOOM_PASS 1') ||
+                !source.includes('#define RC_DYNAMIC_LIGHT_LOOP 1') ||
+                !source.includes('#ifdef LF_RC_PACKET_COVERAGE') ||
+                !source.includes('if(!LF_RC_IS_SOLID&&BEVEL_ALPHA_ENABLED') ||
+                !source.includes('#define SA_TEXTURE_ALPHA_OPAQUE ') ||
+                (source.match(/\bSA_TEXTURE_ALPHA_TRANSLUCENT\b/g) || []).length !== 1 ||
+                !source.includes('if(sampledColor.a<=0.0||sampledColor.a<SA_ALPHA_CUTOFF)discard;')) return source;
+            return source.replace(/#define SA_TEXTURE_ALPHA_OPAQUE [01]/,
+                    '#define SA_TEXTURE_ALPHA_OPAQUE 0\n#define LF_RC_PACKET_COVERAGE 1\nuniform bool lfRcSolid;')
+                .replace('#define SA_TEXTURE_ALPHA_TRANSLUCENT 1','#define SA_TEXTURE_ALPHA_TRANSLUCENT 0');
+        },
+        normalizeRcHaloPrefix(shader, renderer) {
+            if (String(THREE.REVISION) !== '129' || !renderer?.capabilities?.isWebGL2 ||
+                !shader.fragmentShader.includes('#define LF_RC_PACKET_COVERAGE 1') ||
+                !shader.fragmentShader.includes('#define RC_BLOOM_PASS 1') ||
+                !shader.defines?.SA_RENDERCRAFT_RIM_GLOW || shader.flipSided ||
+                /\b(?:DOUBLE_SIDED|FLIP_SIDED|ALPHATEST)\b/.test(shader.vertexShader + shader.fragmentShader)) return;
+            shader.doubleSided = false;
+        },
         getGlowHaloMaskMaterial(sourceMaterial) {
             const recipe = sourceMaterial.userData?.lightflowProgramRecipe;
             // Both Key and default Creative Glow use the compact albedo/bevel
@@ -32919,7 +33732,8 @@ void main() {
             if (!passSource?.fragmentShader?.includes('SA_RENDERCRAFT_RIM_GLOW')) return this.discardMaterial;
             let material = this.glowMaskMaterialCache.get(sourceMaterial);
             const preparedShadowSource = material?.saGlowPreparedShadowSource;
-            const sourceUnchanged = preparedShadowSource?.source === passSource.fragmentShader;
+            const packet = lightweightGlow && !!sourceMaterial.uniforms?.lfRcSolid;
+            const sourceUnchanged = preparedShadowSource?.source === passSource.fragmentShader && preparedShadowSource.packet === packet;
             const usesShadowFilters = sourceUnchanged
                 ? preparedShadowSource.usesShadowFilters
                 : passSource.fragmentShader.includes('LF_ARTISTIC_SHADOW_MODULE');
@@ -32928,7 +33742,7 @@ void main() {
                 : 0;
             const fragmentShader = sourceUnchanged && preparedShadowSource.features === filterFeatures
                 ? preparedShadowSource.fragmentShader
-                : decorateLightflowShadowFilters(passSource.fragmentShader, filterFeatures);
+                : this.prepareRcHaloPacket(decorateLightflowShadowFilters(passSource.fragmentShader, filterFeatures), packet);
             if (!material || material.userData?.saGlowHaloMask !== true) {
                 if (material) {
                     material.dispose();
@@ -32948,6 +33762,7 @@ void main() {
                     side: sourceMaterial.side
                 });
                 material.name = 'SA_RendercraftGlowHaloMask';
+                if (globalThis.ShaderEngine?.rcPacketExperiment && packet) material.onBeforeCompile = this.normalizeRcHaloPrefix;
                 material.toneMapped = false;
                 material.userData.saGlowHaloMask = true;
                 this.glowMaskMaterialCache.set(sourceMaterial, material);
@@ -32962,9 +33777,10 @@ void main() {
                 material.needsUpdate = true;
             }
             // Reuse prepared text, but continue syncing live authored uniforms.
-            if (material.saGlowPreparedShadowSource?.source !== passSource.fragmentShader ||
+            if (!sourceUnchanged ||
                 material.saGlowPreparedShadowSource.features !== filterFeatures) {
                 material.saGlowPreparedShadowSource = {
+                    packet,
                     source: passSource.fragmentShader,
                     usesShadowFilters,
                     features: filterFeatures,
@@ -32992,7 +33808,11 @@ void main() {
                 for (const name of Object.keys(uniforms)) {
                     if (!(name in sourceUniforms)) delete uniforms[name];
                 }
-                for (const [name, uniform] of Object.entries(sourceUniforms)) {
+                // Hundreds of uniforms can share their containers with the mask.
+                // Avoid allocating an entry pair and rewriting each stable binding.
+                for (const name of Object.keys(sourceUniforms)) {
+                    const uniform = sourceUniforms[name];
+                    if (uniform && uniforms[name] === uniform) continue;
                     if (!material.saGlowNativeLightUniformNames.has(name)) uniforms[name] = uniform;
                     else if (!uniforms[name]) uniforms[name] = { ...uniform };
                 }
@@ -33273,6 +34093,9 @@ void main() {
             );
 
             const materialChanges = [];
+            // A source can occupy multiple slots and meshes. Prepare it once
+            // before this draw, never across groups, frames or uniform edits.
+            const preparedMasks = new Map();
 
             const previousOverrideMaterial = scene.overrideMaterial;
             const previousBackground = scene.background;
@@ -33287,8 +34110,11 @@ void main() {
 
                     const maskSlots = originalSlots.map(sourceMaterial => {
                         if (this.materialBelongsToGroup(sourceMaterial, group)) {
-                            return group.artKeys ? this.getGlowHaloMaskMaterial(sourceMaterial) :
+                            if (preparedMasks.has(sourceMaterial)) return preparedMasks.get(sourceMaterial);
+                            const mask = group.artKeys ? this.getGlowHaloMaskMaterial(sourceMaterial) :
                                 this.getMaskMaterial(sourceMaterial, group.config?.toonOutline === true);
+                            preparedMasks.set(sourceMaterial, mask);
+                            return mask;
                         }
 
                         return this.discardMaterial;
@@ -34060,6 +34886,8 @@ void main() {
      */
     const LightflowFrameBudgetController = {
         enabled: true,
+        editingPreset: 'adaptive',
+        editingPresets: Object.freeze({full:0,balanced:1,light:3}),
         targetFps: 60,
         targetFpsExplicit: false,
         qualityLevels: [1.0, 0.82, 0.64, 0.5],
@@ -34211,7 +35039,7 @@ void main() {
             if (!this.targetFpsExplicit) {
                 this.targetFps = this.hardwareProfile.recommendedTargetFps;
             }
-            this.qualityIndex = this.enabled ? this.initialQualityIndex : 0;
+            this.qualityIndex = this.getEditingQualityIndex();
             const tuning = {
                 dedicated: { cacheMB: 96, warmJobs: 4, submissions: 2, submitMs: 4 },
                 integrated: { cacheMB: 48, warmJobs: 3, submissions: 2, submitMs: 3 },
@@ -34240,10 +35068,26 @@ void main() {
 
         setEnabled(enabled) {
             this.enabled = enabled !== false;
-            if (!this.enabled) this.qualityIndex = 0;
-            else this.qualityIndex = this.initialQualityIndex;
+            this.qualityIndex = this.getEditingQualityIndex();
             this.reset(false);
             return this.enabled;
+        },
+
+        getEditingQualityIndex() {
+            return this.enabled ? (this.editingPresets[this.editingPreset] ?? this.initialQualityIndex) : 0;
+        },
+
+        setEditingPreset(preset) {
+            this.editingPreset = Object.hasOwn(this.editingPresets,preset) ? preset : 'adaptive';
+            this.reset();
+            try { localStorage.setItem('lightflow_editing_budget',this.editingPreset); } catch (_) {}
+            window.update_light_element_callback?.({immediate:true,shadows:true,scene:true});
+            ShaderEngine?.requestPreviewRender?.({cause:'editing_budget'});
+            return this.editingPreset;
+        },
+
+        get shadowScale() {
+            return this.enabled ? ({balanced:0.75,light:0.5}[this.editingPreset] || 1) : 1;
         },
 
         setQualityIndex(index, cause = 'frame_budget') {
@@ -34260,7 +35104,7 @@ void main() {
         },
 
         observeDuration(durationMs, source = 'gpu') {
-            if (!this.enabled || !Number.isFinite(durationMs) || durationMs <= 0) return;
+            if (!this.enabled || this.editingPreset !== 'adaptive' || !Number.isFinite(durationMs) || durationMs <= 0) return;
             const previousSource = this.lastBudgetSource;
             if (source === 'gpu') {
                 const weight = this.gpuSampleCount ? 0.08 : 1;
@@ -34364,13 +35208,15 @@ void main() {
             this.cpuOverBudgetFrames = 0;
             this.lastGpuObservedFrame = -1;
             if (resetQuality) {
-                this.setQualityIndex(this.enabled ? this.initialQualityIndex : 0, 'frame_budget_reset');
+                this.setQualityIndex(this.getEditingQualityIndex(), 'frame_budget_reset');
             }
         },
 
         snapshot() {
             return {
                 enabled: this.enabled,
+                editingPreset: this.editingPreset,
+                shadowScale: this.shadowScale,
                 targetFps: this.targetFps,
                 targetGpuMs: 1000 / Math.max(30, this.targetFps),
                 averageGpuMs: this.averageGpuMs || null,
@@ -34893,6 +35739,9 @@ void main() {
             state.originalSetRenderTarget = null;
             if (renderer.info) {
                 renderer.info.reset?.();
+                // Three increments info.render.frame on every reset. Stamping the
+                // completed sample distinguishes it from a later native draw.
+                profile.rendererFrame = renderer.info.render?.frame;
                 renderer.info.autoReset = state.previousInfoAutoReset;
             }
             this.pollQueries(state);
@@ -35785,6 +36634,171 @@ void main() {
             });
         },
 
+        // Blockbench 5.2.4 calls MediaPreview.screenshot synchronously from
+        // project.afterSave. Keep its framing, without copying editor pixels or
+        // putting the media context through another cold Rendercraft compile.
+        installProjectThumbnailHook() {
+            const codec = window.Codecs?.project;
+            if (this.thumbnailHook || window.Blockbench?.isWeb !== false || window.Blockbench?.version !== '5.2.4' ||
+                THREE.REVISION !== '129' || typeof codec?.afterSave !== 'function') return;
+            const owner = this, original = codec.afterSave;
+            const own = Object.prototype.hasOwnProperty.call(codec, 'afterSave');
+            const hook = function lightflowAfterSave(path) {
+                const media = window.MediaPreview;
+                const project = window.Project;
+                if (this !== codec || this.context || !project || !media?.offscreen ||
+                    owner.thumbnailHook?.hook !== hook || owner.disposed || owner.savingThumbnail ||
+                    !window.Modes?.render || ShaderEngine.globalRenderMode !== 'cinematic_craft' ||
+                    typeof media.screenshot !== 'function') return original.apply(this, arguments);
+                const screenshot = media.screenshot;
+                const hadOwn = Object.prototype.hasOwnProperty.call(media, 'screenshot');
+                const capture = function(options, callback) {
+                    let handled;
+                    if (this === media && options?.crop === false && Object.keys(options).length === 1 &&
+                        typeof callback === 'function' && media.canvas.width === 270 && media.canvas.height === 150 &&
+                        project === window.Project && project.save_path === path) {
+                        try {
+                            handled = owner.drawProjectThumbnail(media, project, callback);
+                        } catch (error) {
+                            warnShaderArchitectOnce('project_thumbnail', '[Lightflow] Native thumbnail fallback.', error);
+                        }
+                    }
+                    if (handled) return;
+                    return screenshot.apply(this, arguments);
+                };
+                owner.savingThumbnail = true;
+                try {
+                    media.screenshot = capture;
+                    return original.apply(this, arguments);
+                } finally {
+                    owner.savingThumbnail = false;
+                    if (media.screenshot === capture) {
+                        if (hadOwn) media.screenshot = screenshot;
+                        else delete media.screenshot;
+                    }
+                }
+            };
+            this.thumbnailHook = {codec, original, own, hook};
+            codec.afterSave = hook;
+        },
+
+        removeProjectThumbnailHook() {
+            this.pendingThumbnail?.cancel();
+            const record = this.thumbnailHook;
+            this.thumbnailHook = null;
+            if (!record || record.codec.afterSave !== record.hook) return;
+            if (record.own) record.codec.afterSave = record.original;
+            else delete record.codec.afterSave;
+        },
+
+        drawProjectThumbnail(media, project, callback) {
+            const view = window.Preview?.selected, renderer = view?.renderer;
+            const record = this.patchedPreviews.get(media);
+            const ready = this.patchedPreviews.get(view)?.idleFrame;
+            if (!ready || !view.canvas?.isConnected || view === media || !renderer ||
+                project !== ShaderEngine.activeProject || ready.project !== project ||
+                this.renderingPreview || media.render !== record?.patchedRender ||
+                !this.shouldReuseIdlePreviewFrame(view, true) || renderer.getContext().isContextLost() ||
+                !renderer.capabilities?.isWebGL2 || renderer.getRenderTarget() ||
+                !renderer.readRenderTargetPixels || !renderer.getDrawingBufferSize ||
+                !renderer.getPixelRatio || !window.Canvas?.withoutGizmos) return null;
+            const gl = renderer.getContext(), memory = project.getProjectMemory?.();
+            if (!memory || memory.path !== project.save_path || !gl.fenceSync || !gl.clientWaitSync ||
+                !gl.deleteSync || !gl.flush || ShaderEngine.shouldDeferProjectPreviewEffect?.(3, view)) return false;
+            // A second project must never displace a pending save for another path.
+            if (this.pendingThumbnail && this.pendingThumbnail.path !== memory.path) return false;
+            this.pendingThumbnail?.cancel();
+            const w = media.canvas.width, h = media.canvas.height;
+            // Separate preview identity keeps all per-preview histories, MRTs and
+            // materials away from both the viewport and MediaPreview's own GL.
+            const preview = Object.create(media, {renderer: {value: renderer}});
+            const target = new THREE.WebGLRenderTarget(w, h, {
+                encoding: renderer.outputEncoding, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter
+            });
+            const size = renderer.getDrawingBufferSize, ratio = renderer.getPixelRatio;
+            let sync;
+            try {
+                let completed = false;
+                try {
+                    renderer.setRenderTarget(target);
+                    renderer.getDrawingBufferSize = v => v.set(w, h);
+                    renderer.getPixelRatio = () => 1;
+                    Canvas.withoutGizmos(() => {
+                        const before = renderer.info.render.frame;
+                        this.renderFrame(preview, record.originalRender, [], {external: true});
+                        completed = renderer.info.render.frame > before && renderer.getRenderTarget() === target;
+                    });
+                } finally {
+                    renderer.getDrawingBufferSize = size;
+                    renderer.getPixelRatio = ratio;
+                    renderer.setRenderTarget(null);
+                    this.releaseExternal(preview, {trimPool: false});
+                }
+                if (!completed || project !== window.Project || gl.isContextLost()) return false;
+                sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+                if (!sync) return false;
+                gl.flush();
+            } catch (error) {
+                if (sync) gl.deleteSync(sync);
+                sync = null;
+                throw error;
+            } finally {
+                if (!sync) target.dispose();
+            }
+
+            // Only the tiny output target survives this stack. No editor state,
+            // camera, or renderer overrides may survive until the callback.
+            const properties = renderer.properties, path = memory.path;
+            const deadline = performance.now() + 45000;
+            const job = this.pendingThumbnail = {
+                path,
+                cancel: () => {
+                    if (this.pendingThumbnail !== job) return;
+                    this.pendingThumbnail = null;
+                    clearTimeout(job.timer);
+                    if (renderer.properties === properties && !gl.isContextLost()) {
+                        gl.deleteSync(sync);
+                        target.dispose();
+                    }
+                }
+            };
+            const poll = () => {
+                if (this.pendingThumbnail !== job) return;
+                try {
+                    if (renderer.properties !== properties || gl.isContextLost() || performance.now() > deadline ||
+                        project.getProjectMemory() !== memory || memory.path !== path ||
+                        !window.ModelProject.all.includes(project)) return job.cancel();
+                    const status = gl.clientWaitSync(sync, 0, 0);
+                    if (status === gl.TIMEOUT_EXPIRED) {
+                        job.timer = setTimeout(poll, 16);
+                        return;
+                    }
+                    if (status !== gl.ALREADY_SIGNALED && status !== gl.CONDITION_SATISFIED) return job.cancel();
+                    const url = this.encodeProjectThumbnail(renderer, target, w, h);
+                    job.cancel();
+                    if (!gl.isContextLost()) callback(url);
+                } catch (error) {
+                    job.cancel();
+                    warnShaderArchitectOnce('project_thumbnail_read', '[Lightflow] Thumbnail unavailable.', error);
+                }
+            };
+            job.timer = setTimeout(poll, 0);
+            return true;
+        },
+
+        encodeProjectThumbnail(renderer, target, w, h) {
+            const pixels = new Uint8Array(w * h * 4);
+            renderer.readRenderTargetPixels(target, 0, 0, w, h, pixels);
+            const canvas = document.createElement('canvas');
+            canvas.width = w;
+            canvas.height = h;
+            const ctx = canvas.getContext('2d'), frame = ctx.createImageData(w, h);
+            for (let y = 0; y < h; y++) {
+                frame.data.set(pixels.subarray((h - y - 1) * 4 * w, (h - y) * 4 * w), y * 4 * w);
+            }
+            ctx.putImageData(frame, 0, 0);
+            return canvas.toDataURL();
+        },
         patchAllPreviews() {
             if (this.disposed) return;
             const active = collectShaderArchitectRenderPreviews();
@@ -36005,7 +37019,7 @@ void main() {
             ].join('|');
         },
 
-        shouldReuseIdlePreviewFrame(preview) {
+        shouldReuseIdlePreviewFrame(preview, forThumbnail = false) {
             const record = this.patchedPreviews.get(preview);
             const frame = record?.idleFrame;
             // Native modes, offscreen capture and active animation retain their
@@ -36022,17 +37036,20 @@ void main() {
                 ShaderEngine.shouldDeferPreviewRenderForShaderWarmup() ||
                 ShaderEngine.shaderWarmupProgressSession?.firstPreviewDrawPending ||
                 ShaderEngine.getAnimationUniformTargets().length ||
-                this.idlePreviewInput?.held.size ||
+                (!forThumbnail && this.idlePreviewInput?.held.size) ||
                 (window.Project?.elements || []).some(element =>
                     element.type === 'lightflow_particle_effect' && element.enabled !== false &&
                     element.visibility !== false && element.particle_playing !== false)) return false;
             const now = performance.now();
             // Keep a safety refresh for native edits without an invalidation.
             // Camera motion, input and pending frame work wake immediately.
-            const sameFrame = now - (this.idlePreviewInput?.lastAt ?? -Infinity) >= 160 &&
+            const sameFrame = (forThumbnail || now - (this.idlePreviewInput?.lastAt ?? -Infinity) >= 160) &&
                 frame.renderer === preview.renderer && frame.camera === preview.camera &&
                 frame.project === ShaderEngine.activeProject &&
                 frame.key === this.getIdlePreviewFrameKey(preview);
+            // Ctrl+S itself counts as input. The thumbnail redraws current
+            // geometry, so it needs a warm renderer but never reuses stale pixels.
+            if (forThumbnail) return sameFrame;
             if (!sameFrame) return false;
             if (now - (frame.verifiedAt ?? frame.at) < 750) return true;
             // Audit content, not pixels: a stable managed scene no longer
@@ -36361,7 +37378,13 @@ void main() {
             }
         },
 
+        // Controlled cutout depth test for native Rendercraft. Exclude transparent
+        // split passes, authored depth, and special projection materials.
         renderPreviewBeauty(preview, draw, options) {
+            if (ShaderEngine.rcPacketExperiment && ShaderEngine.globalRenderMode === "cinematic_craft") {
+                const beauty = draw;
+                draw = () => ShaderEngine.drawRcPrograms(preview.renderer,beauty);
+            }
             if (options.external || !ShaderEngine.classicKeyPreviewEnabled) return draw();
             const frame = ShaderEngine.beginClassicKeyPreview(preview);
             if (!frame) return draw();
@@ -36988,7 +38011,21 @@ void main() {
         };
     }
 
+    const CLASSIC_KEY_PREVIEW_SETTING_ID = 'lightflow_preview_key_lights';
     const ShaderEngine = {
+        // Keep the viewport default effective before the Settings UI is registered.
+        classicKeyPreviewEnabled: window.Settings?.stored?.[CLASSIC_KEY_PREVIEW_SETTING_ID]?.value !== false,
+        // Freeze the warm-up mode at plugin load. The reference shaders stay
+        // available; the session must restart rather than changing cached programs.
+        // No scene setting or persistent project format is changed.
+        rcPacketExperiment: (() => {
+            if (String(globalThis.THREE?.REVISION) !== "129") return false;
+            try {
+                return window.localStorage?.getItem("lightflow_rendercraft_warmup") !== "legacy" &&
+                    window.Settings?.stored?.lightflow_rendercraft_fast_start?.value !== false;
+            }
+            catch (_) { return false; }
+        })(),
         globalRenderMode: 'classic',
         // Diagnostic opt-in. Native shadow receivers avoid atlas copies and
         // additional receiver programs on the default interactive path.
@@ -37449,6 +38486,30 @@ void main() {
             this.refreshWorldLighting('world_panel_change');
         },
 
+        openClassicKeyPreviewPreference() {
+            const dialog = window.Settings?.dialog;
+            const action = window.BarItems?.settings_window;
+            if (!dialog?.sidebar || !window.settings?.[CLASSIC_KEY_PREVIEW_SETTING_ID] || !action) return false;
+            if (Dialog.open !== dialog) action.click();
+            dialog.sidebar.setPage('lightflow');
+            // The category is rendered by Blockbench on the Vue update queue.
+            // Wait for the actual visible control, especially in the compact dialog.
+            const focusPreference = (attempts = 6) => {
+                if (Dialog.open !== dialog) return;
+                const toggle = dialog.object?.querySelector('#setting_' + CLASSIC_KEY_PREVIEW_SETTING_ID);
+                if (toggle?.getClientRects().length) {
+                    toggle.scrollIntoView({block: 'nearest'});
+                    toggle.focus({preventScroll: true});
+                    if (document.activeElement === toggle) return;
+                }
+                if (attempts > 0) requestAnimationFrame(() => focusPreference(attempts - 1));
+            };
+            const focusRenderedPreference = () => requestAnimationFrame(() => focusPreference());
+            if (dialog.content_vue?.$nextTick) dialog.content_vue.$nextTick(focusRenderedPreference);
+            else focusRenderedPreference();
+            return true;
+        },
+
         canPreviewClassicKeys() {
             const viewMode = this.getActiveViewMode();
             return (viewMode === 'textured' && !this.isNativeTexturedPreviewEnabled()) ||
@@ -37488,11 +38549,24 @@ void main() {
             const width = value('BEVEL_ENABLED') && value('BEVEL_GLOW_ENABLED') && bevelWidth > 0
                 ? (matchRelief || value('BEVEL_GLOW_ALLOW_OVERFLOW') ? glowWidth : Math.min(bevelWidth, glowWidth)) : 0;
             const syncRim = value('BEVEL_GLOW_SYNC_TO_PROMO_RIM') && value('BEVEL_GLOW_MODE') !== 1 && value('PROMO_RIM_COLOR_MODE') !== 3;
+            const scale = !matchRelief && value('BEVEL_CONSTANT_SCREEN_SIZE')
+                ? Math.max(.0001, PromotionalBevelJoinManager.getCameraZoomScale(preview.camera)) : 1;
+            const profile = new Float32Array([
+                value('BEVEL_SLOPE'), value('BEVEL_GLOW_DIRECTIONAL_GRADIENT'),
+                value('BEVEL_DIRECTIONAL_GRADIENT_CURVE'), value('BEVEL_GLOW_HOTSPOT_POWER'),
+                value('BEVEL_GLOW_CORNER_FADE'), value('BEVEL_GLOW_MODE'), value('BEVEL_GLOW_BLEND_MODE'),
+                value('BEVEL_GLOW_USE_BEAUTY_BASE') ? 1 : 0, value('BEVEL_GLOW_BLEND_STRENGTH'),
+                value('BEVEL_GLOW_VALUE_SHIFT'), value('BEVEL_GLOW_SATURATION_SHIFT'), value('BEVEL_GLOW_COLOR_INFLUENCE'),
+                matchRelief ? value('BEVEL_RELIEF_WIDTH_RATIO') : 0, value('BEVEL_GLOW_WIDTH_RATIO'),
+                value('uCalibratedLook') || 0, value('uToneMapping') ?? 7, value('uExposure') ?? 1,
+                value('BEVEL_GLOW_SYNC_DIRECTION') ? 1 : 0, bevelWidth * scale, value('BEVEL_ALPHA_ENABLED') ? 1 : 0
+            ]);
             const intensity = value(syncRim ? 'PROMO_RIM_INTENSITY' : 'BEVEL_GLOW_INTENSITY') || 0;
             const frame = {
                 renderer: preview.renderer, camera: preview.camera, lights,
                 artKeys: hasArtKeys ? artKeys : null, draws: new WeakMap(), touched: new Set(),
-                rim: new THREE.Vector4(intensity > 0 ? Math.max(0, width) : 0, intensity * 2.5,
+                profile,
+                rim: new THREE.Vector4(intensity > 0 ? Math.max(0, width * scale) : 0, intensity,
                     Math.max(0, value('BEVEL_GLOW_SOFTNESS') || 0),
                     value('BEVEL_GLOW_REQUIRE_LIGHT_FACING') ? (value('BEVEL_GLOW_FACE_THRESHOLD') || 0) : -2),
                 commonPacket: this.packClassicPreviewKeys(lights)
@@ -37507,45 +38581,51 @@ void main() {
         },
 
         packClassicPreviewKeys(lights) {
-            const count = Math.min(4, lights.length);
-            const source = new Float32Array(16), color = new Float32Array(16);
-            const cone = new Float32Array(16), shape = new Float32Array(16);
+            const count = Math.min(8, lights.length);
+            const source = new Float32Array(32), color = new Float32Array(32);
+            const cone = new Float32Array(32), shape = new Float32Array(32);
             for (let index = 0; index < count; index++) {
                 const {vector, range, color: rgb, power, axis, outer, inner, textureMix} = lights[index];
                 const offset = 4 * index;
                 vector.toArray(source, offset);
                 source[offset + 3] = range;
                 rgb.toArray(color, offset);
-                color[offset + 3] = power / (1 + power);
+                color[offset + 3] = power;
                 axis?.toArray(cone, offset);
                 cone[offset + 3] = outer;
                 shape[offset] = inner;
                 shape[offset + 1] = textureMix;
+                shape[offset + 3] = lights[index].width || 1;
+                shape[offset + 2] = lights[index].art ? 1 : 0;
             }
+            if (shape[2]) for (let i = 0; i < count; i++) shape[2] = Math.max(shape[2], shape[4 * i + 3]);
             return {count, source, color, cone, shape};
         },
 
         getClassicPreviewKeysForDraw(frame, mesh) {
-            if (!frame.artKeys && frame.lights.length <= 4) return frame.commonPacket;
+            if (!frame.artKeys && frame.lights.length <= 8) return frame.commonPacket;
             const cached = frame.draws.get(mesh);
             if (cached) return cached;
             const resolved = frame.artKeys?.resolve(mesh) || [];
-            if (!resolved.length && frame.lights.length <= 4) {
+            if (!resolved.length && frame.lights.length <= 8) {
                 frame.draws.set(mesh, frame.commonPacket);
                 return frame.commonPacket;
             }
 
-            const candidates = frame.lights.slice();
+            // Rendercraft gives scoped Art Keys priority over physical rim sources.
+            // The resolver already sorted and capped them to eight receivers.
+            const candidates = resolved.length ? [] : frame.lights.slice();
             for (const {element, vector, weight, coverage} of resolved) {
                 const range = element.art_mode === 'direction' ? 0 : Number(element.art_radius) || 0;
                 const power = weight * coverage * (Number(element.render_intensity ?? element.intensity) || 0);
-                if (power <= 0.00001 || (range <= 0 && element.art_mode !== 'direction')) continue;
+                if (power <= 0 || (range <= 0 && element.art_mode !== 'direction')) continue;
                 const rgb = new THREE.Vector3().fromArray(element.render_color || element.color || [255, 255, 255]).divideScalar(255);
                 const textureMix = element.art_glow_color_source === 'texture' ? 1 : element.art_glow_color_source === 'mix'
                     ? THREE.MathUtils.clamp((Number(element.art_glow_texture_mix ?? 50) || 0) / 100, 0, 1) : 0;
-                candidates.push({vector, range, color: rgb, power, outer: -1, inner: 0, textureMix});
+                candidates.push({vector, range, color: rgb, power, outer: -1, inner: element.art_edge_mode === 'continuous' ? 1 : 0, textureMix, art: true,
+                    width: THREE.MathUtils.clamp(Number(element.art_glow_width ?? 100) / 100, .1, 4)});
             }
-            if (candidates.length > 4) {
+            if (candidates.length > 8) {
                 // Rank by the strongest possible reach of each source over the
                 // draw's bounds. Use the entire merged/instanced draw's bounds.
                 const bounded = mesh.isInstancedMesh ? mesh.userData?.saAggregateInstanceBounds : mesh.geometry;
@@ -37560,7 +38640,7 @@ void main() {
                 }
                 ranked.sort((a, b) => b.score - a.score);
                 candidates.length = 0;
-                for (const {light} of ranked.slice(0, 4)) candidates.push(light);
+                for (const {light} of ranked.slice(0, 8)) candidates.push(light);
             }
             const packet = this.packClassicPreviewKeys(candidates);
             frame.draws.set(mesh, packet);
@@ -37581,6 +38661,7 @@ void main() {
                 uniforms.saClassicKeyCone.value = packet.cone;
                 uniforms.saClassicKeyShape.value = packet.shape;
                 uniforms.saClassicKeyRim.value = frame.rim;
+                uniforms.saClassicKeyProfile.value = frame.profile;
                 frame.touched.add(material);
                 if (!samePacket) material.uniformsNeedUpdate = true;
             } else if (count.value) {
@@ -38156,12 +39237,13 @@ void main() {
                 material.uniforms?.SA_ALPHA_CUTOFF?.value !== semantic ||
                 material.onBuild !== native.onBuild ||
                 material.saRenderBatchAtlasTrackCompiledUniforms) return false;
-            // Terrain normalization is not admitted yet, even for a
-            // registered terrain hook. Its reuse lifecycle is separate.
+            // Only the certified Scene Links terrain decorator participates.
+            // Unknown material hooks must not inherit semantic alpha state.
             const manager = typeof window !== 'undefined' ? window.LightManagerCameraShadows : null;
             const terrain = typeof window !== 'undefined'
                 ? window.LightflowSceneLinks?.canShareTerrainCoverageProgram?.(material) : null;
-            if (terrain != null) return false;
+            if (terrain != null) return terrain === true && (material.fragmentShader?.includes('// SA_PBR_STATIC_NONBLEND_ALPHA') ||
+                (material.sa_shader_id === 'lightflow' && material.fragmentShader?.includes('// SA_LIGHTFLOW_RUNTIME_ALPHA')));
             if (material.onBeforeCompile === native.onBeforeCompile &&
                 material.customProgramCacheKey === native.customProgramCacheKey) return true;
             const camera = manager?.materials?.get(material);
@@ -39186,7 +40268,25 @@ void main() {
             this.renderBatchMembers.add(mesh);
         },
 
+        setDesignerPreviewBatchScope(project, elements) {
+            if (this.isUnloading) return;
+            const previous = this.designerPreviewBatchScope;
+            if (!previous && !elements?.size) return;
+            if (previous?.project === project && previous.elements.size === elements?.size &&
+                [...elements].every(element => previous.elements.has(element))) return;
+            this.designerPreviewBatchScope = project && elements?.size ? { project, elements } : null;
+            // Release stale geometry before Designer records source mesh state.
+            // Only the scoped members stay out of batches when the scene rebuilds.
+            if (this.designerPreviewBatchScope && [...elements].some(element =>
+                this.renderBatchMembers.has(this.getCubeMesh(element)))) this.releaseRenderBatches();
+            this.requestRenderBatchRebuild();
+        },
+
         getRenderBatchEligibility(element, selectedElements) {
+            if (this.designerPreviewBatchScope?.project === Project &&
+                this.designerPreviewBatchScope?.elements.has(element)) {
+                return { eligible: false, reason: 'designer_preview' };
+            }
             if (!isShaderElement(element)) {
                 return { eligible: false, reason: 'unsupported' };
             }
@@ -39488,9 +40588,109 @@ void main() {
                 /^u(?:LightObject(?:Mask|Indices|Count)|PromoKey(?:LightPrecomputed|Direction|Color|Energy)|ArtKey)/.test(name);
         },
 
+        rcSkinHooks:new WeakMap(),
+        rcCoverageOwners: new WeakMap(),
+        rcProgramProof: new WeakMap(),
+        canPoolRcProgram(m, renderer) {
+            if (!m || String(THREE.REVISION) !== "129" || !renderer?.capabilities?.isWebGL2) return false;
+            const source = this.rcCoverageOwners.get(m)?.();
+            if (source && m.saOpaqueCoverageSourceVersion === source.version && m.vertexShader === source.vertexShader &&
+                m.fragmentShader === source.fragmentShader && m.side === source.side && m.alphaTest === source.alphaTest) {
+                return this.canPoolRcProgram(source, renderer);
+            }
+            if (!m?.uniforms?.lfRcSolid || m.type !== 'ShaderMaterial' || m.isRawShaderMaterial ||
+                !m.colorWrite || !m.isShaderMaterial || (m.side !== THREE.FrontSide && m.side !== THREE.DoubleSide) ||
+                !m.name?.startsWith('SA_cinematic_craft') || m.onBuild !== THREE.Material.prototype.onBuild) return false;
+            const manager = window.LightManagerCameraShadows;
+            if (!manager?.canonicalizeRendercraftPrefix) return false;
+            const camera = manager.materials?.get(m);
+            const direct = !camera && this.rcSkinHooks?.get(m.onBeforeCompile) === THREE.Material.prototype.onBeforeCompile &&
+                m.customProgramCacheKey === THREE.Material.prototype.customProgramCacheKey;
+            if (!direct && (!camera || m.onBeforeCompile !== camera.hook || m.customProgramCacheKey !== camera.key ||
+                camera.hook.lightflowPreviousOnBeforeCompile !== camera.original ||
+                camera.originalKey !== THREE.Material.prototype.customProgramCacheKey ||
+                (camera.original !== THREE.Material.prototype.onBeforeCompile &&
+                 this.rcSkinHooks?.get(camera.original) !== THREE.Material.prototype.onBeforeCompile))) return false;
+            const proof = this.rcProgramProof.get(m);
+            if (proof?.version === m.version && proof.fn === m.onBeforeCompile && proof.manager === manager &&
+                proof.vertex === m.vertexShader && proof.fragment === m.fragmentShader) return proof.ok;
+            const ok = m.fragmentShader.includes('#define LF_RC_PACKET_COVERAGE 1') &&
+                manager.canonicalizeRendercraftPrefix?.({
+                    fragmentShader:m.fragmentShader, vertexShader:m.vertexShader
+                }, renderer) === true;
+            this.rcProgramProof.set(m, {version:m.version, fn:m.onBeforeCompile, manager, vertex:m.vertexShader, fragment:m.fragmentShader, ok});
+            return ok;
+        },
+        compileRcPrograms(renderer, scene, camera) {
+            if (!this.rcPacketExperiment || !window.LightManagerCameraShadows?.normalizeRcSkinIO) return renderer.compile(scene, camera);
+            if (String(THREE.REVISION) !== '129' || !renderer.capabilities?.isWebGL2 ||
+                !scene || typeof scene.traverse !== 'function') return renderer.compile(scene,camera);
+            const engine = this;
+            const visit = scene.traverse, own = Object.hasOwn(scene, 'traverse');
+            const wrapped = function(callback) {
+                return visit.call(this, function(object) {
+                    const list = Array.isArray(object.material) ? object.material : [object.material];
+                    const restore = [];
+                    try {
+                        for (const m of list) {
+                            if ((!m?.side && !m?.alphaTest) || !engine.canPoolRcProgram(m,renderer)) continue;
+                            restore.push([m,m.alphaTest,m.side]);
+                            m.alphaTest = 0; m.side = THREE.FrontSide;
+                        }
+                        return callback.call(this,object);
+                    } finally {
+                        for (const [m,alpha,side] of restore) {
+                            m.side = side; m.alphaTest = alpha;
+                        }
+                    }
+                });
+            };
+            scene.traverse = wrapped;
+            try { return renderer.compile(scene,camera); }
+            finally {
+                if (scene.traverse === wrapped) {
+                    if (own) scene.traverse = visit;
+                    else delete scene.traverse;
+                }
+            }
+        },
+        drawRcPrograms(renderer, draw) {
+            if (!this.rcPacketExperiment || !window.LightManagerCameraShadows?.normalizeRcSkinIO) return draw();
+            const state = renderer?.state;
+            const submit = renderer?.renderBufferDirect, bind = state?.setMaterial;
+            if (String(THREE.REVISION) !== '129' || !renderer?.capabilities?.isWebGL2 ||
+                typeof submit !== 'function' || typeof bind !== 'function') return draw();
+            const engine = this;
+            let active = null, side, cutoff;
+            function restore() {
+                active.side = side;
+                active.alphaTest = cutoff;
+                active = null;
+            }
+            const stateWrapper = function(m) {
+                if (active && active === m) restore();
+                return bind.apply(this, arguments);
+            };
+            const submitWrapper = function(camera, scene, geometry, m) {
+                if (active || (!m?.side && !m?.alphaTest) || state.setMaterial !== stateWrapper ||
+                    !engine.canPoolRcProgram(m,renderer)) return submit.apply(this,arguments);
+                active = m; side = m.side; cutoff = m.alphaTest;
+                try {
+                    m.alphaTest = 0; m.side = THREE.FrontSide;
+                    return submit.apply(this,arguments);
+                } finally { if (active) restore(); }
+            };
+            state.setMaterial = stateWrapper;
+            renderer.renderBufferDirect = submitWrapper;
+            try { return draw(); }
+            finally {
+                if (renderer.renderBufferDirect === submitWrapper) renderer.renderBufferDirect = submit;
+                if (state.setMaterial === stateWrapper) state.setMaterial = bind;
+            }
+        },
         hasRenderBatchAtlasCompatibleHook(material) {
             const base = THREE.Material.prototype;
-            if (material.onBeforeCompile === base.onBeforeCompile &&
+            if ((material.onBeforeCompile === base.onBeforeCompile || this.rcSkinHooks.get(material.onBeforeCompile) === base.onBeforeCompile) &&
                 material.customProgramCacheKey === base.customProgramCacheKey) return true;
             const state = window.LightManagerCameraShadows?.materials?.get(material);
             // Reinstall this known manager hook on the owned material, never
@@ -40033,6 +41233,10 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                 // material can be compiled by multiple viewport/Studio renderers.
                 const observe = function (compiled, renderer) {
                     observe.lightflowPreviousOnBeforeCompile.call(this, compiled, renderer);
+                    window.LightManagerCameraShadows?.normalizeRcSkinIO?.(compiled, this, renderer);
+                    if (this.onBeforeCompile === observe && compiled.fragmentShader.includes("#define LF_RC_PACKET_COVERAGE 1")) {
+                        window.LightManagerCameraShadows?.canonicalizeRendercraftPrefix?.(compiled, renderer);
+                    }
                     trackCompiledUniforms(compiled);
                 };
                 observe.lightflowPreviousOnBeforeCompile = originalBeforeCompile;
@@ -41882,7 +43086,7 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
         resolveMaterialForViewMode(material, viewMode = this.getActiveViewMode()) {
             const shader = MaterialManager.getRenderMaterial(material);
             if (this.getViewModeMaterialPolicy(viewMode) !== 'classic') return shader;
-            const id = shader?.baseMaterialId || shader?.id;
+            const id = getMaterialRuntimeProgramId(shader);
             if (id === 'toon_outline_classic' || id === 'toon_outline_lightflow') {
                 // Keep the instance's Classic surface settings in Textured.
                 this.toonClassicViewMaterials ||= new WeakMap();
@@ -41944,6 +43148,8 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
             delete userData.saAppliedShaderArchitectMaterial;
             delete userData.saAppliedShaderArchitectRevision;
             delete userData.saAppliedShaderArchitectViewMode;
+            delete userData.saMaterialNoCastShadow;
+            delete userData.saMaterialNoReceiveShadow;
 
             if (Object.prototype.hasOwnProperty.call(userData, 'saOriginalCastShadow')) {
                 mesh.castShadow = userData.saOriginalCastShadow;
@@ -45743,7 +46949,7 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
             const programsBefore = Array.isArray(renderer.info?.programs)
                 ? renderer.info.programs.length
                 : null;
-            const primeExternalResources = async () => {
+            const primeExternalResources = async (yieldCachedStage) => {
                 const resourceStartedAt = now();
                 let resourceSuccess = false;
                 try {
@@ -45752,6 +46958,7 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                         null,
                         {
                             isTaskValid: externalTaskValid,
+                            yieldCachedStage,
                             afterStage: options.afterResourceStage
                         }
                     ) !== false;
@@ -45765,7 +46972,12 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                 };
             };
             if (this.isRendererWarmupKeyValid(renderer, externalWarmupKey)) {
-                const resourcePrime = await primeExternalResources();
+                // Only a hit on the exact renderer family may share the offline
+                // clip's progress clock. Cold warms keep the original paint barriers.
+                // Resource fences, live-light compile and current-task checks still run.
+                const yieldCachedStage = typeof options.yieldCachedStage === 'function'
+                    ? options.yieldCachedStage : undefined;
+                const resourcePrime = await primeExternalResources(yieldCachedStage);
                 // Shader programs survive across Studio renders, but Three r129's
                 // WebGLRenderState light/shadow arrays are mutable. After Studio
                 // returns control, the main viewport may suppress point shadows
@@ -45781,7 +46993,7 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                     const primeStartedAt = now();
                     try {
                         liveStatePrimed = await this.primeLiveSceneRenderStateCooperatively(
-                            preview, null, { isTaskValid: externalTaskValid }
+                            preview, null, { isTaskValid: externalTaskValid, yieldCachedStage, cachedExternalWarmupKey: externalWarmupKey }
                         ) !== false;
                     } catch (error) {
                         console.warn('[Shader Architect] External cached light state prime failed.', error);
@@ -45807,6 +47019,14 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                 };
             }
 
+            if (typeof options.beginColdBake === 'function') {
+                await options.beginColdBake();
+                // A paint can change the selected program family or cancel the clip.
+                // Re-enter once without the callback to renew all validity checks.
+                if (!externalTaskValid()) return { success: false, reason: 'external-warmup-cancelled' };
+                return this.prepareExternalRendererPrograms(preview, { ...options, beginColdBake: undefined });
+            }
+
             const task = this.shaderWarmupExternalTask || {
                 type: 'scene',
                 cause: options.cause || 'studio_renderer_prepare'
@@ -45823,6 +47043,11 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                     allowExternalPreview: true,
                     isTaskValid: externalTaskValid,
                     afterProgramStage: options.afterProgramStage,
+                    // The owned Studio context has its own pass graph and
+                    // output mask. Warm only that layout on the 1x1 mirror.
+                    surfaceContract: targetRenderMode === 'cinematic_craft' &&
+                        preview.sa_studio_render_active === true && renderer.capabilities?.isWebGL2 &&
+                        THREE.REVISION === '129' ? this.getEffectivePreviewResourceContract(preview) : null,
                     studioRendererPrepare: true
                 });
             } catch (error) {
@@ -46178,6 +47403,22 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                 if (!oldest) break;
                 this.releaseRetainedShaderWarmupShadow(oldest);
             }
+        },
+
+        getInstalledWarmupSurfaceContract(preview, task, viewMode) {
+            // A scene edit (including a different shadow light type) can
+            // warm a new program while the viewport is already installed.
+            // Use its actual outputs both for that job and for the live prime.
+            const installed = task?.type === 'scene' && !task.activateLightflowAfterWarmup &&
+                this.globalRenderMode === 'cinematic_craft' &&
+                (!task.renderMode || task.renderMode === this.globalRenderMode);
+            const committed = task?.type === 'global' &&
+                (task.renderMode === 'cinematic_craft' || task.renderMode === 'vibrant_visuals_pbr');
+            if (!(installed || committed) || viewMode !== 'lightflow' ||
+                !preview?.renderer?.capabilities?.isWebGL2 || THREE.REVISION !== '129' ||
+                preview.sa_studio_render_active || window.LightManagerStudioRenderSession ||
+                window.LightflowCinematicFrameContext) return null;
+            return this.getEffectivePreviewResourceContract(preview);
         },
 
         getEffectivePreviewResourceContract(preview) {
@@ -47208,7 +48449,7 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                     if (hasTargetOverride) {
                         renderer.setRenderTarget(unit.renderTarget || null);
                     }
-                    renderer.compile(unit.scene, unit.camera);
+                    ShaderEngine.compileRcPrograms(renderer, unit.scene, unit.camera);
                 } finally {
                     this.invalidateRendererSceneLightBindings(renderer, unit.scene);
                     if (hasTargetOverride) {
@@ -47274,8 +48515,8 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                     scene.add(anchors);
                 }
 
-                if (ownedSubstitution) ownedSubstitution.run(() => renderer.compile(scene, camera));
-                else renderer.compile(scene, camera);
+                if (ownedSubstitution) ownedSubstitution.run(() => ShaderEngine.compileRcPrograms(renderer, scene, camera));
+                else ShaderEngine.compileRcPrograms(renderer, scene, camera);
                 this.compileAuxiliaryPreviewPrograms(preview);
                 const completed = Array.from(sceneMaterials).every(material =>
                     this.getRendererMaterialProgramCount(renderer, material) > 0
@@ -47311,11 +48552,13 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                     THREE.WebGLMultipleRenderTargets &&
                     THREE.GLSL3
                 );
-                const attachmentCount = useMRT
+                const maxAttachments = useMRT
                     ? (isLightflowMRT5RimDepthAvailable()
                         ? 5
                         : (isLightflowMRT4RimGlowAvailable(renderer) ? 4 : 3))
                     : 1;
+                const contract = options.surfaceContract;
+                const attachmentCount = Math.min(maxAttachments, contract?.attachmentCount || maxAttachments);
                 surfaceRenderTarget = useMRT
                     ? new THREE.WebGLMultipleRenderTargets(1, 1, attachmentCount)
                     : new THREE.WebGLRenderTarget(1, 1, {
@@ -47325,6 +48568,9 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                         depthBuffer: true,
                         stencilBuffer: false
                     });
+                if (useMRT && contract) {
+                    surfaceRenderTarget.saWarmupResources = new Set(contract.requiredResources);
+                }
                 const textures = Array.isArray(surfaceRenderTarget.texture)
                     ? surfaceRenderTarget.texture
                     : [surfaceRenderTarget.texture];
@@ -47487,9 +48733,15 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                 !Number.isInteger(attachmentCount) || attachmentCount < 2) {
                 return null;
             }
+            // Match the viewport's sparse drawBuffers, not just the number
+            // of textures. The same WebGL program can need another native
+            // executable for [color, NONE, NONE, rimGlow, rimDepth].
+            const required = renderTarget.saWarmupResources;
+            const resources = ['sceneColor', 'sceneSurface', 'sceneEmission', 'sceneRimGlow', 'sceneRimDepth'];
+            const fullLayout = Array.from({length: attachmentCount}, (_, i) => gl.COLOR_ATTACHMENT0 + i);
             const layouts = Array.from({length: attachmentCount + 1}, (_, enabled) =>
-                Array.from({length: attachmentCount}, (_, index) =>
-                    index < enabled ? gl.COLOR_ATTACHMENT0 + index : gl.NONE
+                fullLayout.map((attachment, i) =>
+                    i < enabled && (!i || !required || required.has(resources[i])) ? attachment : gl.NONE
                 )
             );
             // The temporary warm-up MRT is created exclusively by Shader
@@ -47504,6 +48756,10 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                 // very first native LineBasicMaterial during warm-up and
                 // incorrectly marks the entire activation as failed.
                 if (!AmbientOcclusionManager.isMRTCompatibleMaterial(material)) return 1;
+                if (required && (
+                    (required.has('sceneRimDepth') && !AmbientOcclusionManager.isMRT5RimDepthCompatibleMaterial(material)) ||
+                    (required.has('sceneRimGlow') && !AmbientOcclusionManager.isMRT4RimGlowCompatibleMaterial(material))
+                )) return 3;
                 if (attachmentCount >= 5 && AmbientOcclusionManager.isMRT5RimDepthCompatibleMaterial(material)) return 5;
                 if (attachmentCount >= 4 && AmbientOcclusionManager.isMRT4RimGlowCompatibleMaterial(material)) return 4;
                 return 3;
@@ -47538,7 +48794,7 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                 if (renderer.getRenderTarget?.() !== renderTarget) {
                     renderer.setRenderTarget(renderTarget);
                 }
-                gl.drawBuffers(layouts[attachmentCount]);
+                gl.drawBuffers(fullLayout);
             };
         },
 
@@ -47620,7 +48876,7 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                     ));
                     sparseRoutingActive = true;
                 }
-                renderer.render(scene, camera);
+                ShaderEngine.drawRcPrograms(renderer, () => renderer.render(scene, camera));
                 success = contextCurrent();
                 if (!success) stats.realizationFailures = (Number(stats.realizationFailures) || 0) + 1;
             } catch (error) {
@@ -47927,7 +49183,9 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                 // late (liveScenePrimeProgramDelta > 0).
                 if (!material) return;
                 if (cameraShadowWarmupOwner && object?.receiveShadow && !cameraShadowPreparedMaterials.has(material)) {
-                    cameraShadowManager.patchMaterial(material);
+                    if (!object.userData?.saOpaqueCoveragePass || !cameraShadowManager.coverageForwarders?.get(material)?.()) {
+                        cameraShadowManager.patchMaterial(material);
+                    }
                     cameraShadowPreparedMaterials.add(material);
                 }
                 if (includeOwned && ownedWarmupPlan) {
@@ -49100,7 +50358,7 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                     const previous = shadowMap?.enabled;
                     try {
                         if (overrideShadows) shadowMap.enabled = options.shadowMapEnabled;
-                        return withResidentOwnedReceivers(() => renderer.compile(scene, camera));
+                        return withResidentOwnedReceivers(() => ShaderEngine.compileRcPrograms(renderer, scene, camera));
                     } finally {
                         // Never keep a temporary renderer setting across KHR polls.
                         if (overrideShadows && !contextGenerationChanged() && !gl?.isContextLost?.() &&
@@ -49695,7 +50953,7 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
             const { renderer, camera, compilationScene, warmupGroup } = plan;
             const extension = this.getParallelShaderCompileExtension(renderer);
             const warmupEnvironmentKey = this.getShaderWarmupEnvironmentKey(preview, options);
-            const isWarmupTaskValid = () => {
+            const isWarmupScopeCurrent = () => {
                 if (this.isUnloading || options.abortSignal?.aborted) return false;
                 if (plan.isContextCurrent?.() === false) return false;
                 if (typeof options.isTaskValid === 'function') {
@@ -49709,6 +50967,47 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                     this.shaderWarmupCurrentTask !== task ||
                     preview !== this.getShaderWarmupPreview()
                 );
+            };
+
+            // A synthetic job borrows actual batch materials. Texture IDs are
+            // leases: pool release clears their source uniforms, and reacquire
+            // installs a new atlas on the same ShaderMaterial. Do not submit,
+            // realize, or certify a scene captured against a retired lease.
+            const batchAtlasLeases = new Map();
+            for (const material of plan.sceneMaterials) {
+                if (material?.userData?.saBatchAtlas === true) {
+                    batchAtlasLeases.set(material, material.map?.id);
+                }
+            }
+            const warmupProject = this.activeProject;
+            let batchAtlasLeaseExpired = false;
+            const isWarmupTaskValid = () => {
+                if (!isWarmupScopeCurrent() || batchAtlasLeaseExpired) return false;
+                for (const [material, atlasId] of batchAtlasLeases) {
+                    const atlas = material.map;
+                    if (!atlas || atlas.id !== atlasId || material.uniforms?.map?.value !== atlas) {
+                        batchAtlasLeaseExpired = true;
+                        return false;
+                    }
+                }
+                return true;
+            };
+            const finishOrReplan = (result, resolve) => {
+                if (!result && batchAtlasLeaseExpired && !options.retriedBatchAtlasLease &&
+                    this.activeProject === warmupProject && isWarmupScopeCurrent()) {
+                    const stats = this.shaderWarmupParallelStats;
+                    stats.staleBatchAtlasReplans = (Number(stats.staleBatchAtlasReplans) || 0) + 1;
+                    // Only the still-current request may build one fresh plan.
+                    // The caller has already cleaned up the old isolated scene.
+                    resolve(waitForShaderWarmupFrame().then(() =>
+                        this.activeProject === warmupProject && isWarmupScopeCurrent()
+                            ? this.compileCurrentSceneProgramsIncremental(preview, task, {
+                                ...options, retriedBatchAtlasLease: true
+                            })
+                            : false));
+                    return;
+                }
+                resolve(result);
             };
 
             // Browsers/drivers without KHR cannot expose a non-blocking completion
@@ -49759,7 +51058,7 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                         plan.cleanup();
                         delete task.warmupCompletedUnits;
                         delete task.warmupTotalUnits;
-                        resolve(result);
+                        finishOrReplan(result, resolve);
                     };
                     const scheduleStep = callback => {
                         scheduleShaderWarmupFrame(callback, { hiddenDelayMs: 0 });
@@ -50352,7 +51651,7 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                     delete task.warmupCompletedUnits;
                     delete task.warmupTotalUnits;
                     stats.lastSchedulerWallMs = Math.max(0, now() - schedulerStartedAt);
-                    resolve(result);
+                    finishOrReplan(result, resolve);
                 };
                 const maybeFinish = () => {
                     if (finished || activeJobs > 0) return;
@@ -50445,6 +51744,7 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                             // since compile() never enters WebGLShadowMap.render().
                             const shouldRealizeSurface = !!(
                                 descriptorMetaForCompile.type === 'render' &&
+                                !options.deferSurfaceRealizationUntilLive &&
                                 job.renderTarget &&
                                 (options.surfacePrimeOnly === true ||
                                     descriptorMetaForCompile.shaderId === 'cinematic_craft')
@@ -50588,6 +51888,20 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                 renderer.info?.programs === originalRegistry &&
                 renderer.getContext?.() === originalContext && !originalContext?.isContextLost?.();
             if (!isContextCurrent()) return Promise.resolve(false);
+            // Terrain swaps its chunk materials after shader_update_complete.
+            // A late swap would bypass the camera-shadow hook below, causing
+            // Three to compile a second full family during its first draw.
+            const terrain = typeof window !== 'undefined' && window.BedrockStructureStudio;
+            if (terrain?.ensureLightflowMaterialsCurrent?.() === false) {
+                const project = this.activeProject;
+                const revision = this.projectRevision;
+                return waitForShaderWarmupFrame().then(() => {
+                    if (this.isUnloading || !isContextCurrent() || this.activeProject !== project ||
+                        this.projectRevision !== revision || window.BedrockStructureStudio !== terrain ||
+                        (task && task !== this.shaderWarmupCurrentTask)) return false;
+                    return this.primeLiveSceneRenderStateCooperatively(preview, task, options);
+                });
+            }
             this.completeCriticalPreviewStageForWarmup?.(task);
 
             const stats = this.shaderWarmupParallelStats;
@@ -50774,8 +52088,12 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
             // Priming the default framebuffer here creates another expensive
             // variant that the coordinated Lightflow scene never renders.
             stageStartedAt = now();
+            // The early target has no authoritative pass graph. Only the
+            // installed viewport scene knows which MRT outputs will be active.
+            const targetViewMode = this.getActiveViewMode();
+            const surfaceContract = this.getInstalledWarmupSurfaceContract(preview, task, targetViewMode);
             const surfaceRenderTarget = this.createShaderWarmupSurfaceTarget(renderer, {
-                targetViewMode: this.getActiveViewMode()
+                targetViewMode, surfaceContract
             });
             stageTimes.surfaceTargetCreateMs = Math.max(0, now() - stageStartedAt);
             // The same shader can require a different native draw setup when
@@ -50785,7 +52103,7 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                 ? surfaceRenderTarget.texture : [surfaceRenderTarget?.texture];
             const surfaceTargetShape = surfaceRenderTarget
                 ? [
-                    surfaceTextures.length,
+                    surfaceTextures.length, surfaceContract?.key || '',
                     surfaceRenderTarget.isWebGLMultipleRenderTargets === true ? 'mrt' : 'single',
                     ...surfaceTextures.map(texture => [
                         texture?.format, texture?.type, texture?.encoding,
@@ -50872,8 +52190,16 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                 // pipeline cold even when renderer.info.programs is unchanged.
                 let realization = { success: true, durationMs: 0, skipped: true };
                 const liveRealizationStartedAt = now();
+                // A cached Studio pass needs r129's live light arrays refreshed,
+                // not a viewport MRT draw. That disposable draw can force ANGLE
+                // to specialize a pipeline which Studio never uses. Only defer
+                // it for a validated external family with unchanged residency;
+                // this must not count as a realized viewport surface.
+                const cachedExternalState = !task && !!options.cachedExternalWarmupKey &&
+                    programsBeforeDraw?.length > 0 &&
+                    this.isRendererWarmupKeyValid(renderer, options.cachedExternalWarmupKey) === true;
                 const residentProgramsUnchanged = !!(
-                    reuseDrawCoverage &&
+                    (reuseDrawCoverage || cachedExternalState) &&
                     Array.isArray(renderer.info?.programs) &&
                     Array.isArray(programsBeforeDraw) &&
                     renderer.info.programs.length === programsBeforeDraw.length &&
@@ -50885,7 +52211,8 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                     typeof renderer.render === 'function' &&
                     typeof this.realizeRendererSceneOffscreen === 'function') {
                     if (!residentProgramsUnchanged) {
-                        await waitForShaderWarmupFrame({ fallbackMs: 64, hiddenDelayMs: 0 });
+                        if (options.yieldCachedStage) await options.yieldCachedStage();
+                        else await waitForShaderWarmupFrame({ fallbackMs: 64, hiddenDelayMs: 0 });
                     }
                     const current = isContextCurrent() && !this.isUnloading &&
                         (typeof options.isTaskValid !== 'function' || options.isTaskValid() !== false) &&
@@ -50904,6 +52231,8 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                 if (!realization.skipped) {
                     stats.liveSceneRealizationDraws =
                         (Number(stats.liveSceneRealizationDraws) || 0) + 1;
+                } else if (residentProgramsUnchanged && result !== false && realization.success && !reuseDrawCoverage) {
+                    stageTimes.cachedExternalLightStateOnly = true;
                 } else if (residentProgramsUnchanged && result !== false && realization.success) {
                     stageTimes.reusedLiveRealization = true;
                     stats.liveSceneRealizationReuses =
@@ -51114,7 +52443,8 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                 // Keep the progress surface paintable between persistent-resource
                 // allocation groups. The allocations themselves are synchronous in
                 // Three r129/ANGLE, but splitting them prevents one giant JS turn.
-                await waitForShaderWarmupFrame({ fallbackMs: 64, hiddenDelayMs: 0 });
+                if (options.yieldCachedStage) await options.yieldCachedStage();
+                else await waitForShaderWarmupFrame({ fallbackMs: 64, hiddenDelayMs: 0 });
                 if (!taskStillCurrent()) {
                     success = false;
                     return false;
@@ -51954,6 +53284,83 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
             }).finally(cleanup);
         },
 
+        canPrepareDefaultRendercraftLive(preview, material) {
+            const project = MaterialManager.getActiveProject();
+            const defaults = MaterialManager.defaultRendercraftPreset;
+            const renderer = preview?.renderer;
+            if (!project || project !== this.activeProject || project.format?.id !== 'free' ||
+                window.Modes?.selected?.id !== 'edit' || this.globalRenderMode !== 'classic' ||
+                this.getActiveViewMode() !== 'textured' || window.LightManagerStudioRenderSession ||
+                window.LightflowCinematicFrameContext || THREE.REVISION !== '129' ||
+                !renderer?.capabilities?.isWebGL2 || !isLightflowMRTAvailable() ||
+                !this.getParallelShaderCompileExtension(renderer) || !project.model_3d?.traverse ||
+                !defaults || material !== defaults.material || material.enableShadows !== true ||
+                material.vertex !== defaults.vertex || material.fragment !== defaults.fragment ||
+                MaterialManager.getExposedRendercraftPresetValues(material) !== defaults.uniforms) return false;
+
+            const elements = project.elements || [];
+            const cubes = getAllShaderElements();
+            const lights = elements.filter(element => element.constructor === window.LightElement);
+            if (!cubes.length || lights.length < 1 || lights.length > 2 ||
+                elements.length !== cubes.length + lights.length ||
+                !lights.every(light => light.parent === 'root' && light.visibility !== false &&
+                    light.light_type === 'directional' && light.key_light_enabled !== true) ||
+                lights.filter(light => light.has_shadow === true).length !== 1) return false;
+
+            const textures = new Map((project.textures || []).map(texture => [texture.uuid, texture]));
+            const opaqueTextures = new Set();
+            const meshes = new Set();
+            const nativeMaterial = THREE.Material.prototype;
+            const nativeObject = THREE.Object3D.prototype;
+            for (const cube of cubes) {
+                const mesh = this.getCubeMesh(cube);
+                const geometry = mesh?.geometry;
+                const data = mesh?.userData;
+                if (cube.constructor !== Cube || cube.parent !== 'root' || cube.visibility === false ||
+                    cube.sa_material_id || cube.sa_material_instance_id || cube.mcstructure_baked_mesh ||
+                    cube[ELEMENT_CAST_SHADOW_PROP] === false ||
+                    Object.keys(MaterialManager.getCubeFaceMaterialInstanceOverrides(cube)).length ||
+                    !cube.from?.every((value, axis) => Math.abs(value - cube.to[axis]) > 1e-6) ||
+                    mesh?.constructor !== THREE.Mesh || !geometry?.isBufferGeometry ||
+                    geometry.getAttribute('position')?.count !== 24 || geometry.index?.count !== 36 ||
+                    Object.keys(geometry.morphAttributes || {}).length || data?.lightflowSourceElement ||
+                    mesh.customDepthMaterial || mesh.customDistanceMaterial || mesh.onAfterRender !== nativeObject.onAfterRender ||
+                    (mesh.onBeforeRender !== nativeObject.onBeforeRender &&
+                        (mesh.onBeforeRender !== data?.saPerDrawUniformSyncHandler ||
+                            data.saPreviousOnBeforeRender !== nativeObject.onBeforeRender))) return false;
+
+                const uuid = cube.faces?.north?.texture;
+                const texture = textures.get(uuid);
+                if (!texture || !MATERIAL_SLOT_FACE_ORDER.every(name => cube.faces?.[name]?.texture === uuid) ||
+                    (texture.render_mode && texture.render_mode !== 'default') ||
+                    (texture.render_sides && texture.render_sides !== 'auto') || texture.frameCount > 1 ||
+                    texture.internal === false ||
+                    this.getMaterialTextureGroup(texture)) return false;
+
+                const map = this.getBlockbenchTextureMap(texture);
+                if (!map?.isTexture || map.isVideoTexture || map.isRenderTargetTexture ||
+                    map.encoding !== THREE.LinearEncoding || map.internalFormat) return false;
+                if (!opaqueTextures.has(texture)) {
+                    const profile = getTextureAlphaProfile(texture);
+                    if (textureAlphaProfileCache.get(texture)?.profile !== profile ||
+                        profile.alphaClass !== 'opaque' || profile.meanAlpha !== 1) return false;
+                    opaqueTextures.add(texture);
+                }
+                const slots = this.getMaterialList(mesh.material);
+                if (!slots.length || !slots.every(slot => slot?.constructor === THREE.MeshBasicMaterial &&
+                    (!slot.map || slot.map === map) && slot.opacity === 1 && !slot.transparent && !slot.alphaTest &&
+                    !slot.wireframe && !slot.vertexColors && !slot.clippingPlanes?.length &&
+                    slot.onBuild === nativeMaterial.onBuild && this.hasRenderBatchAtlasCompatibleHook(slot))) return false;
+                meshes.add(mesh);
+            }
+
+            let hasOtherModelMeshes = false;
+            project.model_3d.traverse(object => {
+                if (object.isPoints || (object.isMesh && !meshes.has(object))) hasOtherModelMeshes = true;
+            });
+            return !hasOtherModelMeshes;
+        },
+
         compileGlobalRenderModeTransition(
             task,
             preview = this.getShaderWarmupPreview()
@@ -52019,7 +53426,9 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                 this.cancelPendingSceneUpdate();
                 this.globalRenderModeTransitionActive = true;
                 try {
+                    const classicPreviewChanged = (this.globalRenderMode === 'classic') !== (nextRenderMode === 'classic');
                     this.globalRenderMode = nextRenderMode;
+                    if (classicPreviewChanged) Blockbench.dispatchEvent('lightflow_classic_key_preview_changed');
                     const activatedLightflow = nextRenderMode !== 'classic'
                         && this.activateLightflowViewMode('global_mode_change', {
                             deferMaterialRefresh: true
@@ -52043,19 +53452,28 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                     this.globalRenderModeTransitionActive = false;
                 }
 
+                const liveProject = this.activeProject;
+                const liveRevision = this.projectRevision;
+                const liveOptions = task.preCommitTiming?.exactLiveOnly ? {
+                    isTaskValid: () => contextCurrent() && liveProject === this.activeProject &&
+                        liveProject === MaterialManager.getActiveProject() &&
+                        liveRevision === this.projectRevision && preview === this.getShaderWarmupPreview()
+                } : undefined;
                 return Promise.resolve(
-                    this.primeLiveSceneRenderStateCooperatively(preview, task)
+                    this.primeLiveSceneRenderStateCooperatively(preview, task, liveOptions)
                 ).then(livePrimeCompleted => {
                     if (livePrimeCompleted === false || task !== this.shaderWarmupCurrentTask) return false;
                     return this.primeAuxiliaryPreviewProgramsCooperatively(preview, task, {
                         targetViewMode: this.getActiveViewMode(),
-                        exactLiveMaterials: true
+                        exactLiveMaterials: true,
+                        ...liveOptions
                     });
                 }).then(auxiliaryCompleted => {
                     if (auxiliaryCompleted === false || task !== this.shaderWarmupCurrentTask) return false;
-                    return this.primeCanonicalPreviewResourcesCooperatively(preview, task);
+                    return this.primeCanonicalPreviewResourcesCooperatively(preview, task, liveOptions);
                 }).then(resourcePrimeCompleted => {
-                    const completed = resourcePrimeCompleted !== false && task === this.shaderWarmupCurrentTask;
+                    const completed = resourcePrimeCompleted !== false && task === this.shaderWarmupCurrentTask &&
+                        liveOptions?.isTaskValid() !== false;
                     if (completed && preview?.renderer && contextCurrent()) {
                         this.rememberRendererWarmupKey(
                             preview.renderer,
@@ -52093,6 +53511,15 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                 return Promise.resolve(commit(true));
             }
 
+            // This path has a single opaque default surface with directional
+            // shadows. Prepare the actual installed topology once. The exact
+            // live prime and the first-draw barrier still own readiness.
+            if (nextRenderMode === 'cinematic_craft' && targetViewMode === 'lightflow' &&
+                this.canPrepareDefaultRendercraftLive(preview, material)) {
+                task.preCommitTiming = { skipped: true, exactLiveOnly: true, durationMs: 0, targetViewMode };
+                return Promise.resolve(commit(true));
+            }
+
             // Keep the visible scene in its current mode while the exact target
             // Rendercraft/Lightflow material variants are prepared on isolated
             // meshes. Commit to the live scene only after KHR reports completion.
@@ -52104,6 +53531,11 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                 renderMode: nextRenderMode,
                 ...targetOptions,
                 deferAuxiliaryUntilLive: true,
+                // Keep KHR submission and cancellation before commit. Draw
+                // only once the live scene has selected the real output mask.
+                deferSurfaceRealizationUntilLive: nextRenderMode === 'cinematic_craft' &&
+                    targetViewMode === 'lightflow' && rendererAtStart?.capabilities?.isWebGL2 &&
+                    THREE.REVISION === '129' && !!this.getParallelShaderCompileExtension?.(rendererAtStart),
                 deferShadowsUntilLive: !!this.getParallelShaderCompileExtension?.(preview?.renderer),
                 isTaskValid: () => !this.isUnloading && this.shaderWarmupCurrentTask === task &&
                     this.pendingGlobalRenderMode === nextRenderMode &&
@@ -52357,13 +53789,20 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                     if (!materials.some(material => !preparedShapes.get(material)?.has(shape))) return;
                     // Object3D.copy serializes userData in Three r129. Integration
                     // metadata may reference a parent/mesh and is irrelevant here.
+                    // Mesh.copy in r129 ignores clone(false). Descendants are
+                    // visited independently below; inheriting them would also
+                    // compile the original Rendercraft coverage shader without
+                    // shadows while leaving Rendercraft. Restore before traversal.
                     const sourceUserData = object.userData;
+                    const children = object.children;
                     let clone;
                     try {
                         object.userData = {};
+                        if (children?.length) object.children = [];
                         clone = object.clone(false);
                     } finally {
                         object.userData = sourceUserData;
+                        if (children?.length) object.children = children;
                     }
                     const mapMaterial = source => this.getShaderWarmupClassicMaterial(source) || source;
                     clone.material = Array.isArray(object.material)
@@ -52475,6 +53914,7 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
             const shadowMap = preview.renderer.shadowMap;
             const previousShadowsEnabled = shadowMap?.enabled;
             const materialChanges = [];
+            const coverageChanges = [];
             try {
                 if (!this.shaderWarmupFallbackMaterial) {
                     this.shaderWarmupFallbackMaterial = new THREE.MeshBasicMaterial({
@@ -52491,6 +53931,19 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                 if (useClassic) {
                     scene.traverse(object => {
                         if (!object.isMesh || !object.material) return;
+                        // Classic draws both alpha ranges on the parent. Its
+                        // split coverage child would run the original shader
+                        // with shadows disabled during this provisional draw.
+                        const coverage = object.userData?.saOpaqueCoveragePass &&
+                            this.opaqueCoveragePasses?.get(object.parent);
+                        if (coverage?.pass === object && object.visible && !object.children?.length &&
+                            coverage.sources.every((slot, i) => coverage.materials[i]?.saOpaqueCoveragePlaceholder ||
+                                (slot?.is_sa_cloned && this.shaderWarmupClassicMaterials.get(slot) ===
+                                    (Array.isArray(object.parent.material) ? object.parent.material[i] : object.parent.material)))) {
+                            coverageChanges.push(object);
+                            object.visible = false;
+                            return;
+                        }
                         const source = object.material;
                         const mapMaterial = material => this.getShaderWarmupClassicMaterial(material) ||
                             this.shaderWarmupFallbackMaterial;
@@ -52516,6 +53969,7 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                     '[Shader Architect] Temporary warm-up preview failed.', error);
                 return undefined;
             } finally {
+                coverageChanges.forEach(object => { object.visible = true; });
                 materialChanges.forEach(({ object, source }) => { object.material = source; });
                 scene.overrideMaterial = previousOverride;
                 if (shadowMap) shadowMap.enabled = previousShadowsEnabled;
@@ -52762,7 +54216,9 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                     }
                     if (contextInterrupted() || !isRequestCurrent()) return false;
                     if (task.type === 'scene') {
+                        const currentViewMode = this.getActiveViewMode();
                         return this.compileCurrentSceneProgramsIncremental(preview, task, {
+                            surfaceContract: this.getInstalledWarmupSurfaceContract(preview, task, currentViewMode),
                             renderMode: task.lightflowActivationCommitted ? '' : task.renderMode || '',
                             lightTopologyOnly: task.lightTopologyOnly === true,
                             partialSceneWarmup: task.partialSceneWarmup === true,
@@ -52772,9 +54228,7 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                             // MRT target class too; default-framebuffer programs have
                             // a different Three cache identity and do not cover the
                             // first coordinated surface pass.
-                            targetViewMode: task.activateLightflowAfterWarmup
-                                ? 'lightflow'
-                                : this.getActiveViewMode()
+                            targetViewMode: task.activateLightflowAfterWarmup ? 'lightflow' : currentViewMode
                         });
                     }
                     if (task.type === 'global') {
@@ -53686,7 +55140,7 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
 
         applyMaterialTextureSources(sourceState, shader) {
             const uniforms = shader?.uniforms || {};
-            const base = this.resolveUniformTexture(uniforms.map);
+            const base = sourceState.baseColorOverride;
             if (base) {
                 sourceState.blockbenchTexture = base.blockbenchTexture;
                 sourceState.map = base.map;
@@ -53886,7 +55340,7 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
             return textures;
         },
 
-        getBlockbenchTextureSourceState(cube, faceName, sourceMaterial, fallbackTexture) {
+        getBlockbenchTextureSourceState(cube, faceName, sourceMaterial, fallbackTexture, shader = null) {
             // Terrain slots already contain the resolved atlas or flipbook.
             // Project defaults and layered textures belong to editable elements.
             const terrain = cube?.mesh?.userData?.bedrockStructurePrebatched === true;
@@ -53960,18 +55414,22 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                 ? new THREE.Vector2(...linkedUvSize) : getBlockbenchTextureSize(
                 (nativePBR && nativePBR.colorTexture) || blockbenchTexture
             ) || getThreeTextureSize(nativeMap);
-            const alphaProfile = getTextureAlphaProfile(blockbenchTexture || nativeMap);
+            // Resolve the sampler before Auto selects its coverage class. A face
+            // atlas and the artist's replacement Base Color can have opposite alpha.
+            const baseColorOverride = shader?.uniforms?.map ? this.resolveUniformTexture(shader.uniforms.map) : null;
+            const alphaProfile = getTextureAlphaProfile(baseColorOverride?.blockbenchTexture || baseColorOverride?.map || blockbenchTexture || nativeMap);
+            const nativeTerrainCoverage = terrain && !baseColorOverride;
             const baseAlpha = nativePBR && Number.isFinite(Number(nativePBR.baseAlpha))
                 ? Math.max(0, Math.min(1, Number(nativePBR.baseAlpha)))
                 : (nativeMaterial && Number.isFinite(Number(nativeMaterial.opacity))
                     ? Math.max(0, Math.min(1, Number(nativeMaterial.opacity)))
                     : 1);
-            const alphaMode = terrain && nativeMaterial && renderMode !== 'additive' && renderMode !== 'emissive'
+            const alphaMode = nativeTerrainCoverage && nativeMaterial && renderMode !== 'additive' && renderMode !== 'emissive'
                 ? (nativeMaterial.transparent || baseAlpha < 0.999 ? LightflowAlphaMode.BLEND
                     : getSemanticMaterialAlphaTest(nativeMaterial) > 0 ? LightflowAlphaMode.MASK : LightflowAlphaMode.OPAQUE)
                 : resolveLightflowAlphaMode(renderMode, alphaProfile, baseAlpha);
             const hasTranslucency = alphaMode === LightflowAlphaMode.BLEND;
-            const isEmpty = (!terrain && alphaProfile.isEmpty) || baseAlpha <= 0.001;
+            const isEmpty = (!nativeTerrainCoverage && alphaProfile.isEmpty) || baseAlpha <= 0.001;
             const emissiveAlphaPayload = renderMode === 'emissive' && (
                 alphaProfile.alphaClass !== 'opaque' || baseAlpha < 0.999
             );
@@ -53981,7 +55439,7 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                     ? 'cutout'
                     : (hasTranslucency || alphaMode === LightflowAlphaMode.ADDITIVE)
                         ? 'translucent'
-                        : (terrain ? alphaMode === LightflowAlphaMode.MASK : alphaProfile.alphaClass === 'cutout')
+                        : (nativeTerrainCoverage ? alphaMode === LightflowAlphaMode.MASK : alphaProfile.alphaClass === 'cutout')
                             ? 'cutout'
                             : 'opaque';
             const isAdditive = renderMode === 'additive';
@@ -54007,7 +55465,8 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                 textureSize,
                 alphaMode,
                 alphaClass,
-                alphaProfile: Object.assign({}, alphaProfile, { isEmpty, alphaClass }, terrain ? {hasTranslucency} : null),
+                alphaProfile: Object.assign({}, alphaProfile, { isEmpty, alphaClass }, nativeTerrainCoverage ? {hasTranslucency} : null),
+                baseColorOverride,
                 baseAlpha,
                 hasTranslucency,
                 transparent: alphaMode === LightflowAlphaMode.BLEND || alphaMode === LightflowAlphaMode.ADDITIVE,
@@ -54053,7 +55512,11 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
             // This specialized surface has no alpha-class branches until MRT
             // injection. Resolve the emission alpha with a per-material uniform
             // instead of compiling the same lighting/shadow kernel three times.
-            const rendercraftAlphaGuards = alphaClass !== 'opaque' &&
+            // Preserve the reference program boundary for authored shadow filters.
+            const rcFiltered = !(globalThis.ShaderEngine?.rcPacketExperiment === true &&
+                typeof globalThis.LightManagerCameraShadows?.normalizeRcSkinIO === 'function' &&
+                String(globalThis.THREE?.REVISION) === '129' && globalThis.LightManagerCameraShadows.getFilterFeatures?.() === 0 && isLightflowMRTAvailable());
+            const rendercraftAlphaGuards = (alphaClass !== 'opaque' || !rcFiltered) &&
                 fragmentShader.includes('// SA_RENDERCRAFT_SURFACE_EXPORT') &&
                 fragmentShader.includes('#define RC_DYNAMIC_LIGHT_LOOP 1')
                 ? [...fragmentShader.matchAll(/#if SA_TEXTURE_ALPHA_TRANSLUCENT == 1\s*\n([\s\S]*?)\n#endif/g)] : [];
@@ -54081,6 +55544,7 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                 !shaderAlreadyHandlesEmissive &&
                 !shaderHandlesNativePBREmissive;
             const variantKey = [
+                ...(runtimeRendercraftAlpha && !rcFiltered ? ['rc-packet'] : []),
                 sourceState.layered ? 1 : 0,
                 needsEmissiveFallback ? 1 : 0,
                 nativePBRFeatures.merMap ? 1 : 0,
@@ -54118,6 +55582,7 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                     `#define SA_TEXTURE_ALPHA_TRANSLUCENT ${alphaClass === 'translucent' ? 1 : 0}`
                 ]),
                 ...(runtimeRendercraftAlpha ? ['#define SA_TEXTURE_ALPHA_OPAQUE 0'] : []),
+                ...(runtimeRendercraftAlpha && !rcFiltered ? ['#define LF_RC_PACKET_COVERAGE 1', 'uniform bool lfRcSolid;'] : []),
                 'uniform float SA_ALPHA_CUTOFF;',
                 `#define SA_NATIVE_PBR_HAS_MER_MAP ${nativePBRFeatures.merMap ? 1 : 0}`,
                 `#define SA_NATIVE_PBR_HAS_EMISSIVE_MAP ${nativePBRFeatures.emissiveMap ? 1 : 0}`,
@@ -55681,6 +57146,7 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                 const pass = new THREE.Mesh(mesh.geometry, Array.isArray(mesh.material) ? materials : materials[0]);
                 pass.name = 'Lightflow Toon Outline Extrusion';
                 pass.userData.saToonOutlinePass = true;
+                pass.userData.lightflowNoShadow = true;
                 pass.castShadow = false;
                 pass.receiveShadow = false;
                 pass.raycast = () => {};
@@ -55775,7 +57241,7 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                         const incoming = source.uniforms;
                         // Camera hooks retain shallow copies of the uniform cells.
                         // Preserve their identities while adopting new authored values.
-                        for (const key of ['saCoverageSplitEnabled', 'SA_ALPHA_TRANSLUCENT', 'SA_ALPHA_CUTOFF']) {
+                        for (const key of ['saCoverageSplitEnabled', 'SA_ALPHA_TRANSLUCENT', 'SA_ALPHA_CUTOFF', 'lfRcSolid']) {
                             const cell = state.table[key];
                             if (cell && incoming[key]) {
                                 cell.value = incoming[key].value;
@@ -55853,13 +57319,15 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                 // A changed registered chain must not fall through to the
                 // ordinary default/camera admission path.
                 if (terrain != null) return terrain === true;
-                if (source.onBeforeCompile === native.onBeforeCompile &&
+                const rcHook = hook => source.uniforms?.lfRcSolid && source.fragmentShader.includes("#define LF_RC_PACKET_COVERAGE 1") &&
+                    this.rcSkinHooks?.get(hook) === native.onBeforeCompile;
+                if ((source.onBeforeCompile === native.onBeforeCompile || rcHook(source.onBeforeCompile)) &&
                     source.customProgramCacheKey === native.customProgramCacheKey) return true;
                 const camera = manager?.materials?.get(source);
                 const origin = manager?.materialHookOrigins?.get(source.onBeforeCompile);
                 return !!camera && !!origin && camera.hook === source.onBeforeCompile &&
                     camera.key === source.customProgramCacheKey &&
-                    camera.original === native.onBeforeCompile && camera.originalKey === native.customProgramCacheKey &&
+                    (camera.original === native.onBeforeCompile || rcHook(camera.original)) && camera.originalKey === native.customProgramCacheKey &&
                     origin.original === camera.original && origin.originalKey === camera.originalKey && origin.key === camera.key &&
                     camera.hook.lightflowPreviousOnBeforeCompile === camera.original;
             };
@@ -55925,6 +57393,13 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                     };
                     const forwardCompile = material.onBeforeCompile = function (compiled, renderer) {
                         source.onBeforeCompile?.call(this, compiled, renderer);
+                        // Coverage forwards the original hook with a different material `this`.
+                        // Complete normalization only for our untouched forwarding chain.
+                        if (this.onBeforeCompile === forwardCompile && source.onBuild === THREE.Material.prototype.onBuild &&
+                            ShaderEngine.rcSkinHooks?.get(source.onBeforeCompile) === THREE.Material.prototype.onBeforeCompile &&
+                            compiled.fragmentShader.includes("#define LF_RC_PACKET_COVERAGE 1")) {
+                            window.LightManagerCameraShadows?.canonicalizeRendercraftPrefix?.(compiled, renderer);
+                        }
                         // The camera hook spreads the uniform table. Reattach
                         // live forwarding only for borrowed cells; retain all
                         // renderer-owned overrides supplied by that hook.
@@ -55940,6 +57415,17 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                     const forwardKey = material.customProgramCacheKey = () => source.customProgramCacheKey() +
                         (material.onBuild === forwardBuild && material.onBeforeCompile === forwardCompile &&
                             material.customProgramCacheKey === forwardKey && canShareProgram(source) ? '' : '|opaque-coverage');
+                    // Only an intact, owned forwarder with an already decorated
+                    // source can reuse the camera hook during receiver traversal.
+                    // Explicitly installed independent hooks remain independent.
+                    const camera = typeof window !== 'undefined' ? window.LightManagerCameraShadows : null;
+                    this.rcCoverageOwners?.set(material, () => material.onBuild === forwardBuild &&
+                        material.onBeforeCompile === forwardCompile && material.customProgramCacheKey === forwardKey &&
+                        canShareProgram(source) ? source : null);
+                    camera?.coverageForwarders?.set(material, () =>
+                        material.onBuild === forwardBuild && material.onBeforeCompile === forwardCompile &&
+                        material.customProgramCacheKey === forwardKey && camera.materials.has(source) &&
+                        canShareProgram(source));
                 } else {
                     material.onBeforeCompile = source.onBeforeCompile;
                     material.customProgramCacheKey = () => `${source.customProgramCacheKey()}|opaque-coverage`;
@@ -55956,6 +57442,29 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                 const pass = new THREE.Mesh(mesh.geometry, Array.isArray(mesh.material) ? materials : materials[0]);
                 pass.name = 'Lightflow opaque texture coverage';
                 pass.userData.saOpaqueCoveragePass = true;
+                // A scene-wide Light Manager refresh must not turn this beauty
+                // helper into a second, opaque caster over the alpha-aware mesh.
+                pass.userData.lightflowNoShadow = true;
+                if (mesh.userData.lightflowTerrainSection) {
+                    // The coverage shader discards every fragment below 0.999.
+                    // Cull only this owned helper, before Three queues a draw.
+                    // Recheck live maps and uniforms even between material
+                    // rebuilds. Keep explicit visibility and all shadow draws.
+                    let enabled = pass.visible;
+                    Object.defineProperty(pass, 'visible', {
+                        configurable: true, enumerable: true,
+                        set(value) { enabled = value; },
+                        get() {
+                            if (!enabled) return false;
+                            const empty = window.LightflowSceneLinks?.terrainCoverageIsEmpty;
+                            if (!empty) return true;
+                            for (const source of sources) {
+                                if (usesCoverage(source) && !empty(source)) return true;
+                            }
+                            return false;
+                        }
+                    });
+                }
                 pass.raycast = () => {};
                 pass.onBeforeRender = (renderer, scene, camera, geometry, material, group) => {
                     const index = group?.materialIndex ?? 0;
@@ -55985,7 +57494,10 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
             record.pass.material = Array.isArray(mesh.material) ? record.materials : record.materials[0];
         },
 
+        mountWorkspacePreview(options) { return mountShaderWorkspacePreview(options); },
+
         applyToMesh(cube, shader, options = {}) {
+            const isolated = options.isolatedPreview === true;
             const viewMode = this.getActiveViewMode();
             if (!options.ignoreViewMode && !this.shouldApplyShaderArchitectMaterials(viewMode)) return false;
             if (!options.ignoreViewMode && this.getViewModeMaterialPolicy(viewMode) === 'classic') {
@@ -56561,7 +58073,7 @@ ${stochasticAlpha
                 targetMaterial.fragmentShader = nextFragmentShader;
                 targetMaterial.glslVersion = nextGlslVersion;
                 targetMaterial.lights = nextLights;
-                targetMaterial.sa_shader_id = activeShader.baseMaterialId || activeShader.id || activeShader.name || 'material';
+                targetMaterial.sa_shader_id = getMaterialRuntimeProgramId(activeShader) || 'material';
                 targetMaterial.sa_source_face_name = sourceState.faceName || '';
                 targetMaterial.sa_source_render_mode = sourceState.renderMode || 'default';
                 targetMaterial.sa_texture_render_mode = sourceState.textureRenderMode || sourceState.renderMode || 'default';
@@ -56592,6 +58104,10 @@ ${stochasticAlpha
                 const coverageCutoff = getLightflowCoverageCutoff(sourceState);
                 targetMaterial.uniforms.SA_ALPHA_CUTOFF = targetMaterial.uniforms.SA_ALPHA_CUTOFF || { value: coverageCutoff };
                 targetMaterial.uniforms.SA_ALPHA_CUTOFF.value = coverageCutoff;
+                if (nextFragmentShader.includes('#define LF_RC_PACKET_COVERAGE 1')) {
+                    targetMaterial.uniforms.lfRcSolid ||= {value: false};
+                    targetMaterial.uniforms.lfRcSolid.value = sourceState.alphaClass === 'opaque';
+                } else delete targetMaterial.uniforms.lfRcSolid;
                 if (nextFragmentShader.includes('// SA_LIGHTFLOW_RUNTIME_ALPHA')) {
                     targetMaterial.uniforms.SA_ALPHA_TRANSLUCENT ||= { value: false };
                     targetMaterial.uniforms.SA_ALPHA_TRANSLUCENT.value = sourceState.alphaClass === 'translucent';
@@ -56630,7 +58146,7 @@ ${stochasticAlpha
                     if (isAuthoredAmbient && targetMaterial.uniforms[key] === this.sharedFrameUniforms?.[key]) {
                         delete targetMaterial.uniforms[key];
                     }
-                    if (!isAuthoredAmbient && isSystemUniform(key)) {
+                    if (!isolated && !isAuthoredAmbient && isSystemUniform(key)) {
                         val = resolveSystemUniformValue(key, cube, val, sourceState);
                         const dynamicKeys = ['shade', 'lightside', 'lightcolor', 'uambient', 'uambientcolor', 'emissive', 'texture_size'];
                         if (!dynamicKeys.includes(key.toLowerCase())) {
@@ -56690,8 +58206,10 @@ ${stochasticAlpha
                 ScreenAccessManager.configureMaterial(targetMaterial, activeShader);
                 ScreenSpaceReflectionManager.configureMaterial(targetMaterial, activeShader);
 
-                this.bindSharedFrameUniforms(targetMaterial);
-                this.bindSharedLightUniforms(targetMaterial);
+                if (!isolated) {
+                    this.bindSharedFrameUniforms(targetMaterial);
+                    this.bindSharedLightUniforms(targetMaterial);
+                }
 
                 targetMaterial.transparent = nextTransparent;
                 targetMaterial.alphaTest = nextAlphaTest;
@@ -56705,6 +58223,21 @@ ${stochasticAlpha
                 targetMaterial.depthWrite = nextDepthWrite;
                 targetMaterial.blending = nextBlending;
 
+                if (nextFragmentShader.includes('#define LF_RC_PACKET_COVERAGE 1') &&
+                    !targetMaterial.userData?.saBatchAtlas && !targetMaterial.onBeforeCompile?.rcLiveSkin) {
+                    const fn=targetMaterial.onBeforeCompile;
+                    const wrapped=function(shader, renderer) {
+                        fn?.call(this,shader,renderer);
+                        window.LightManagerCameraShadows?.normalizeRcSkinIO?.(shader,this,renderer);
+                        if (this.onBeforeCompile === wrapped && shader.fragmentShader.includes("#define LF_RC_PACKET_COVERAGE 1")) {
+                            window.LightManagerCameraShadows?.canonicalizeRendercraftPrefix?.(shader, renderer);
+                        }
+                    };
+                    wrapped.lightflowPreviousOnBeforeCompile=fn;
+                    wrapped.rcLiveSkin=true;
+                    ShaderEngine.rcSkinHooks.set(wrapped,fn);
+                    targetMaterial.onBeforeCompile=wrapped;
+                }
                 if (programStateChanged) targetMaterial.needsUpdate = true;
                 targetMaterial.uniformsNeedUpdate = true;
             };
@@ -56771,7 +58304,8 @@ ${stochasticAlpha
                     cube,
                     sourceFaceName,
                     sourceMaterial,
-                    getFallbackTexture()
+                    getFallbackTexture(),
+                    activeShader
                 );
                 // A material-instance sampler can explicitly select a
                 // Blockbench texture. Keep the normal per-face texture path as
@@ -56793,7 +58327,7 @@ ${stochasticAlpha
                 const resolvedMap = this.getNearestSamplingTexture(resolvedMapSource);
 
                 let targetMaterial = sourceMaterial;
-                const targetShaderId = activeShader.baseMaterialId || activeShader.id || activeShader.name || 'material';
+                const targetShaderId = getMaterialRuntimeProgramId(activeShader) || 'material';
                 const rendercraftProgram = RendercraftProgramCompiler.isRendercraft(activeShader)
                     ? RendercraftProgramCompiler.build(activeShader, sourceState, { pass: 'beauty' })
                     : null;
@@ -56818,10 +58352,10 @@ ${stochasticAlpha
                     ? structuralProgram.vertexShader
                     : String(activeShader.vertex || '');
                 const baseFragmentShader = this.getFragmentShaderForTextureSource(
-                    structuralProgram ? structuralProgram.fragmentShader : activeShader.fragment,
+                    rendercraftProgram ? rendercraftProgram.driverFragmentShader : structuralProgram ? structuralProgram.fragmentShader : activeShader.fragment,
                     sourceState
                 );
-                const atmosphereSurfaceProgram = activeShader.overrideOnly ? null : window.LightflowAtmosphere?.decorateSurfaceProgram?.({
+                const atmosphereSurfaceProgram = isolated || activeShader.overrideOnly ? null : window.LightflowAtmosphere?.decorateSurfaceProgram?.({
                     vertexShader: baseVertexShader,
                     fragmentShader: baseFragmentShader
                 }) || null;
@@ -56831,24 +58365,47 @@ ${stochasticAlpha
                 let targetFragmentShader = decorateLightflowShadowFilters(injectLightflowMRTFragment(
                     atmosphereSurfaceProgram?.fragmentShader || baseFragmentShader
                 ));
-                if (mesh.geometry.getAttribute('bedrockBlockAo') && !activeShader.overrideOnly && activeShader.id !== 'bedrock_structure_fancy_classic') {
-                    const terrainProgram = injectTerrainVertexAO(targetVertexShader,targetFragmentShader);
+                const stockProgram = usesExactStockMaterialProgram(activeShader);
+                const sharedAO = !!rendercraftProgram && targetShaderId === 'cinematic_craft' &&
+                    stockProgram && !activeShader.materialInstanceId && !sourceState.layered &&
+                    (sourceState.alphaClass === 'opaque' || targetFragmentShader.includes('#define LF_RC_PACKET_COVERAGE 1')) && !sourceState.nativePBR?.useNormalMap &&
+                    !sourceState.nativePBR?.useHeightMap && prepareSharedRendercraftAo(mesh.geometry,mesh.userData);
+                if (sharedAO || (mesh.geometry.getAttribute('bedrockBlockAo') && !activeShader.overrideOnly &&
+                        activeShader.id !== 'bedrock_structure_fancy_classic')) {
+                    const terrainProgram = injectTerrainVertexAO(targetVertexShader,targetFragmentShader,
+                        sharedAO ? 'lightflowSurfaceAo' : 'bedrockBlockAo');
                     targetVertexShader = terrainProgram.vertexShader;
                     targetFragmentShader = terrainProgram.fragmentShader;
                 }
                 targetFragmentShader = injectLightflowRuntimeCoverageFragment(targetFragmentShader);
+                const terrainCoverage = mesh.userData?.bedrockStructurePrebatched === true ||
+                    !!mesh.geometry.getAttribute('bedrockBlockAo') || !!mesh.geometry.getAttribute('bedrockGreedyRepeat');
+                const nonblendedCoverage = !sourceState.transparent && sourceState.renderMode !== 'emissive' &&
+                    (sourceState.alphaClass === 'opaque' || sourceState.alphaClass === 'cutout');
+                const pbrCoverageProgram = pbrProgram && nonblendedCoverage && stockProgram &&
+                    !activeShader.materialInstanceId && targetShaderId === 'pbr_metallic_roughness' ? pbrProgram : null;
+                const lightflowCoverageProgram = (!terrainCoverage || (nonblendedCoverage && targetShaderId === 'lightflow' &&
+                    stockProgram && !activeShader.materialInstanceId)) ? lightflowSurfaceProgram : null;
                 const semanticAlphaTest = canNormalizeLightflowNativeAlphaTest(
-                    lightflowSurfaceProgram, targetVertexShader, targetFragmentShader, sourceMaterial,
-                    mesh.userData?.bedrockStructurePrebatched === true, sourceState.layered, isLightflowMRTAvailable()
-                ) ? structuralAlphaTest : undefined;
-                if (semanticAlphaTest !== undefined) structuralAlphaTest = 0;
+                    lightflowCoverageProgram || pbrCoverageProgram, targetVertexShader, targetFragmentShader, sourceMaterial,
+                    terrainCoverage, sourceState.layered, isLightflowMRTAvailable()
+                ) ? getLightflowCoverageCutoff(sourceState) : undefined;
+                if (semanticAlphaTest !== undefined) {
+                    structuralAlphaTest = 0;
+                    if (pbrCoverageProgram) {
+                        targetFragmentShader = targetFragmentShader.replace(
+                            /^#define SA_TEXTURE_ALPHA_OPAQUE [01]$/m,
+                            '// SA_PBR_STATIC_NONBLEND_ALPHA\n#define SA_TEXTURE_ALPHA_OPAQUE 0'
+                        );
+                    }
+                }
                 const activeShaderUsesLights = !!activeShader.enableShadows && isAffectedByLight(activeShader) &&
                     activeShader.uniforms?.SHADOWS?.value !== false &&
                     structuralProgram?.features?.shadowsRequested !== false;
                 // Admission follows the actual assembled shader contract, not
                 // the compiler's private feature names. The published features
                 // expose ssrMode instead of externalSSR.
-                const ownedCandidate = activeShaderUsesLights && !!structuralProgram &&
+                const ownedCandidate = !isolated && activeShaderUsesLights && !!structuralProgram &&
                     LightflowOwnedShadowBindings.isCandidateSource(targetVertexShader, targetFragmentShader);
                 // A partial material edit may mutate a shared shader definition
                 // in place. Rehash that definition once for the entire update.
@@ -56867,7 +58424,7 @@ ${stochasticAlpha
                     structuralAlphaTest,
                     semanticAlphaTest
                 );
-                const recipeMaterial = this.getMaterialFromRecipe(materialRecipeKey, semanticAlphaTest);
+                const recipeMaterial = isolated ? null : this.getMaterialFromRecipe(materialRecipeKey, semanticAlphaTest);
                 if (recipeMaterial) {
                     if (ownedCandidate) LightflowOwnedShadowBindings.noteCandidate(recipeMaterial);
                     return recipeMaterial;
@@ -56985,7 +58542,7 @@ ${stochasticAlpha
                                 ? injectLightflowInstancingVertex(rendercraftBloomProgram.vertexShader)
                                 : rendercraftBloomProgram.vertexShader,
                             fragmentShader: this.getFragmentShaderForTextureSource(
-                                rendercraftBloomProgram.fragmentShader,
+                                rendercraftBloomProgram.driverFragmentShader,
                                 sourceState
                             )
                         }
@@ -57122,19 +58679,19 @@ ${stochasticAlpha
                         material.dispose?.();
                     }
                 });
-                const pooled = this.poolMaterial(retained);
+                const pooled = isolated ? retained : this.poolMaterial(retained);
                 newMaterialSlots.fill(pooled);
                 mesh.material = pooled;
             } else {
                 for (let index = 0; index < newMaterialSlots.length; index++) {
-                    newMaterialSlots[index] = this.poolMaterial(newMaterialSlots[index]);
+                    if (!isolated) newMaterialSlots[index] = this.poolMaterial(newMaterialSlots[index]);
                 }
                 mesh.material = useMaterialArray ? newMaterialSlots : newMaterialSlots[0];
             }
             mesh.userData = mesh.userData || {};
             mesh.userData.saCollapsedMaterialSlots = collapsedMaterialSlots;
             mesh.userData.saOriginalMaterialSlotCount = sourceSlots.length;
-            this.ensurePerDrawUniformSync(mesh);
+            if (!isolated) this.ensurePerDrawUniformSync(mesh);
 
             const retainedMaterials = new Set(newMaterialSlots);
             sourceSlots.forEach(oldMaterial => {
@@ -57152,9 +58709,12 @@ ${stochasticAlpha
             const meshReceivesShadows = slotShaders.some(slotShader => (
                 slotShader && slotShader.enableShadows && isAffectedByLight(slotShader)
             ));
+            mesh.userData.saMaterialNoCastShadow = slotShaders.every(slotShader =>
+                (slotShader?.baseMaterialId || slotShader?.id) === 'shadow_catcher');
+            mesh.userData.saMaterialNoReceiveShadow = !meshReceivesShadows;
             mesh.castShadow = cube[ELEMENT_CAST_SHADOW_PROP] !== false &&
                 mesh.userData?.lightflowSourceElement?.sa_cast_shadow !== false &&
-                slotShaders.some(slotShader => (slotShader?.baseMaterialId || slotShader?.id) !== 'shadow_catcher');
+                !mesh.userData.saMaterialNoCastShadow;
             mesh.receiveShadow = meshReceivesShadows;
 
             const firstSourceState = sourceStates.filter(Boolean).sort((left, right) => {
@@ -57279,6 +58839,13 @@ ${stochasticAlpha
                     });
                 }
             });
+            // A filter switch changes the Rendercraft surface itself as well as
+            // its light receiver. Sync Scene Links after the recipe bump, not
+            // on the 250 ms watcher or the later live-prime fallback. Otherwise
+            // the isolated plan can link the *old* body with the *new* filter.
+            if (this.rcPacketExperiment && this.shadowFilterFamilyRefreshActive && this.globalRenderMode === "cinematic_craft") {
+                window.LightflowSceneLinks?.ensureMaterialsCurrent?.();
+            }
             Blockbench.dispatchEvent('shader_material_applied', { batch: true });
 
             PromotionalBevelJoinManager.rebuild();
@@ -57598,9 +59165,10 @@ ${stochasticAlpha
                     if (material.userData?.saSemanticAlphaTest !== undefined &&
                         !this.canReuseSemanticAlphaMaterial(material)) return false;
                     const face = cube?.type === 'cube' ? MaterialManager.getMaterialSlotFaceName(index) : null;
-                    const state = this.getBlockbenchTextureSourceState(cube, face, material, this.getFallbackTexture());
+                    const state = this.getBlockbenchTextureSourceState(cube, face, material, this.getFallbackTexture(), nextShader);
                     this.applyMaterialTextureSources(state, nextShader);
-                    const currentClass = material.fragmentShader?.includes('// SA_LIGHTFLOW_RUNTIME_ALPHA')
+                    const currentClass = (material.fragmentShader?.includes('// SA_LIGHTFLOW_RUNTIME_ALPHA') ||
+                        material.fragmentShader?.includes('// SA_PBR_STATIC_NONBLEND_ALPHA'))
                         ? (material.sa_source_alpha_class === 'cutout' ? 'masked' : material.sa_source_alpha_class)
                         : /#define SA_TEXTURE_ALPHA_OPAQUE 1\b/.test(material.fragmentShader)
                         ? 'opaque' : /#define SA_TEXTURE_ALPHA_TRANSLUCENT 1\b/.test(material.fragmentShader) ? 'translucent' : 'masked';
@@ -57627,6 +59195,7 @@ ${stochasticAlpha
             if (Number.isFinite(material.userData?.saSemanticAlphaTest)) {
                 material.userData.saSemanticAlphaTest = getLightflowCoverageCutoff(state);
             }
+            if (material.uniforms?.lfRcSolid) material.uniforms.lfRcSolid.value = state.alphaClass === 'opaque';
             if (material.uniforms?.SA_ALPHA_TRANSLUCENT) material.uniforms.SA_ALPHA_TRANSLUCENT.value = state.alphaClass === 'translucent';
         },
 
@@ -57766,7 +59335,8 @@ ${stochasticAlpha
                             cube,
                             faceName,
                             mat,
-                            this.getFallbackTexture()
+                            this.getFallbackTexture(),
+                            renderShader
                         );
                         this.applyMaterialTextureSources(sourceState, renderShader);
                         if (cause === 'material_instance_alpha_state') {
@@ -57803,6 +59373,10 @@ ${stochasticAlpha
             // Values in these pooled materials changed in place. Old recipes
             // can also point to them from an inactive project's cache.
             this.evictMutatedMaterialRecipes(updatedMaterials);
+            // Uniform-only edits bypass shader_material_applied. Depth/distance
+            // uniforms changed just as on a rebuild; refresh the manually cached
+            // light maps once, not per mesh and not for unrelated uniform edits.
+            if (updatedAlphaStates.size) window.LightManagerMarkShadowsDirty?.({ materials: true });
             Blockbench.dispatchEvent('shader_update_complete', {
                 cause,
                 partial: Array.isArray(options.cubes),
@@ -58820,221 +60394,216 @@ ${stochasticAlpha
 
     function initPerformanceDialog() {
         if (PerformanceDialog) return PerformanceDialog;
-        PerformanceDialog = new Dialog({
+        // Native Dialog.hide() may be called directly without onCancel/onConfirm.
+        // Stop detailed profiling on that path as well as on Escape or the close button.
+        class RenderPerformanceDialog extends Dialog {
+            hide() { LightflowFrameProfiler.setMode('normal'); return super.hide(); }
+        }
+        PerformanceDialog = new RenderPerformanceDialog({
             id: 'sa_performance_dialog',
             title: 'shader_architect.performance.title',
-            width: 920,
+            width: 752,
             buttons: ['dialog.close'],
             component: {
+                components: {
+                    'performance-folder': {
+                        props:{title:String,icon:String,count:Number,initiallyOpen:Boolean},
+                        template: `
+                            <details class="sa-performance-group lf-native-disclosure lf-panel-disclosure" :open="initiallyOpen">
+                                <summary @keydown.enter.space.stop>
+                                    <i class="material-icons" aria-hidden="true">{{ icon }}</i>
+                                    <span class="lf-subsection-title">{{ title }}</span>
+                                    <small v-if="count != null" class="sa-performance-count">{{ count }}</small>
+                                    <i class="material-icons sa-performance-caret" aria-hidden="true">chevron_right</i>
+                                </summary>
+                                <div class="sa-performance-folder-body"><slot></slot></div>
+                            </details>
+                        `
+                    }
+                },
                 data() {
-                    return {
-                        report: {
-                            stats: {},
-                            limiter: null,
-                            effects: [],
-                            findings: [],
-                            materialGroups: []
-                        }
-                    };
+                    return { page:'overview', snapshotTime:'', report:{stats:{}, limiter:null, effects:[], findings:[], materialGroups:[]} };
+                },
+                computed: {
+                    passes() { return this.report.stats.logicalFrameProfile?.passes || []; },
+                    warnings() { return this.report.findings.filter(item => item !== this.p('finding.none')); },
+                    gpuNote() {
+                        const frame = this.report.stats.logicalFrameProfile;
+                        if (!frame) return 'no_frame';
+                        if (frame.gpuDisjoint) return 'gpu_disjoint';
+                        if (Number.isFinite(frame.gpuMs)) return null;
+                        return frame.gpuSupported ? 'gpu_pending' : 'gpu_unavailable';
+                    },
+                    overviewMetrics() {
+                        const s = this.report.stats;
+                        return [
+                            ['frame_cpu', s.logicalFrameCpuMs, 'ms'], ['frame_gpu', s.logicalFrameGpuMs, 'ms'],
+                            ['actual_calls', s.rendererCallsLastFrame], ['visible_elements', s.visibleElements]
+                        ].map(([label,v,unit]) => ({label,display:unit && Number.isFinite(v) ? v.toFixed(2) : this.value(v),unit:Number.isFinite(v) ? unit : null}));
+                    },
+                    evidence() {
+                        const m = this.report.limiter?.metrics; if (!m) return [];
+                        return [
+                            ['limiter.cpu_gpu_ratio', this.ratio(m.cpuSamples && m.gpuSamples ? m.cpuGpuRatio : null)],
+                            ['limiter.pixel_share', this.percent(m.gpuSamples ? m.pixelPassShare : null)],
+                            ['limiter.shadow_share', this.percent(m.gpuSamples ? m.shadowPassShare : null)],
+                            ['limiter.samples', this.value(m.cpuSamples) + ' / ' + this.value(m.gpuSamples)]
+                        ];
+                    },
+                    frameDetail() {
+                        const s=this.report.stats, f=s.logicalFrameProfile;
+                        return [
+                            ['frame_cpu_p95', this.ms(s.logicalFrameStatistics?.frameCpu?.p95)],
+                            ['frame_gpu_p95', this.ms(s.logicalFrameStatistics?.frameGpu?.p95)],
+                            ['frame_passes', this.value(f ? s.logicalFramePasses : null)],
+                            ['target_switches', this.value(f ? s.logicalFrameTargetSwitches : null)],
+                            ['triangles', this.value(s.rendererTrianglesLastFrame)],
+                            ['budget_target', this.ms(s.frameBudget?.targetGpuMs)],
+                            ['quality_scale', this.ratio(s.frameBudget?.qualityScale)],
+                            ['animated_targets', this.value(s.animationRuntime?.metrics?.animatedTargets)],
+                            ['pose_cpu', this.ms(s.animationRuntime?.metrics?.poseCpuMs)]
+                        ];
+                    },
+                    sceneDetail() {
+                        const s=this.report.stats;
+                        return [
+                            ['elements','category',[['elements',s.elements],['cubes',s.cubeElements],['meshes',s.meshElements],['texture_meshes',s.textureMeshElements],['billboards',s.billboardElements],['other_elements',s.otherElements]]],
+                            ['resources','memory',[['gpu_materials',s.gpuMaterials],['programs',s.rendererPrograms],['geometries',s.rendererGeometries],['textures',s.rendererTextures],['project_textures',s.projectTextures],['sampling_textures',s.nearestSamplingTextures],['effect_textures',s.effectRenderTargetTextures],['overrides_defined',s.materialOverridesDefined],['overrides_visible',s.visibleMaterialOverrides],['override_assignments',s.visibleMaterialOverrideAssignments]]],
+                            ['batching','layers',[['logical_draws',s.logicalMaterialBatches],['estimated_draws',s.estimatedSceneDrawsPerFrame],['batches',s.renderBatches],['batched_members',s.renderBatchMembers],['saved_draws',s.savedRenderDraws],['dynamic_batches',s.dynamicInstanceBatches],['dynamic_instances',s.dynamicInstances],['dynamic_saved_draws',s.savedDynamicInstanceDraws]]]
+                        ].map(([label,icon,rows])=>({label,icon,rows:rows.map(([name,value])=>[name,this.value(value)])}));
+                    }
                 },
                 mounted() {
-                    LightflowFrameProfiler.setMode('inspector');
-                    this.refresh();
+                    const make = (kind, key, options, host, changed) => {
+                        const form={form_data:{},updateValues:()=>changed(field.getValue())};
+                        const field=new FormElement.types[kind]('sa_perf_'+key,options,form);
+                        form.form_data[field.id]=field;
+                        field.build(host); field.setup(); return field;
+                    };
+                    const tabs = this._tabs = make('tab_select', 'sections', LightManagerUI.formDesign.tabs({
+                        presentation:'connected',dock:false,expand:true,label:this.p('title'),value:this.page,
+                        options:{overview:{name:this.p('overview')},frame:{name:this.p('tab_frame')},scene:{name:this.p('scene')}}
+                    }),this.$refs.tabs,next=>{ this.page=next; this.$refs.scroll.scrollTop=0; });
+                    for (const [key,button] of Object.entries(tabs.button_nodes)) {
+                        const panel=this.$el.querySelector('#sa_perf_page_'+key);
+                        button.setAttribute('aria-controls',panel.id); panel.setAttribute('aria-labelledby',button.id);
+                    }
+                    this._budget=make('enum_select','budget',LightManagerUI.formDesign.enum({
+                        label:this.p('budget_label'),inline_label:true,text_only_menu:true,resettable:false,value:LightflowFrameBudgetController.editingPreset,
+                        options:Object.fromEntries(['adaptive','full','balanced','light'].map(key=>[key,this.p('preset_'+key)]))
+                    }),this.$refs.budget,next=>{
+                        if (next===LightflowFrameBudgetController.editingPreset) return;
+                        LightflowFrameBudgetController.setEditingPreset(next);
+                        this.refresh();
+                    });
                 },
                 beforeDestroy() {
+                    if (this._budget) this._budget.form.form_data={};
+                    if (this._tabs) this._tabs.form.form_data={};
+                    if (this._budget && Menu.open?.id===this._budget.id) Menu.open.hide();
+                    this._budget?.delete(); this._tabs?.delete();
                     LightflowFrameProfiler.setMode('normal');
                 },
                 methods: {
-                    t(key) {
-                        return tl(key);
-                    },
+                    t(key) { return tl(key); },
+                    p(key) { return tl('shader_architect.performance.'+key); },
                     refresh() {
-                        this.report = ShaderEngine.getPerformanceDiagnostics();
+                        this.report=ShaderEngine.getPerformanceDiagnostics();
+                        if (this._budget?.getValue()!==LightflowFrameBudgetController.editingPreset) this._budget?.setValue(LightflowFrameBudgetController.editingPreset);
+                        this.snapshotTime=new Date().toLocaleTimeString(String(window.Language?.code||'en').startsWith('es')?'es':'en',{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
                     },
-                    value(value) {
-                        return value === null || value === undefined ? '\u2014' : value;
-                    },
-                    ms(value) {
-                        return value !== null && value !== undefined && Number.isFinite(Number(value))
-                            ? `${Number(value).toFixed(2)} ms`
-                            : '\u2014';
-                    },
-                    ratio(value) {
-                        return value !== null && value !== undefined && Number.isFinite(Number(value))
-                            ? `${Number(value).toFixed(2)}x`
-                            : '\u2014';
-                    },
-                    percent(value) {
-                        return value !== null && value !== undefined && Number.isFinite(Number(value))
-                            ? `${(Number(value) * 100).toFixed(0)}%`
-                            : '\u2014';
-                    },
-                    withValue(key, value) {
-                        return String(tl(key)).split('{value}').join(String(value));
-                    },
-                    draws(row) {
-                        return row.drawsBefore !== row.draws
-                            ? `${row.drawsBefore} \u2192 ${row.draws}`
-                            : row.draws;
-                    }
+                    value(v) { return Number.isFinite(v) ? v.toLocaleString(String(window.Language?.code||'en').startsWith('es')?'es':'en') : '—'; },
+                    ms(v) { return Number.isFinite(v) ? v.toFixed(2)+' ms' : '—'; },
+                    ratio(v) { return Number.isFinite(v) ? v.toFixed(2)+'×' : '—'; },
+                    percent(v) { return Number.isFinite(v) ? Math.round(v*100)+'%' : '—'; },
+                    dimensions(w,h) { return Number.isFinite(w) && Number.isFinite(h) && w>0 && h>0 ? w+' × '+h : '—'; },
+                    withValue(key,v) { return String(tl(key)).split('{value}').join(String(v)); },
+                    draws(row) { return row.drawsBefore!==row.draws ? this.value(row.drawsBefore)+' → '+this.value(row.draws) : this.value(row.draws); }
                 },
                 template: `
-                    <div class="sa-performance">
-                        <div class="sa-performance-header">
-                            <details class="sa-performance-help">
-                                <summary>{{ t('shader_architect.performance.snapshot_help') }}</summary>
-                                <p class="sa-performance-note">{{ t('shader_architect.performance.live_note') }}</p>
-                            </details>
-                            <button class="sa-performance-refresh" type="button" @click="refresh">
-                                <i class="material-icons">refresh</i>
-                                {{ t('shader_architect.performance.refresh') }}
-                            </button>
+                    <div class="sa-performance lf-controls">
+                        <div ref="tabs" class="dialog_bar sa-performance-tabs"></div>
+                        <div class="sa-performance-tools">
+                            <div ref="budget" class="dialog_bar lf-controls sa-performance-budget"></div>
+                            <div class="sa-performance-snapshot">
+                                <span class="sa-performance-stamp" role="status">{{ snapshotTime }}</span>
+                                <button class="sa-performance-refresh" type="button" @click="refresh"><i class="material-icons" aria-hidden="true">refresh</i>{{ p('refresh') }}</button>
+                            </div>
                         </div>
-                        <div class="sa-performance-grid sa-performance-overview">
-                            <div class="sa-performance-metric"><span class="sa-performance-value">{{ ms(report.stats.logicalFrameCpuMs) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.frame_cpu') }}</span></div>
-                            <div class="sa-performance-metric"><span class="sa-performance-value">{{ ms(report.stats.logicalFrameGpuMs) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.frame_gpu') }}</span></div>
-                            <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.rendererCallsLastFrame) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.draw_calls') }}</span></div>
-                            <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.visibleElements) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.visible_elements') }}</span></div>
-                        </div>
-
-                        <section v-if="report.limiter" class="sa-performance-limiter" :data-limiter="report.limiter.id">
-                            <div class="sa-performance-limiter-head">
-                                <i class="material-icons">{{ report.limiter.icon }}</i>
-                                <div class="sa-performance-limiter-title">
-                                    <small>{{ t('shader_architect.performance.limiter.heading') }}</small>
-                                    <strong>{{ t(report.limiter.titleKey) }}</strong>
+                        <div class="sa-performance-scroll" ref="scroll">
+                            <div class="sa-performance-page" id="sa_perf_page_overview" role="tabpanel" v-show="page === 'overview'">
+                                <div class="sa-performance-overview">
+                                    <div v-for="m in overviewMetrics" :key="m.label" class="sa-performance-metric">
+                                        <span class="sa-performance-label">{{ p(m.label) }}</span>
+                                        <span class="sa-performance-value">{{ m.display }} <small v-if="m.unit" class="sa-performance-unit">{{ m.unit }}</small></span>
+                                    </div>
                                 </div>
-                                <span class="sa-performance-confidence">{{ withValue('shader_architect.performance.limiter.confidence', report.limiter.confidence) }}</span>
+                                <p class="sa-performance-note" v-if="gpuNote">{{ p(gpuNote) }}</p>
+                                <section v-if="report.limiter" class="sa-performance-limiter" :aria-label="p('limiter.heading')">
+                                    <div class="sa-performance-limiter-head"><i class="material-icons" aria-hidden="true">{{ report.limiter.icon }}</i>
+                                        <strong>{{ t(report.limiter.titleKey) }}</strong>
+                                        <span v-if="report.limiter.id !== 'collecting'" class="sa-performance-confidence">{{ withValue('shader_architect.performance.limiter.confidence', report.limiter.confidence) }}</span>
+                                    </div>
+                                    <p>{{ t(report.limiter.summaryKey) }}</p>
+                                    <p v-if="report.limiter.recommendationKeys.length" class="sa-performance-next">{{ t(report.limiter.recommendationKeys[0]) }}</p>
+                                    <performance-folder :title="p('evidence')" icon="assessment">
+                                        <ol v-if="report.limiter.recommendationKeys.length > 1"><li v-for="key in report.limiter.recommendationKeys.slice(1)" :key="key">{{ t(key) }}</li></ol>
+                                        <dl class="sa-performance-defs">
+                                            <div v-for="row in evidence" :key="row[0]"><dt>{{ p(row[0]) }}</dt><dd>{{ row[1] }}</dd></div>
+                                        </dl>
+                                    </performance-folder>
+                                </section>
+                                <div>
+                                    <performance-folder :title="p('effects')" icon="auto_awesome" :count="report.effects.length">
+                                        <p v-if="!report.effects.length" class="sa-performance-empty">{{ p('no_effects') }}</p>
+                                        <ul v-else class="sa-performance-list"><li v-for="(effect,i) in report.effects" :key="i" :class="{warning: effect.warning}"><i class="material-icons" aria-hidden="true">{{ effect.icon }}</i>{{ effect.text }}</li></ul>
+                                    </performance-folder>
+                                    <performance-folder :title="p('findings')" icon="filter_list" :count="warnings.length">
+                                        <p v-if="!warnings.length" class="sa-performance-empty">{{ p('finding.none') }}</p>
+                                        <ul v-else class="sa-performance-list"><li v-for="(finding,i) in warnings" :key="i"><i class="material-icons" aria-hidden="true">info</i>{{ finding }}</li></ul>
+                                    </performance-folder>
+                                    <performance-folder :title="p('snapshot_help')" icon="info">
+                                        <p class="sa-performance-note">{{ p('live_note') }}</p>
+                                    </performance-folder>
+                                </div>
                             </div>
-                            <p class="sa-performance-limiter-summary">{{ t(report.limiter.summaryKey) }}</p>
-                            <details><summary>{{ t('shader_architect.performance.limiter.samples') }}</summary>
-                            <div class="sa-performance-limiter-metrics">
-                                <div><strong>{{ ratio(report.limiter.metrics.cpuSamples && report.limiter.metrics.gpuSamples ? report.limiter.metrics.cpuGpuRatio : null) }}</strong><span>{{ t('shader_architect.performance.limiter.cpu_gpu_ratio') }}</span></div>
-                                <div><strong>{{ percent(report.limiter.metrics.gpuSamples ? report.limiter.metrics.pixelPassShare : null) }}</strong><span>{{ t('shader_architect.performance.limiter.pixel_share') }}</span></div>
-                                <div><strong>{{ percent(report.limiter.metrics.gpuSamples ? report.limiter.metrics.shadowPassShare : null) }}</strong><span>{{ t('shader_architect.performance.limiter.shadow_share') }}</span></div>
-                                <div><strong>{{ report.limiter.metrics.cpuSamples }} / {{ report.limiter.metrics.gpuSamples }}</strong><span>{{ t('shader_architect.performance.limiter.samples') }}</span></div>
+                            <div class="sa-performance-page" id="sa_perf_page_frame" role="tabpanel" v-show="page === 'frame'">
+                                <p class="sa-performance-note">{{ p('frame_caption') }}</p>
+                                <div v-if="passes.length" class="sa-performance-table-wrap">
+                                    <table class="sa-performance-table sa-performance-passes" :aria-label="p('pass_profile')">
+                                        <thead><tr><th scope="col">{{ p('pass_name') }}</th><th scope="col">{{ p('pass_cpu') }}</th><th scope="col">{{ p('pass_gpu') }}</th><th scope="col">{{ p('actual_calls') }}</th><th scope="col">{{ p('pass_resolution') }}</th></tr></thead>
+                                        <tbody><tr v-for="(pass,i) in passes" :key="i"><td>{{ pass.name }}</td><td>{{ ms(pass.cpuMs) }}</td><td>{{ ms(pass.gpuMs) }}</td><td>{{ value(pass.calls) }}</td><td>{{ dimensions(pass.width,pass.height) }}</td></tr></tbody>
+                                    </table>
+                                </div>
+                                <p v-else class="sa-performance-empty">{{ p('no_passes') }}</p>
+                                <performance-folder :title="p('frame_detail')" icon="assessment">
+                                    <dl class="sa-performance-defs"><div v-for="row in frameDetail" :key="row[0]"><dt>{{ p(row[0]) }}</dt><dd>{{ row[1] }}</dd></div></dl>
+                                </performance-folder>
                             </div>
-                            </details>
-                            <ol class="sa-performance-limiter-actions">
-                                <li v-for="key in report.limiter.recommendationKeys" :key="key">{{ t(key) }}</li>
-                            </ol>
-                        </section>
-
-                        <details class="sa-performance-section">
-                            <summary>{{ t('shader_architect.performance.scene') }}</summary>
-                            <div class="sa-performance-grid">
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.elements) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.elements') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.visibleElements) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.visible_elements') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.cubeElements) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.cubes') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.meshElements) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.meshes') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.textureMeshElements) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.texture_meshes') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.billboardElements) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.billboards') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.otherElements) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.other_elements') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.materialOverridesDefined) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.overrides_defined') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.visibleMaterialOverrides) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.overrides_visible') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.visibleMaterialOverrideAssignments) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.override_assignments') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.rendererCallsLastFrame) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.draw_calls') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.rendererTrianglesLastFrame) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.triangles') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ ms(report.stats.logicalFrameCpuMs) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.frame_cpu') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ ms(report.stats.logicalFrameGpuMs) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.frame_gpu') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.logicalFramePasses) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.frame_passes') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.logicalFrameTargetSwitches) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.target_switches') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ ms(report.stats.frameBudget && report.stats.frameBudget.targetGpuMs) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.budget_target') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.frameBudget && report.stats.frameBudget.qualityScale) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.quality_scale') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.gpuMaterials) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.gpu_materials') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.rendererPrograms) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.programs') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.projectTextures) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.project_textures') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.rendererTextures) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.textures') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.nearestSamplingTextures) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.sampling_textures') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.effectRenderTargetTextures) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.effect_textures') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.rendererGeometries) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.geometries') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.logicalMaterialBatches) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.logical_draws') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.estimatedSceneDrawsPerFrame) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.estimated_draws') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.renderBatches) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.batches') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.renderBatchMembers) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.batched_members') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.savedRenderDraws) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.saved_draws') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.dynamicInstanceBatches) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.dynamic_batches') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.dynamicInstances) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.dynamic_instances') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.savedDynamicInstanceDraws) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.dynamic_saved_draws') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ value(report.stats.animationRuntime && report.stats.animationRuntime.metrics && report.stats.animationRuntime.metrics.animatedTargets) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.animated_targets') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ ms(report.stats.animationRuntime && report.stats.animationRuntime.metrics && report.stats.animationRuntime.metrics.poseCpuMs) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.pose_cpu') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ ms(report.stats.logicalFrameStatistics && report.stats.logicalFrameStatistics.frameCpu && report.stats.logicalFrameStatistics.frameCpu.p95) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.frame_cpu_p95') }}</span></div>
-                                <div class="sa-performance-metric"><span class="sa-performance-value">{{ ms(report.stats.logicalFrameStatistics && report.stats.logicalFrameStatistics.frameGpu && report.stats.logicalFrameStatistics.frameGpu.p95) }}</span><span class="sa-performance-label">{{ t('shader_architect.performance.frame_gpu_p95') }}</span></div>
+                            <div class="sa-performance-page" id="sa_perf_page_scene" role="tabpanel" v-show="page === 'scene'">
+                                <div>
+                                    <performance-folder v-for="group in sceneDetail" :key="group.label" :title="p(group.label)" :icon="group.icon">
+                                        <dl class="sa-performance-defs"><div v-for="row in group.rows" :key="row[0]"><dt>{{ p(row[0]) }}</dt><dd>{{ row[1] }}</dd></div></dl>
+                                    </performance-folder>
+                                </div>
+                                <performance-folder :title="p('material_groups')" icon="layers" :count="report.materialGroups.length" initially-open>
+                                    <p v-if="!report.materialGroups.length" class="sa-performance-empty">{{ p('no_materials') }}</p>
+                                    <div v-else class="sa-performance-table-wrap">
+                                        <table class="sa-performance-table sa-performance-material" :aria-label="p('material_groups')">
+                                            <thead><tr><th scope="col">{{ p('group_material') }}</th><th scope="col">{{ p('group_elements') }}</th><th scope="col">{{ p('group_draws') }}</th><th scope="col">{{ p('group_status') }}</th></tr></thead>
+                                            <tbody><tr v-for="(group,i) in report.materialGroups" :key="i"><td>{{ group.material }}</td><td>{{ group.elements }}</td><td>{{ draws(group) }}</td><td><span class="sa-batch-status"><i class="material-icons" aria-hidden="true">{{ group.icon }}</i>{{ group.statusText }}</span></td></tr></tbody>
+                                        </table>
+                                    </div>
+                                </performance-folder>
                             </div>
-                        </details>
-
-                        <details class="sa-performance-section" v-if="report.stats.logicalFrameProfile && report.stats.logicalFrameProfile.passes">
-                            <summary>{{ t('shader_architect.performance.pass_profile') }}</summary>
-                            <div class="sa-performance-table-wrap">
-                                <table class="sa-performance-table">
-                                    <thead><tr>
-                                        <th>{{ t('shader_architect.performance.pass_name') }}</th>
-                                        <th>{{ t('shader_architect.performance.pass_cpu') }}</th>
-                                        <th>{{ t('shader_architect.performance.pass_gpu') }}</th>
-                                        <th>{{ t('shader_architect.performance.draw_calls') }}</th>
-                                        <th>{{ t('shader_architect.performance.pass_resolution') }}</th>
-                                    </tr></thead>
-                                    <tbody>
-                                        <tr v-for="(pass, index) in report.stats.logicalFrameProfile.passes" :key="'pass-' + index">
-                                            <td>{{ pass.name }}</td>
-                                            <td>{{ ms(pass.cpuMs) }}</td>
-                                            <td>{{ ms(pass.gpuMs) }}</td>
-                                            <td>{{ value(pass.calls) }}</td>
-                                            <td>{{ pass.width }} x {{ pass.height }}</td>
-                                        </tr>
-                                    </tbody>
-                                </table>
-                            </div>
-                        </details>
-
-                        <section class="sa-performance-section" v-if="report.effects.length">
-                            <h3>{{ t('shader_architect.performance.effects') }}</h3>
-                            <ul class="sa-performance-list">
-                                <li v-if="!report.effects.length"><i class="material-icons">check_circle</i>{{ t('shader_architect.performance.finding.none') }}</li>
-                                <li v-for="(effect, index) in report.effects" :key="'effect-' + index" :class="{ warning: effect.warning }">
-                                    <i class="material-icons">{{ effect.icon }}</i><span>{{ effect.text }}</span>
-                                </li>
-                            </ul>
-                        </section>
-
-                        <section class="sa-performance-section" v-if="report.findings.length">
-                            <h3>{{ t('shader_architect.performance.findings') }}</h3>
-                            <ul class="sa-performance-list">
-                                <li v-for="(finding, index) in report.findings" :key="'finding-' + index" class="warning">
-                                    <i class="material-icons">info</i><span>{{ finding }}</span>
-                                </li>
-                            </ul>
-                        </section>
-
-                        <details class="sa-performance-section">
-                            <summary>{{ t('shader_architect.performance.material_groups') }}</summary>
-                            <div class="sa-performance-table-wrap">
-                                <table class="sa-performance-table">
-                                    <thead><tr>
-                                        <th>{{ t('shader_architect.performance.group_material') }}</th>
-                                        <th>{{ t('shader_architect.performance.group_elements') }}</th>
-                                        <th>{{ t('shader_architect.performance.group_draws') }}</th>
-                                        <th>{{ t('shader_architect.performance.group_status') }}</th>
-                                    </tr></thead>
-                                    <tbody>
-                                        <tr v-for="(group, index) in report.materialGroups" :key="'group-' + index">
-                                            <td>{{ group.material }}</td>
-                                            <td>{{ group.elements }}</td>
-                                            <td>{{ draws(group) }}</td>
-                                            <td><span class="sa-batch-status" :class="group.status"><i class="material-icons">{{ group.icon }}</i>{{ group.statusText }}</span></td>
-                                        </tr>
-                                    </tbody>
-                                </table>
-                            </div>
-                        </details>
+                        </div>
                     </div>
                 `
             },
-            onCancel() {
-                LightflowFrameProfiler.setMode('normal');
-            },
-            onConfirm() {
-                LightflowFrameProfiler.setMode('normal');
+            onOpen() {
+                LightflowFrameProfiler.setMode('inspector');
+                ShaderEngine.requestPreviewRender?.({ cause:'performance_inspector_opened' });
+                this.content_vue?.refresh();
             }
         });
         return PerformanceDialog;
@@ -59050,6 +60619,2556 @@ ${stochasticAlpha
             if (def.channels) def.channels = Object.fromEntries(Object.entries(def.channels).map(([axis, channel]) => [axis, {...channel}]));
         });
         return Object.assign(Object.create(Object.getPrototypeOf(material)), material, {uniforms});
+    }
+
+
+    // The two exclusive shader workspaces can reuse one short-lived, isolated
+    // context. Scene, materials, camera and handlers remain owned by each visit.
+    let idleWorkspaceRenderer=null, idleWorkspaceRendererTimer=null;
+    function destroyWorkspaceRenderer(renderer) {
+        if (!renderer) return;
+        LightflowRendererCore.disposeRenderer(renderer,{contextLost:!!renderer.getContext()?.isContextLost()});
+        renderer.dispose();
+        renderer.forceContextLoss?.();
+    }
+    function destroyIdleWorkspaceRenderer() {
+        if(idleWorkspaceRendererTimer!==null) clearTimeout(idleWorkspaceRendererTimer);
+        idleWorkspaceRendererTimer=null;
+        const renderer=idleWorkspaceRenderer;idleWorkspaceRenderer=null;
+        destroyWorkspaceRenderer(renderer);
+    }
+    function takeWorkspaceRenderer() {
+        const renderer=idleWorkspaceRenderer;idleWorkspaceRenderer=null;
+        if(idleWorkspaceRendererTimer!==null) clearTimeout(idleWorkspaceRendererTimer);
+        idleWorkspaceRendererTimer=null;
+        if(renderer&&!renderer.getContext()?.isContextLost()) return renderer;
+        destroyWorkspaceRenderer(renderer);
+        return new THREE.WebGLRenderer({antialias:true, alpha:true, powerPreference:'low-power'});
+    }
+    function releaseWorkspaceRenderer(renderer) {
+        destroyIdleWorkspaceRenderer();
+        if(ShaderEngine.isUnloading||renderer.getContext()?.isContextLost()){
+            destroyWorkspaceRenderer(renderer);return;
+        }
+        // Render-list entries keep mesh and material references even after removal.
+        renderer.renderLists?.dispose();
+        idleWorkspaceRenderer=renderer;
+        idleWorkspaceRendererTimer=setTimeout(destroyIdleWorkspaceRenderer,12000);
+    }
+    function createWorkspaceScreenReference() {
+        // A single small model on the usual floor, rather than a calibration
+        // overlay. The opening and the reveals make the depth readable.
+        const positions = [], shades = [];
+        const faces = [
+            [[4,5,6,7], .032], [[1,0,3,2],-.036],
+            [[0,4,7,3],-.013], [[5,1,2,6],-.024],
+            [[3,7,6,2], .062], [[0,1,5,4],-.048]
+        ];
+        const box = (x0,y0,z0,x1,y1,z1) => {
+            const p = [[x0,y0,z0],[x1,y0,z0],[x1,y1,z0],[x0,y1,z0],
+                [x0,y0,z1],[x1,y0,z1],[x1,y1,z1],[x0,y1,z1]];
+            for (const [[a,b,c,d],shade] of faces) {
+                for (const i of [a,b,c,a,c,d]) {
+                    positions.push(...p[i]); shades.push(shade);
+                }
+            }
+        };
+        box(-1.08,0,-.26,1.08,.13,.26);
+        box(-.91,.13,-.20,-.64,1.33,.20);
+        box(.64,.13,-.20,.91,1.33,.20);
+        box(-1.01,1.33,-.23,1.01,1.55,.23);
+        const geometry = new THREE.BufferGeometry()
+            .setAttribute('position', new THREE.Float32BufferAttribute(positions,3))
+            .setAttribute('shade', new THREE.Float32BufferAttribute(shades,1));
+        // Keep the actual reference RGB the same in both passes.
+        const backdrop = new THREE.Mesh(geometry,new THREE.RawShaderMaterial({
+            uniforms:{sampleTone:{value:.35}},
+            vertexShader:'precision highp float; attribute vec3 position; attribute float shade; uniform mat4 projectionMatrix, modelViewMatrix; varying float faceShade; void main(){faceShade=shade;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);}',
+            fragmentShader:'precision highp float; uniform float sampleTone; varying float faceShade; void main(){gl_FragColor=vec4(vec3(clamp(sampleTone+faceShade,0.0,1.0)),1.0);}'
+        }));
+        backdrop.name = 'Workspace screen reference';
+        return backdrop;
+    }
+
+    function mountPreviewRenderer(host, {id, state, active, tr}) {
+        if (!active() || !host?.isConnected) return null;
+        let renderer;
+        try {
+            renderer = takeWorkspaceRenderer();
+        } catch (error) {
+            state.issues = [{message:String(error.message || error)}];
+            state.status = tr('no_preview');
+            return;
+        }
+        const pixelRatio=Math.min(devicePixelRatio || 1, 1.5);
+        if(renderer.getPixelRatio()!==pixelRatio)renderer.setPixelRatio(pixelRatio);
+        if ('outputEncoding' in renderer) renderer.outputEncoding = THREE.sRGBEncoding;
+        const canvas = renderer.domElement;
+        canvas.style.visibility='hidden';
+        host.append(canvas);
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(32, 1, .1, 100);
+        let screenReaders = [], screenReference = null, screenThemeObserver = null;
+        const screenPreview = {renderer,camera,keepWorkspaceScreenCapture:() => active() && !state.scene && !!screenReaders.length};
+        const releaseScreenCapture = () => {
+            const contextLost=!!renderer.getContext()?.isContextLost();
+            if (ScreenAccessManager.releasePreview(screenPreview,{contextLost}))
+                LightflowRendererCore.trimResourcePool(renderer,{contextLost});
+        };
+        const hemi = new THREE.HemisphereLight(0xe0ebff, 0x4c4640, .75);
+        const key = new THREE.DirectionalLight(0xfff3df, 1.05);
+        key.position.set(3.2, 5, 4);
+        const fill = new THREE.DirectionalLight(0xb9d3ff, .30);
+        fill.position.set(-4, 1.8, 2.8);
+        scene.add(hemi, key, fill);
+        renderer.shadowMap.type = THREE.PCFShadowMap;
+        key.shadow.mapSize.set(512,512);
+        Object.assign(key.shadow.camera, {left:-3,right:3,top:3,bottom:-3,near:.5,far:14});
+        key.shadow.camera.updateProjectionMatrix();
+        key.shadow.bias = -.0004;
+        key.shadow.normalBias = .012;
+        const caster = new THREE.Mesh(new THREE.BoxGeometry(.42,.42,.42),
+            new THREE.MeshStandardMaterial({color:0x7a889a,roughness:.86}));
+        caster.position.set(.62,1.22,1.39);
+        caster.rotation.y = .28;
+        caster.castShadow = true;
+        const catcher = new THREE.Mesh(new THREE.PlaneGeometry(8,8), new THREE.ShadowMaterial({opacity:.35}));
+        catcher.rotation.x = -Math.PI / 2;
+        catcher.position.y = -1.19;
+        catcher.receiveShadow = true;
+        scene.add(caster,catcher);
+        const testLights = [key,fill];
+        const toSource = testLights.map(light=>light.position.clone().normalize());
+        const colors = testLights.map(light=>new THREE.Vector3(light.color.r,light.color.g,light.color.b));
+        const linearColors = testLights.map(light=>new THREE.Color().copy(light.color).convertSRGBToLinear());
+        const artDirection = new THREE.Vector3(-1,1,.6).normalize();
+        const artColor = new THREE.Vector3(.4,.78,1);
+        const rim = new THREE.Vector4(.08,.7,.45,.15);
+        const makePacket = (lights, art) => ShaderEngine.packClassicPreviewKeys([
+            ...(lights ? testLights.map((light,index)=>({vector:toSource[index],range:0,color:colors[index],power:index===0?.85:.25,outer:-1,inner:0,textureMix:0})) : []),
+            ...(art ? [{vector:artDirection,range:0,color:artColor,power:.7,outer:-1,inner:0,textureMix:0,art:true}] : [])
+        ]);
+        let packet, previousRig;
+        const previewClock = new THREE.Clock();
+        function updateRig() {
+            const rig = (state.testLights ? 1 : 0) | (state.testArtKey ? 2 : 0) | (state.testShadows ? 4 : 0);
+            if (previousRig === rig) return;
+            previousRig = rig;
+            const shadows = state.testLights && state.testShadows;
+            key.visible = fill.visible = hemi.visible = state.testLights;
+            key.castShadow = renderer.shadowMap.enabled = shadows;
+            caster.visible = catcher.visible = shadows;
+            packet = makePacket(state.testLights,state.testArtKey);
+        }
+        function bindRig(target, uniformsMaterial) {
+            const u = uniformsMaterial.uniforms;
+            if (!u) return;
+            const set = (name,value) => { if (u[name]) u[name].value=value; };
+            const at = (name,index,value) => { if (u[name]?.value?.length > index) u[name].value[index]=value; };
+            set('uTime',previewClock.getElapsedTime());
+            set('max_light_number',state.testLights ? 2 : 0);
+            set('uLightObjectCount',state.testLights ? 2 : 0);
+            set('uPromoKeyLightPrecomputed',false);
+            set('uPromoKeyEnergy',0);
+            if (u.uWorldNormalMatrix) {
+                u.uWorldNormalMatrix.value ||= new THREE.Matrix3();
+                u.uWorldNormalMatrix.value.getNormalMatrix(target.matrixWorld);
+            }
+            for (let index=0;index<testLights.length;index++) {
+                at('uLightPos',index,testLights[index].position);
+                u.uLightDir?.value?.[index]?.copy(toSource[index]).negate();
+                at('uLightColor',index,colors[index]);
+                const linear=linearColors[index];
+                u.uLightColorLinear?.value?.[index]?.set(linear.r,linear.g,linear.b);
+                at('uLightKeyWeight',index,1);
+                at('uLightType',index,1);
+                at('uLightIntensity',index,state.testLights ? testLights[index].intensity : 0);
+                at('uLightObjectMask',index,1);
+                at('uLightObjectIndices',index,index);
+                const shadow = index===0 && key.castShadow;
+                at('uLightCastShadow',index,shadow?1:0);
+                at('uLightShadowIndex',index,shadow?0:-1);
+                at('uLightDirectionalShadowLightIndex',index,shadow?0:-1);
+            }
+            set('uArtKeyCount',state.testArtKey ? 1 : 0);
+            set('uArtKeySceneCount',state.testArtKey ? 1 : 0);
+            at('uArtKeyVector',0,artDirection);
+            at('uArtKeyColor',0,artColor);
+            set('uArtKeyMaxWidth',1);
+            
+            at('uArtKeyWidth',0,1);
+            at('uArtKeyTextureMix',0,0);
+            u.uArtKeyParams?.value?.[0]?.set(1,.85,0);
+            if (u.saClassicKeyCount) {
+                set('saClassicKeyCount',packet.count);
+                set('saClassicKeySource',packet.source);
+                set('saClassicKeyColor',packet.color);
+                set('saClassicKeyCone',packet.cone);
+                set('saClassicKeyShape',packet.shape);
+                set('saClassicKeyRim',rim);
+            }
+            uniformsMaterial.uniformsNeedUpdate=true;
+        }
+        updateRig();
+        const gridVertices = [];
+        for (let line = -4; line <= 4; line += .5) gridVertices.push(-4,-1.18,line, 4,-1.18,line, line,-1.18,-4, line,-1.18,4);
+        const gridGeometry = new THREE.BufferGeometry().setAttribute("position", new THREE.Float32BufferAttribute(gridVertices,3));
+        const grid = new THREE.LineSegments(gridGeometry,new THREE.LineBasicMaterial({color:0x8b939e,transparent:true,opacity:.25}));
+        scene.add(grid);
+        const pixel = new Uint8Array([218,223,225,255, 145,153,162,255, 145,153,162,255, 218,223,225,255]);
+        const texture = new THREE.DataTexture(pixel,2,2);
+        texture.magFilter = texture.minFilter = THREE.NearestFilter; texture.needsUpdate = true;
+        let mesh = null, yaw = .68, pitch = .43, zoom = 6, drag = null, frame = null, signature = null, lastWarnings = [], disposed = false;
+        const reset = () => {yaw = .68; pitch = .43; zoom = 6; draw();};
+        const orient = () => {
+            camera.position.set(Math.sin(yaw)*Math.cos(pitch)*zoom, Math.sin(pitch)*zoom, Math.cos(yaw)*Math.cos(pitch)*zoom);
+            camera.lookAt(0,0,0);
+        };
+        const draw = () => {
+            if (disposed || frame !== null) return;
+            frame = requestAnimationFrame(() => {
+                frame = null;
+                if (!active() || state.scene || !host.clientWidth || !host.clientHeight) return;
+                updateRig(); orient();
+                if (screenReaders.length) {
+                    // Follow the viewing direction around the floor, but stay
+                    // behind the model even at a steep up/down orbit angle.
+                    const v = Math.sin(pitch), y = v < 0 ? -1.18 : .37;
+                    const distance = Math.max(2.75, (1.64 + v*y)/Math.cos(pitch)+.27);
+                    const s = Math.sin(yaw), c = Math.cos(yaw);
+                    screenReference.rotation.y = yaw;
+                    screenReference.position.set(.94*c-distance*s,-1.18,-.94*s-distance*c);
+                    // The normal screen reader is suppressed by this clean pass.
+                    // Bind the result before the exact same camera draws it.
+                    const captured = ScreenAccessManager.capturePreview(screenPreview,screenReaders,{workspaceScene:scene});
+                    const missingDepth = captured && screenReaders.some(material =>
+                        material.sa_requires_scene_depth && !(material.uniforms.SA_SCREEN_DEPTH_AVAILABLE.value > .5));
+                    state.previewScreenInfo = captured ? (missingDepth ? 'preview_screen_no_depth' : 'preview_screen_sample')
+                        : 'preview_screen_unavailable';
+                }
+                renderer.render(scene,camera);
+                canvas.style.visibility='';
+            });
+        };
+        let previewWidth=0,previewHeight=0;
+        const resize = () => {
+            if(disposed||!active())return;
+            const width=host.clientWidth,height=host.clientHeight;
+            if(!width||!height||(width===previewWidth&&height===previewHeight))return;
+            previewWidth=width;previewHeight=height;
+            const size=renderer.getSize(new THREE.Vector2());
+            if(size.x!==width||size.y!==height)renderer.setSize(width,height);
+            camera.aspect=width/height;camera.updateProjectionMatrix();draw();
+        };
+        const observer = new ResizeObserver(resize);
+        observer.observe(host); resize();
+        host.onpointerdown = e => {
+            if (e.button !== 0) return;
+            drag = {id:e.pointerId,x:e.clientX,y:e.clientY}; host.setPointerCapture(e.pointerId);
+        };
+        host.onpointermove = e => {
+            if (drag?.id !== e.pointerId) return;
+            yaw -= (e.clientX-drag.x)*.01;
+            pitch = Math.max(-1.45,Math.min(1.45,pitch+(e.clientY-drag.y)*.01));
+            drag.x=e.clientX; drag.y=e.clientY; draw();
+        };
+        host.onlostpointercapture = () => { drag = null; };
+        host.onwheel = e => { e.preventDefault(); zoom = Math.max(2.6,Math.min(14,zoom*Math.exp(e.deltaY*.001))); draw(); };
+        const disposeMesh = target => {
+            if (!target) return;
+            scene.remove(target);
+            target.geometry.dispose();
+            new Set([...ShaderEngine.getMaterialList(target.material),target.customDepthMaterial,target.customDistanceMaterial])
+                .forEach(material => material?.dispose());
+        };
+        function syncScreenTheme() {
+            if (!screenReference) return;
+            const style = window.getComputedStyle(host);
+            // Capture exactly the color the sample would otherwise show through
+            // the transparent canvas. All non-screen materials keep that canvas.
+            const background = scene.background || new THREE.Color();
+            const cssColor = style.backgroundColor;
+            const themeBack = window.CustomTheme?.selected?.colors?.back || style.getPropertyValue('--color-back').trim();
+            background.setStyle(/^rgb\(/i.test(cssColor) ? cssColor : (themeBack || '#17191d'));
+            scene.background = background;
+            const gray = .2126*background.r + .7152*background.g + .0722*background.b;
+            screenReference.material.uniforms.sampleTone.value = gray < .5
+                ? gray + .18*(1-gray) : gray*.76;
+        }
+        function syncScreenSource(material) {
+            screenReaders = ShaderEngine.getMaterialList(mesh?.material)
+                .filter(drawMaterial => ScreenAccessManager.isRuntimeMaterialActive(drawMaterial));
+            if (screenReaders.length) {
+                if (!screenReference) {
+                    screenReference = createWorkspaceScreenReference();
+                    scene.add(screenReference);
+                    syncScreenTheme();
+                    const themeStyle = document.getElementById('theme_css');
+                    if (themeStyle && typeof MutationObserver === 'function') {
+                        screenThemeObserver = new MutationObserver(() => {syncScreenTheme();draw();});
+                        screenThemeObserver.observe(themeStyle,{childList:true,characterData:true,subtree:true});
+                    }
+                }
+                return;
+            }
+            releaseScreenCapture();
+            screenThemeObserver?.disconnect(); screenThemeObserver = null;
+            disposeMesh(screenReference); screenReference = null; scene.background = null;
+            state.previewScreenInfo = material?.isCustom && shaderSourceUsesScreenAccess(material.fragment) &&
+                (material.screenAccess === false || material.screenAccess === SCREEN_ACCESS_MODE.NONE)
+                ? 'preview_screen_off' : '';
+        }
+        return {
+            reset, draw,
+            sceneChanged() { if (state.scene) releaseScreenCapture(); else {syncScreenTheme();draw();} },
+            compile(material, shape, uniforms, options) {
+                updateRig();
+                const nextSignature = [shape,material.id,material.vertex,material.fragment,material.screenAccess,uniforms,options,renderer.shadowMap.enabled];
+                if (signature?.every((part,i) => part === nextSignature[i])) {
+                    state.issues = lastWarnings; state.status = tr('compiled'); return true;
+                }
+                const geometry = shape === 'sphere' ? new THREE.SphereGeometry(1.08,40,24)
+                    : shape === 'plane' ? new THREE.PlaneGeometry(2.24,2.24,16,16) : new THREE.BoxGeometry(1.85,1.85,1.85);
+                const base = new THREE.MeshBasicMaterial({ map:texture, side:THREE.DoubleSide });
+                const test = new THREE.Mesh(geometry,base);
+                const gl = renderer.getContext();
+                let problems = [];
+                try {
+                    if (gl.isContextLost() || !ShaderEngine.applyToMesh({uuid:id,type:'shader_warmup',mesh:test}, material,
+                        {ignoreViewMode:true,warmup:true,isolatedPreview:true})) {
+                        throw Error(tr('no_preview'));
+                    }
+                    test.onBeforeRender = (_renderer,_scene,_camera,_geometry,drawMaterial)=>bindRig(test,drawMaterial);
+                    const debug = renderer.debug.checkShaderErrors;
+                    try {
+                        renderer.debug.checkShaderErrors = false;
+                        scene.add(test); orient(); renderer.compile(scene,camera);
+                        const testMaterials = ShaderEngine.getMaterialList(test.material);
+                        const records = ShaderEngine.collectRendererSceneProgramRecords(renderer,scene,{currentOnly:true,allConsumers:true})
+                            .filter(record => testMaterials.includes(record.material));
+                        if (!records.some(record=>record.rawProgram) || gl.isContextLost()) throw Error(tr('no_preview'));
+                        for (const {rawProgram} of records) {
+                            if (!rawProgram) continue;
+                            const linked=gl.getProgramParameter(rawProgram,gl.LINK_STATUS);
+                            const start=problems.length;
+                            for (const shader of gl.getAttachedShaders(rawProgram) || []) {
+                                const log=String(gl.getShaderInfoLog(shader)||'').replace(/\0/g,'').trim();
+                                if(!log)continue;
+                                const stage=gl.getShaderParameter(shader,gl.SHADER_TYPE)===gl.VERTEX_SHADER?'vertex':'fragment';
+                                const submitted=String(gl.getShaderSource(shader)||'').split('\n');
+                                const authored=material[stage].split('\n');
+                                const compiled=gl.getShaderParameter(shader,gl.COMPILE_STATUS);
+                                for (const row of log.split('\n').filter(Boolean)) {
+                                    const match=row.match(/^\s*(ERROR|WARNING):\s*\d+:(\d+):(?:\d+:)?\s*(.*)/i);
+                                    if (compiled && (!match || match[1].toLowerCase()!=='warning')) continue;
+                                    const text=match && submitted[Number(match[2])-1]?.trim();
+                                    const matches=text?authored.map((line,i)=>line.trim()===text?i+1:0).filter(Boolean):[];
+                                    problems.push({stage,line:matches.length===1?matches[0]:null,
+                                        severity:match?.[1].toLowerCase()==='warning'?'warning':'error',message:match?.[3]||row});
+                                }
+                            }
+                            if(!linked && !problems.slice(start).some(issue=>issue.severity==='error')){
+                                problems.push({severity:'error',message:gl.getProgramInfoLog(rawProgram)||tl('shader_architect.message.link_failed')});
+                            }
+                        }
+                    } finally { renderer.debug.checkShaderErrors = debug; }
+                } catch (error) {
+                    problems = [{severity:'error',message:String(error.message || error)}];
+                } finally { if (test.material !== base) base.dispose(); }
+                state.issues = [...new Map(problems.map(issue=>[JSON.stringify(issue),issue])).values()].sort((a,b)=>(a.severity==='warning')-(b.severity==='warning'));
+                if (state.issues.some(issue=>issue.severity!=='warning')) {
+                    disposeMesh(test);
+                    state.status = tr(mesh ? 'last_valid' : 'no_preview');
+                    return false;
+                }
+                disposeMesh(mesh); mesh = test; signature = nextSignature; lastWarnings=state.issues;
+                syncScreenSource(material);
+                state.status = tr('compiled'); draw(); return true;
+            },
+            dispose() {
+                if(disposed)return;
+                disposed = true; if (frame !== null) cancelAnimationFrame(frame);
+                observer.disconnect();
+                host.onpointerdown = host.onpointermove = host.onlostpointercapture = host.onwheel = null;
+                releaseScreenCapture();
+                screenThemeObserver?.disconnect();
+                disposeMesh(mesh); disposeMesh(caster); disposeMesh(catcher); disposeMesh(screenReference);
+                key.shadow.map?.dispose(); grid.geometry.dispose(); grid.material.dispose(); texture.dispose();
+                canvas.remove(); releaseWorkspaceRenderer(renderer);
+            }
+        };
+    }
+
+    function createWorkspacePreviewComponent({id, state, tr, getRenderer, actions}) {
+        return {
+            data: () => ({state}),
+            mounted(){this.$refs.caret?.append(LightManagerUI.menus.caret());},
+            beforeDestroy(){if (Menu.open && [this._shapeMenu,this._rigMenu].includes(Menu.open))Menu.open.hide();},
+            methods:{tr,
+                actionsCompileTitle() { return actions.compileTitle || "Ctrl+Enter"; },
+                shapeMenu(e) {
+                    const anchor=e.currentTarget;
+                    const choices={cube:'view_in_ar',sphere:'circle',plane:'crop_square'};
+                    this._shapeMenu=LightManagerUI.menus.create(id+'_shapes',Object.keys(choices).map(shape=>({
+                        id:shape,name:tr(shape),icon:choices[shape],marked:state.shape===shape,click:()=>this.shape(shape)
+                    })),{onClose:()=>anchor.setAttribute('aria-expanded','false')});
+                    this._shapeMenu.open(anchor);
+                    anchor.setAttribute('aria-expanded','true');
+                },
+                rigMenu(e) {
+                    const anchor=e.currentTarget;
+                    const choices=[['testLights','test_lights','light_mode'],['testArtKey','test_art_key','auto_awesome'],
+                        ['testShadows','test_shadows','tonality']];
+                    this._rigMenu=LightManagerUI.menus.create(id+'_rig',choices.map(([key,label,icon])=>({
+                        id:key,name:tr(label),icon,marked:state[key],click:()=>{
+                            state[key]=!state[key];
+                            if (key==='testShadows' && state.testShadows) state.testLights=true;
+                            if (key==='testLights' && !state.testLights) state.testShadows=false;
+                            getRenderer()?.draw();
+                            actions.rig?.();
+                        }
+                    })),{onClose:()=>anchor.setAttribute('aria-expanded','false')});
+                    this._rigMenu.open(anchor);
+                    anchor.setAttribute('aria-expanded','true');
+                },
+                shape(value){state.shape=value;actions.shape();},
+                reset(){getRenderer()?.reset();},
+                live(){actions.live(state.live);},
+                compile(){actions.compile();},
+                toggleScene(){
+                    state.scene = !state.scene;
+                    if(!state.scene)this.$nextTick(()=>this.$refs.caret?.append(LightManagerUI.menus.caret()));
+                    getRenderer()?.sceneChanged();
+                    actions.scene(state.scene);
+                }
+            },
+            template:`
+                <div class="sa-work-preview" :class="{scene:state.scene}">
+                    <div class="sa-work-stage" ref="stage" :aria-label="tr('preview')" :aria-hidden="state.scene"></div>
+                    <div class="sa-work-toolbar" role="group" :aria-label="tr('preview')">
+                        <div class="sa-work-group"><button class="sa-work-btn" @click="toggleScene" :aria-pressed="String(state.scene)">
+                            <i class="material-icons">{{state.scene?'view_in_ar':'landscape'}}</i>{{tr(state.scene?'sample':'scene')}}
+                        </button></div>
+                        <template v-if="!state.scene">
+                            <span class="sa-work-spacer"></span>
+                            <div class="sa-work-group">
+                                <button class="sa-work-btn lf-dropdown" @click="shapeMenu" aria-haspopup="menu" aria-expanded="false" :title="tr('shape')">
+                                    {{tr(state.shape)}}<span ref="caret"></span>
+                                </button>
+                                <button class="sa-work-btn sa-work-icon sa-work-rig" @click="rigMenu" :title="tr('test_rig')" :aria-label="tr('test_rig')"
+                                    aria-haspopup="menu" aria-expanded="false"><i class="material-icons">{{state.testLights?'light_mode':'lightbulb_outline'}}</i></button>
+                                <button class="sa-work-btn sa-work-icon" @click="reset" :title="tr('reset')" :aria-label="tr('reset')"><i class="material-icons">center_focus_strong</i></button>
+                            </div>
+                            <div class="sa-work-group">
+                                <button class="sa-work-btn" @click="state.live=!state.live;live()" :disabled="state.sourceAvailable === false" :aria-pressed="String(state.live)" :title="tr('live')">
+                                    <i class="material-icons">{{state.live?'bolt':'pause'}}</i>{{tr('live')}}
+                                </button>
+                                <button class="sa-work-btn" @click="compile" :disabled="state.sourceAvailable === false" :title="actionsCompileTitle()">{{tr('compile')}}</button>
+                            </div>
+                        </template>
+                    </div>
+                    <p v-if="!state.scene" class="sa-work-state sa-work-status" aria-live="polite"
+                        :title="state.previewScreenInfo ? tr('preview_screen_help') : null">
+                        {{state.status || tr('isolated')}}<template v-if="state.previewScreenInfo"> · {{tr(state.previewScreenInfo)}}</template>
+                    </p>
+                </div>`
+        };
+    }
+
+    // Material Studio and Visual Shader Graph share one disposable sample viewport.
+    // Each workspace supplies its own source material, state and compile lifecycle.
+    function mountShaderWorkspacePreview({id, state, active, actions}) {
+        // Dynamically registered contextual modes are not always reactive in the native selector.
+        Modes.vue?.$forceUpdate();
+        const target = document.getElementById('preview');
+        if (!active() || !target) return null;
+        const tr = key => tl('shader_architect.workspace.' + key);
+        let renderer;
+        Vue.set(state,'previewScreenInfo','');
+        const instance = new Vue(createWorkspacePreviewComponent({id, state, tr, getRenderer:() => renderer, actions})).$mount();
+        target.append(instance.$el);
+        renderer = mountPreviewRenderer(instance.$refs.stage, {id, state, active, tr});
+        return {
+            compile: (...args) => renderer?.compile(...args) || false,
+            draw: () => renderer?.draw(),
+            dispose() { renderer?.dispose(); renderer = null; instance.$destroy(); instance.$el.remove(); }
+        };
+    }
+
+    // The workspace is the primary editor; retain the old dialog during the transition.
+    function initMaterialStudioWorkspace() {
+        const id = 'sa_material_studio_mode';
+        const tr = key => tl('shader_architect.workspace.' + key);
+        const state = Vue.observable({ materials: [], selected: '', name: '', icon: null, vertex: '', fragment: '',
+            readOnly: true, dirty: false, stage: 'fragment', live: true, shape: 'cube', scene: false, testLights:true, testArtKey:false, testShadows:false, uniformRevision:0, codeFocus: false, status: '', issues: [] });
+        const drafts = new Map(), projectTrials = new WeakMap();
+        const renderOptions = material => ({
+            enableShadows:!!material.enableShadows,
+            screenAccess:material.screenAccess ?? 'auto',
+            supportsScreenSpaceReflections:!!material.supportsScreenSpaceReflections
+        });
+        let mode, previousMode, owner, timer, preview, viewport, dismissMaterialSettings, showing = false;
+        const active = () => showing && mode?.selected && Project === owner;
+        const styles = Blockbench.addCSS(`
+            .sa-work-code,.sa-work-preview { flex:1; min-height:0; min-width:0; display:flex; flex-direction:column; color:var(--color-text); }
+            :is(.sa-work-code,.sa-work-preview), :is(.sa-work-code,.sa-work-preview) *,
+            :is(.sa-work-code,.sa-work-preview) *::before, :is(.sa-work-code,.sa-work-preview) *::after,
+            .sa-work-material-menu, .sa-work-material-menu * { box-shadow:none !important; }
+            .sa-work-head,.sa-work-group,.sa-work-find,.sa-work-material-strip { display:flex; align-items:center; min-width:0; gap:4px; }
+            .sa-work-search-mount { flex:1; min-width:0; }
+            #panel_sa_material_studio_mode_code .sa-work-icon, .sa-work-preview .sa-work-icon { width:28px !important; min-width:28px !important; height:28px !important; min-height:28px !important; padding:0 !important; aspect-ratio:1; }
+            .sa-work-material-strip { padding:5px 7px; gap:5px; flex-wrap:wrap; min-height:36px; }
+            .sa-work-material-strip .sa-work-file-label { max-width:min(260px,48%); font-size:13px; }
+            .sa-work-material-strip .sa-work-state { font-size:11px; color:var(--color-subtle_text); }
+            .sa-work-material-strip .sa-work-btn { height:28px !important; }
+            .sa-work-icon-picker { display:grid !important; place-items:center; overflow:visible !important; }
+            .sa-work-icon-picker .sa-work-glyph { pointer-events:none; flex:0 0 auto !important; width:18px; height:18px; display:grid; place-items:center; line-height:18px; overflow:visible; }
+            .sa-work-icon-picker .sa-work-glyph > .icon { display:grid; place-items:center; font-size:17px !important; line-height:18px !important; width:18px; height:18px; min-width:18px; margin:0; overflow:visible; }
+            .sa-work-icon-picker .sa-work-glyph :is(svg,img) { width:16px; height:16px; object-fit:contain; }
+            .sa-work-material-strip .sa-work-icon-picker { background:transparent; }
+            .sa-work-material-strip .sa-work-title-menu { margin-inline-start:2px !important; }
+            .sa-work-material-strip .sa-work-settings-trigger[aria-expanded=true] { background:var(--color-selected); color:var(--color-text); }
+            .sa-work-shader-options li[menu_item] { color:var(--color-text)!important; }
+            .sa-work-shader-options li[menu_item] > :is(span:not(.lf-switch-track),i,.icon),
+            .sa-work-shader-options li[menu_item]::after { color:inherit!important; }
+            .sa-work-shader-options > li.sa-work-menu-toggle { --lf-on-accent:var(--color-accent_text,var(--color-text)); }
+            .sa-work-shader-options > li.sa-work-menu-toggle > .lf-switch-track {
+                display:inline-block; flex:0 0 32px;
+                margin-inline-start:auto; pointer-events:none;
+            }
+            .sa-work-shader-options > li.sa-work-menu-toggle > span:not(.lf-switch-track) { padding-inline-end:8px; pointer-events:none; }
+            .sa-work-shader-options > li.sa-work-menu-toggle[aria-checked=true] > .lf-switch-track {
+                background:var(--color-accent)!important; border-color:var(--color-accent)!important;
+            }
+            .sa-uniform-native-vector .sa-work-scalar-slider .combo_slider_label { display:none!important; }
+            .sa-uniform-native-vector .sa-work-scalar-slider .slider_input_combo { margin-inline:0!important; }
+            .sa-work-material-strip .sa-work-file-input { flex:0 1 230px; max-width:44%; width:auto; min-width:85px; }
+            .sa-work-material-strip .sa-work-glyph { flex:0 0 20px !important; width:20px; height:20px; color:var(--color-text); }
+            .sa-work-material-strip .sa-work-glyph .icon { width:18px; height:18px; }
+            .sa-work-material-strip > .sa-work-state { white-space:nowrap; }
+            .sa-work-head { padding:0 7px; min-height:33px; align-items:flex-end; justify-content:space-between; background:var(--color-ui); }
+            .sa-work-tools { display:flex; gap:3px; align-items:center; align-self:center; flex:none; }
+            .sa-work-file-label { min-width:50px; max-width:184px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; padding:0 3px; font-weight:650; }
+            .sa-work-file-input { width:min(140px,25vw); height:var(--lf-control-h,30px); background:var(--color-back); border:0; border-radius:var(--lf-radius-control,8px); padding-inline:7px; }
+            .sa-work-spacer { flex:1; min-width:0; }
+            .sa-work-btn { display:inline-flex !important; align-items:center; justify-content:center; gap:5px; flex:0 0 auto;
+                width:auto !important; min-width:0 !important; height:var(--lf-control-h,30px) !important; padding:0 8px !important; margin:0 !important;
+                color:var(--color-text); background:var(--color-button); border:0 !important; border-radius:var(--lf-radius-control,8px);
+                line-height:1; white-space:nowrap; font-size:12px; }
+            .sa-work-btn:disabled { opacity:.45; cursor:default; }
+            .sa-work-btn:is(:hover,:active):not(:disabled) { background:var(--color-selected); }
+            .sa-work-btn[aria-pressed=true] { background:var(--color-selected); font-weight:650; }
+            .sa-work-btn.sa-work-primary:not(:disabled) { background:var(--color-accent); color:var(--color-accent_text); font-weight:650; }
+            .sa-work-btn.sa-work-icon { inline-size:var(--lf-control-h,30px) !important; padding:0 !important; }
+            .sa-work-btn > i:not(.lf-menu-caret) { margin:0; font-size:17px; width:18px; height:18px; line-height:18px; color:inherit; }
+            .sa-work-code { container-type:inline-size; }
+            .sa-work-tabs { min-width:0; }
+            #panel_sa_material_studio_mode_code .sa-work-tabs .horizontal_select_widget {
+                background:transparent !important; border:0 !important; padding:0 !important; margin:0 !important; gap:2px;
+            }
+            #panel_sa_material_studio_mode_code .sa-work-tabs .horizontal_select_btn {
+                min-width:0 !important; height:31px !important; border:0 !important; border-radius:6px 6px 0 0 !important;
+                padding:0 11px !important; margin:0 !important; white-space:nowrap; background:transparent !important;
+                color:var(--color-subtle_text) !important; text-decoration:none !important; transition:none !important;
+                font:12px/1 var(--font-code,Consolas,monospace) !important;
+            }
+            @container (max-width:500px) {
+                #panel_sa_material_studio_mode_code .sa-work-tabs .horizontal_select_btn { padding-inline:6px !important; }
+                .sa-work-tabs .sa-file-extension { display:none; }
+            }
+            @container (max-width:380px) {
+                .sa-work-head { padding-inline:4px; gap:2px; }
+                .sa-work-tools { gap:1px; }
+                #panel_sa_material_studio_mode_code .sa-work-tabs .horizontal_select_btn {
+                    font:11.5px/1 var(--font-custom, sans-serif) !important; padding-inline:3px !important;
+                }
+            }
+            @container (max-width:307px) {
+                .sa-work-head { flex-direction:column-reverse; align-items:stretch; gap:1px; }
+                .sa-work-tools { width:100%; justify-content:flex-end; }
+                #panel_sa_material_studio_mode_code .sa-work-tools .sa-work-expand {
+                    width:max-content !important; inline-size:max-content !important; aspect-ratio:auto; padding-inline:5px !important;
+                }
+                .sa-work-expand::after { content:attr(data-label); font-size:12px; padding-inline-start:4px; }
+                #panel_sa_material_studio_mode_code .sa-work-tabs .horizontal_select_widget { width:100%; }
+                #panel_sa_material_studio_mode_code .sa-work-tabs .horizontal_select_btn { flex:1 0 auto !important; padding-inline:1px !important; }
+            }
+            @container (max-width:480px) {
+                .sa-work-material-strip { gap:3px; flex-wrap:nowrap; padding-inline:5px; }
+                .sa-work-material-strip .sa-work-file-input, .sa-work-material-strip .sa-work-file-label { min-width:0; max-width:none; flex:1 1 0; }
+                .sa-work-material-strip .sa-work-spacer { display:none; }
+                .sa-work-material-strip .sa-work-dirty { width:6px; height:6px; margin-inline:2px; padding:0; border-radius:50%; background:var(--color-text); font-size:0; flex:none; }
+                .sa-work-material-strip .sa-work-primary { flex:none; font-weight:650; }
+                .sa-work-material-strip:not(:has(.sa-work-dirty)) .sa-work-primary { margin-inline-start:13px !important; }
+            }
+            #panel_sa_material_studio_mode_code .sa-work-tabs .horizontal_select_btn .horizontal_select_label {
+                color:inherit !important; font:inherit !important; text-decoration:none !important;
+            }
+            #panel_sa_material_studio_mode_code .sa-work-tabs .horizontal_select_btn:hover:not([aria-selected=true]) {
+                background:var(--color-button) !important; color:var(--color-text) !important;
+            }
+            #panel_sa_material_studio_mode_code .sa-work-tabs .horizontal_select_btn[aria-selected=true] {
+                background:var(--color-back) !important; color:var(--color-text) !important; font-weight:600 !important;
+            }
+            .sa-work-glyph { display:grid; place-items:center; flex:0 0 17px !important; width:17px; height:17px; }
+            .sa-work-glyph .icon { width:16px; height:16px; margin:0; }
+            .sa-work-find {
+                position:absolute; z-index:6; top:5px; right:12px; width:min(430px,calc(100% - 20px)); max-width:100%;
+                box-sizing:border-box; display:grid; gap:4px; padding:6px; border-radius:var(--lf-radius-control,8px); background:color-mix(in srgb,var(--color-ui) 90%,var(--color-text));
+            }
+            .sa-work-find-row { display:flex; align-items:center; gap:3px; min-width:0; }
+            .sa-work-find .sa-work-state { white-space:nowrap; max-width:88px; padding:1px; overflow:hidden; text-overflow:ellipsis; }
+            .sa-work-replace-input { width:0; flex:1; min-width:0; height:32px; box-sizing:border-box; background:var(--color-back); border:1px solid var(--color-border);
+                border-radius:var(--lf-radius-control,8px); padding:0 7px; color:var(--color-text); }
+            body.light_mode .sa-work-find { background:color-mix(in srgb,var(--color-back) 90%,var(--color-text)); }
+            .sa-work-code .sa-work-tools > .sa-work-btn,
+            .sa-work-code .sa-work-find .sa-work-btn { background:transparent; color:var(--color-text); }
+            .sa-work-code :is(.sa-work-find,.sa-work-head) .sa-work-btn:is(:hover,:active):not(:disabled) {
+                background:color-mix(in srgb,var(--color-text) 10%,transparent);
+            }
+            .sa-work-code :is(.sa-work-find,.sa-work-head) .sa-work-btn[aria-pressed=true] {
+                background:color-mix(in srgb,var(--color-text) 15%,transparent); color:var(--color-text); font-weight:650;
+            }
+            .sa-work-find .light_manager_panel_search_input:focus-within {
+                outline-color:color-mix(in srgb,var(--color-accent) 68%,var(--color-text)) !important;
+            }
+            @media(max-width:700px) { .sa-work-find-row .sa-work-state { max-width:50px; } }
+            .sa-work-editor { position:relative; display:flex; flex:1; min-height:76px; min-width:0; background:var(--color-back); }
+            .sa-work-editor .prism-editor-component { flex:1; min-width:0; min-height:0; display:flex; }
+            .sa-work-editor .prism-editor-wrapper { border:0 !important; border-radius:0 !important; padding-top:var(--sa-find-inset,0px); overflow-anchor:none; }
+            .sa-work-editor .prism-editor__line-numbers { color:var(--color-subtle_text); background:var(--color-ui) !important; border:0 !important; }
+            .sa-work-editor :is(.prism-editor__line-number,.prism-editor__code,.prism-editor__code > code,.prism-editor__textarea) {
+                font:13px/20px var(--font-code,Consolas,monospace) !important; tab-size:4;
+            }
+            .sa-work-editor .prism-editor__code { font-weight:400 !important; user-select:text !important; outline:none; caret-color:var(--color-text) !important; color:var(--color-text); }
+            .sa-work-editor :is(.prism-editor__line-numbers,.prism-editor__code) { padding-top:6px !important; }
+            /* Prism's default palette assumes a dark code surface, even in a light Blockbench theme. */
+            .sa-work-editor {
+                --sa-code-ink:#d6dbe3; --sa-code-comment:#99a4b4; --sa-code-keyword:#a4bce7;
+                --sa-code-type:#93bdb7; --sa-code-call:#d4c3a0; --sa-code-literal:#c5b4dd;
+                --sa-code-directive:#cab0a1; --sa-code-string:#adc4a7; --sa-code-punct:#aeb8c6;
+                --sa-code-gutter:#99a4b4; --sa-code-selection:#344560; --sa-code-match:#594b37;
+            }
+            body.light_mode .sa-work-editor {
+                --sa-code-ink:#303841; --sa-code-comment:#526271; --sa-code-keyword:#254e84;
+                --sa-code-type:#265c57; --sa-code-call:#684c2e; --sa-code-literal:#624881;
+                --sa-code-directive:#714735; --sa-code-string:#3f602f; --sa-code-punct:#4f5c68;
+                --sa-code-gutter:#586575; --sa-code-selection:#d4e0ef; --sa-code-match:#e8ddc5;
+            }
+            #panel_sa_material_studio_mode_code .sa-work-editor :is(pre,code,.token,.prism-editor__line-number) {
+                text-shadow:none !important;
+            }
+            #panel_sa_material_studio_mode_code .sa-work-editor :is(pre,code) {
+                color:var(--sa-code-ink) !important;
+                background:transparent !important;
+            }
+            #panel_sa_material_studio_mode_code .sa-work-editor .prism-editor__line-number {
+                color:var(--sa-code-gutter) !important; font-style:normal !important; opacity:1 !important;
+            }
+            #panel_sa_material_studio_mode_code .sa-work-editor .prism-editor__code .token {
+                --sa-token:var(--sa-code-ink); color:var(--sa-token) !important;
+                background:transparent !important; font-weight:400 !important; font-style:normal !important;
+            }
+            #panel_sa_material_studio_mode_code .sa-work-editor .prism-editor__code .token.comment { --sa-token:var(--sa-code-comment); }
+            #panel_sa_material_studio_mode_code .sa-work-editor .prism-editor__code .token.keyword {
+                --sa-token:var(--sa-code-keyword); font-weight:600 !important;
+            }
+            #panel_sa_material_studio_mode_code .sa-work-editor .prism-editor__code .token:is(.type,.class-name) { --sa-token:var(--sa-code-type); }
+            #panel_sa_material_studio_mode_code .sa-work-editor .prism-editor__code .token:is(.function,.function-name,.builtin,.builtin-variable) { --sa-token:var(--sa-code-call); }
+            #panel_sa_material_studio_mode_code .sa-work-editor .prism-editor__code .token:is(.number,.constant) { --sa-token:var(--sa-code-literal); }
+            #panel_sa_material_studio_mode_code .sa-work-editor .prism-editor__code .token:is(.preprocessor,.important) { --sa-token:var(--sa-code-directive); }
+            #panel_sa_material_studio_mode_code .sa-work-editor .prism-editor__code .token.string { --sa-token:var(--sa-code-string); }
+            #panel_sa_material_studio_mode_code .sa-work-editor .prism-editor__code .token:is(.operator,.punctuation) { --sa-token:var(--sa-code-punct); }
+            #panel_sa_material_studio_mode_code .sa-work-editor .prism-editor__code::selection,
+            #panel_sa_material_studio_mode_code .sa-work-editor .prism-editor__code ::selection { background:var(--sa-code-selection) !important; color:currentColor; }
+            #panel_sa_material_studio_mode_code .sa-work-editor ::highlight(sa-work-match) { background:var(--sa-code-match); }
+            .sa-work-preview { position:absolute; inset:0; z-index:4; overflow:hidden; pointer-events:none; isolation:isolate; }
+            .sa-work-stage { position:absolute; inset:0; background:var(--color-back); overflow:hidden; touch-action:none; pointer-events:auto; }
+            .sa-work-stage canvas { position:absolute; inset:0; display:block; }
+            .sa-work-preview.scene .sa-work-stage { visibility:hidden; pointer-events:none; }
+            .sa-work-preview:not(.scene) .sa-work-status { position:absolute; bottom:8px; left:10px; max-width:calc(100% - 20px); overflow-wrap:anywhere; background:var(--color-ui); border-radius:5px; }
+            .sa-work-preview .sa-work-status[title] { pointer-events:auto; }
+            .sa-work-toolbar { position:absolute; z-index:1; top:8px; left:8px; right:8px; display:flex; flex-wrap:wrap; align-items:center; gap:4px; }
+            .sa-work-preview.scene .sa-work-toolbar { top:auto; bottom:8px; }
+            .sa-work-toolbar .sa-work-group { pointer-events:auto; background:var(--color-ui); padding:2px; border-radius:var(--lf-radius-control,8px); }
+            .sa-work-toolbar .sa-work-group .sa-work-btn:not(.sa-work-primary):not(:hover):not([aria-pressed=true]) { background:transparent; }
+            .sa-work-note,.sa-work-state { font-size:12px; margin:0; padding:2px 5px; color:var(--color-subtle_text); }
+            .sa-work-code { --sa-error:#ed9b9b; --sa-warning:#d9bd80; }
+            body.light_mode .sa-work-code { --sa-error:#9e3434; --sa-warning:#765213; }
+            .sa-work-problem-bar { position:relative; display:flex; align-items:center; flex:0 0 25px; min-height:25px; padding:0 6px;
+                background:var(--color-ui); color:var(--color-subtle_text); font-size:11px; }
+            .sa-work-visually-hidden { position:absolute; width:1px; height:1px; margin:-1px; clip-path:inset(50%); overflow:hidden; white-space:nowrap; }
+            .sa-work-problem-toggle { display:flex; align-items:center; gap:7px; border:0; border-radius:5px; height:21px; margin:0;
+                background:transparent; color:var(--color-subtle_text); padding:0 5px; font:inherit; }
+            .sa-work-problem-toggle[aria-expanded=true], .sa-work-problem-toggle:hover { background:var(--color-button); color:var(--color-text); }
+            .sa-work-problem-stat { display:inline-flex; gap:3px; align-items:center; font-variant-numeric:tabular-nums; }
+            .sa-work-problem-stat i,.sa-work-issue i { font-size:15px; line-height:1; }
+            .sa-work-problem-stat[data-severity=error], .sa-work-issue[data-severity=error] > i { color:var(--sa-error); }
+            .sa-work-problem-stat[data-severity=warning], .sa-work-issue[data-severity=warning] > i { color:var(--sa-warning); }
+            .sa-work-problems { position:absolute; bottom:100%; left:5px; right:5px; max-height:185px; overflow:auto; z-index:5; padding:4px; border-radius:8px 8px 0 0;
+                background:color-mix(in srgb,var(--color-ui) 90%,var(--color-text)); color:var(--color-text); }
+            .sa-work-issues { list-style:none; padding:0; margin:0; }
+            .sa-work-issue, .sa-work-issue button { display:flex; align-items:baseline; gap:7px; width:100%; height:auto; min-height:24px; padding:3px 5px;
+                margin:0; border:0; text-align:left; background:transparent; color:var(--color-text); font:12px/1.4 var(--font-custom,sans-serif); }
+            .sa-work-issue button:hover { background:var(--color-selected); color:var(--color-text); }
+            .sa-work-issue[data-jump=true] { padding:0; }
+            .sa-work-issue[data-severity=error] button > i { color:var(--sa-error); }
+            .sa-work-issue[data-severity=warning] button > i { color:var(--sa-warning); }
+            .sa-work-issue-source { flex:none; color:var(--color-subtle_text); font:11px/1.4 var(--font-code,monospace); }
+            .sa-work-issue-text { min-width:0; overflow-wrap:anywhere; white-space:normal; }
+            .sa-work-issue-hint { position:absolute; z-index:7; pointer-events:none; max-width:min(344px,calc(100% - 12px)); max-height:110px; overflow:hidden; padding:4px; border-radius:7px; background:color-mix(in srgb,var(--color-ui) 87%,var(--color-text)); }
+            .sa-work-issue-hint .sa-work-issue { box-sizing:border-box; }
+            body.light_mode .sa-work-issue-hint { background:color-mix(in srgb,var(--color-back) 89%,var(--color-text)); }
+            #panel_sa_material_studio_mode_code .sa-work-editor ::highlight(sa-work-glsl-error) { text-decoration:underline wavy var(--sa-error); text-decoration-thickness:1px; }
+            #panel_sa_material_studio_mode_code .sa-work-editor ::highlight(sa-work-glsl-warning) { text-decoration:underline wavy var(--sa-warning); text-decoration-thickness:1px; }
+            #panel_sa_material_studio_mode_code .sa-work-editor .prism-editor__line-number[data-sa-problem=error] {
+                color:var(--sa-error) !important; background:color-mix(in srgb,var(--sa-error) 14%,transparent);
+            }
+            #panel_sa_material_studio_mode_code .sa-work-editor .prism-editor__line-number[data-sa-problem=warning] {
+                color:var(--sa-warning) !important; background:color-mix(in srgb,var(--sa-warning) 12%,transparent);
+            }
+            :is(.sa-work-code,.sa-work-preview) :focus-visible { outline:2px solid var(--color-accent); outline-offset:-2px; }
+            .sa-work-uniforms { flex:1; min-height:0; min-width:0; display:flex; flex-direction:column; gap:6px; padding:7px; container-type:inline-size; background:var(--sa-code-bg,var(--color-back)); }
+            .sa-uniform-toolbar,.sa-uniform-add,.sa-uniform-heading,.sa-uniform-footer { display:flex; align-items:center; min-width:0; gap:5px; }
+            .sa-uniform-split { flex:1; min-height:0; display:grid; grid-template-columns:minmax(120px, .65fr) minmax(0, 1.35fr); gap:10px; }
+            .sa-uniform-list,.sa-uniform-detail { overflow:auto; min-width:0; min-height:0; scrollbar-width:thin; }
+            .sa-uniform-list { padding:3px; border-radius:7px; background:var(--color-ui); }
+            .sa-uniform-list button { width:100%; min-width:0; display:flex; align-items:center; gap:8px; border:0; background:transparent; color:var(--color-text); text-align:left; padding:4px 6px; border-radius:5px; }
+            .sa-uniform-list button code { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+            .sa-uniform-list button span { color:var(--color-subtle_text); font-size:11px; }
+            .sa-uniform-list button:hover,.sa-uniform-list button[aria-pressed=true] { background:var(--color-button); }
+            .sa-uniform-list button[aria-pressed=true] { font-weight:700; }
+            .sa-uniform-list button[aria-pressed=true] code { font-weight:inherit; }
+            .sa-uniform-detail { display:flex; flex-direction:column; gap:7px; padding:2px 4px 6px 2px; }
+            .sa-uniform-detail :is(input:not([type=checkbox]),textarea),.sa-uniform-add input { min-width:0; width:100%; box-sizing:border-box; border:0; border-radius:5px; padding:4px 6px; background:var(--color-ui); color:var(--color-text); box-shadow:none!important; }
+            .sa-uniform-heading .sa-uniform-name { flex:1; font-family:monospace; }
+            .sa-uniform-add input { flex:1; }
+            .sa-work-code .sa-work-native-enum.sa-uniform-type { display:flex; flex:0 0 78px; width:78px; min-width:0; }
+            .sa-work-native-enum.sa-uniform-type > .bb-select { position:relative; align-content:center; padding:3px 24px 3px 7px!important; border-radius:var(--lf-radius-control,8px); }
+            .sa-uniform-value textarea,.sa-uniform-settings textarea { min-height:48px; resize:vertical; font:12px/1.45 monospace; }
+            .sa-uniform-switch.lf-switch { --lf-on-accent:var(--color-accent_text,#fff); display:flex; align-items:center; justify-content:space-between; gap:8px; width:100%; min-height:27px; padding:0 5px; border:0; background:transparent; color:var(--color-text); text-align:left; }
+            .sa-uniform-switch.lf-switch:disabled { opacity:.7; }
+            .sa-uniform-switch.lf-switch .lf-switch-track { flex:none; }
+            .sa-uniform-labels { display:grid; gap:6px; padding:4px 6px; }
+            .sa-uniform-label-branch { min-width:0; }
+            .sa-work-uniforms .sa-work-btn.lf-dropdown { justify-content:space-between; min-width:0; }
+            .sa-uniform-settings-frame.form { min-width:0; padding:0; }
+            .sa-uniform-settings-frame.form > .sa-uniform-settings-card { margin:0; }
+            .sa-uniform-settings-card .sa-uniform-settings.dialog_bar { display:grid; gap:7px; padding:4px 7px; margin:0; height:auto; min-width:0; }
+            .sa-uniform-check,.sa-uniform-color { display:flex; align-items:center; gap:6px; }
+            .sa-uniform-color span { width:24px; height:24px; flex:none; border-radius:4px; }
+            .sa-uniform-range,.sa-uniform-field { display:grid; gap:4px; min-width:0; }
+            .sa-uniform-structured { display:grid; gap:5px; min-width:0; }
+            .sa-appearance-scroll.form { flex:1; min-height:0; overflow:auto; display:flex; flex-direction:column; scrollbar-width:thin; }
+            :is(.sa-appearance-scroll,.sa-uniform-settings-frame) .lf-disclosure-card-heading { display:flex; align-items:center; gap:5px; margin:0; padding:0; min-width:0; }
+            :is(.sa-appearance-scroll,.sa-uniform-settings-frame) .sa-appearance-folder { flex:1; min-width:0; padding:0; margin:0; }
+            .sa-appearance-scroll .sa-appearance-subheading { padding:1px 3px; margin:0; }
+            .sa-appearance-scroll .sa-appearance-rows { padding:4px 7px; margin:0; display:grid; gap:7px; height:auto; min-width:0; }
+            .sa-appearance-scroll .sa-appearance-master .sa-uniform-switch { width:36px!important; min-width:0!important; max-width:100%; padding:0!important; justify-content:center; }
+            .sa-appearance-scroll .sa-appearance-master .sa-uniform-switch > span:first-child { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+            .sa-appearance-row { display:grid; grid-template-columns:minmax(0,1fr) minmax(110px,1.25fr); align-items:center; gap:5px; min-width:0; }
+            .sa-appearance-row > .sa-uniform-switch { grid-column:1/-1; padding-inline:0; }
+            .sa-appearance-row:has(> .sa-work-native-enum) { display:block; }
+            .sa-work-code .sa-work-native-enum { width:100%; min-width:0; min-height:28px; height:auto; padding:0; margin:0; }
+            .sa-uniform-value > .sa-work-native-enum { display:flex; align-items:center; gap:4px; }
+            .sa-uniform-value > .sa-work-native-enum > .bb-select { position:relative; align-content:center; padding-inline:8px 25px!important; }
+            .sa-appearance-row:has(.sa-uniform-texture-source) .sa-appearance-label { display:none; }
+            .sa-appearance-row > .sa-uniform-texture-source { grid-column:1/-1; }
+            .sa-appearance-label { font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+            .sa-appearance-color { display:flex; align-items:center; gap:5px; }
+            .sa-appearance-swatch { display:block; width:22px; height:22px; border-radius:4px; }
+            @container (max-width:340px) {
+                .sa-appearance-row { grid-template-columns:minmax(0,1fr); }
+            }
+            .sa-uniform-array-head,.sa-uniform-index-row { display:flex; align-items:center; gap:5px; min-width:0; }
+            .sa-uniform-index { flex:0 0 25px; text-align:center; color:var(--color-subtle_text); font:11px/1 var(--font-code,Consolas,monospace); }
+            .sa-uniform-native-vector { flex:1; min-width:0; }
+            .sa-uniform-native-vector .nslide { min-width:0!important; }
+            .sa-uniform-neutral { --color-axis-x:var(--color-button); --color-axis-y:var(--color-button); --color-axis-z:var(--color-button); --color-axis-w:var(--color-button); }
+            .sa-uniform-number { max-width:160px; }
+            .sa-uniform-alpha { max-width:72px; }
+            .sa-uniform-read-vector { display:grid; gap:4px; }
+            .sa-uniform-read-vector label { display:flex; align-items:center; min-width:0; background:var(--color-ui); border-radius:5px; padding-inline:4px; }
+            .sa-uniform-read-vector label input { text-align:center; padding-inline:2px!important; }
+            .sa-uniform-read-vector label > span { font-size:11px; color:var(--color-subtle_text); }
+            .sa-uniform-read-vector [data-axis=x] > span { color:var(--color-axis-x); }
+            .sa-uniform-read-vector [data-axis=y] > span { color:var(--color-axis-y); }
+            .sa-uniform-read-vector [data-axis=z] > span { color:var(--color-axis-z); }
+            .sa-uniform-texture-source .lightflow_texture_pick { width:100%; min-width:0; text-align:left; }
+            .sa-uniform-range { gap:6px; padding:3px 0 6px; }
+            .sa-uniform-range-label { padding-inline-start:5px; font-weight:650; }
+            .sa-uniform-range-fields { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:5px; }
+            .sa-uniform-range-cell { display:flex; align-items:center; min-width:0; gap:4px; min-height:27px; border-radius:var(--lf-radius-control,8px); background:var(--color-ui); padding:0 2px 0 6px; }
+            .sa-uniform-range-cell span { flex:none; color:var(--color-subtle_text); font-size:11px; }
+            .sa-uniform-detail .sa-uniform-range-cell input { flex:1; background:transparent; font:12px/1 var(--font-code,Consolas,monospace); text-align:end; padding:5px 4px 5px 2px; }
+            .sa-uniform-range-cell input::placeholder { color:var(--color-subtle_text); opacity:.64; }
+            .sa-uniform-range-flags { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,123px),1fr)); gap:4px 8px; }
+            .sa-uniform-menu li > .icon:empty { display:none!important; }
+            .sa-uniform-empty,.sa-uniform-error { margin:0; padding:4px; color:var(--color-subtle_text); }
+            .sa-uniform-error { color:var(--sa-error,var(--color-text)); }
+            @container (max-width:365px) {
+                .sa-uniform-split { grid-template-columns:minmax(0, 1fr); grid-template-rows:minmax(72px, 28%) minmax(0, 1fr); }
+            }
+            .sa-work-code .sa-work-editor :is(.prism-editor__code,.prism-editor__textarea):focus-visible { outline:none; }
+            .sa-work-editor:focus-within .prism-editor__line-numbers { background:var(--color-button) !important; }
+
+        `);
+        const materialsChanged = () => {
+            state.materials = Object.values(MaterialManager.materials).filter(material => !material.overrideOnly)
+                .map(material => {const graph=graphOwned(material);return {id:material.id,
+                    name:graph ? material.name.replace(/^\[Graph\]\s*/i,'') : material.name,
+                    icon:graph?'lightflow:shader_graph':material.icon, graph,builtIn:!material.isCustom};});
+            for (const [key, draft] of drafts) {
+                if (!draft.base) state.materials.unshift({id:key, name:draft.name, icon:draft.icon || 'code', builtIn:false});
+            }
+        };
+        const graphOwned = material => !!(material.vsgGraphId || material.uniforms?.uVSGGraphOwner ||
+            (material.id.startsWith('vsg_material_') && /^\[Graph\]/i.test(material.name)));
+        const setDraft = draft => {
+            Object.assign(state, {selected:draft.material.id, name:draft.name, icon:draft.icon, vertex:draft.vertex, fragment:draft.fragment,
+                readOnly:draft.readOnly, dirty:draft.dirty, issues:[], status:''});
+            state.uniformRevision++;
+            schedule(0);
+        };
+        function selectMaterial(key) {
+            const material = MaterialManager.materials[key];
+            const previous = drafts.get(key);
+            if (previous?.base && !previous.dirty && material !== previous.base) drafts.delete(key);
+            if (!drafts.has(key)) {
+                if (!material) return;
+                const copy=cloneStudioMaterial(material), options=renderOptions(material);
+                drafts.set(key,{material:copy, uniforms:copy.uniforms, savedUniforms:copy.uniforms, renderOptions:options, savedRenderOptions:options, base:material, name:material.name, icon:material.icon,
+                    vertex:material.vertex, fragment:material.fragment, readOnly:!material.isCustom || graphOwned(material), dirty:false, views:{}});
+            }
+            setDraft(drafts.get(key));
+        }
+        function edit(field, value) {
+            const draft = drafts.get(state.selected);
+            if (!draft || draft.readOnly || draft[field] === value) return;
+            draft[field] = state[field] = value;
+            updateDirty(draft);
+            if (field === 'vertex' || field === 'fragment') {
+                state.status = tr('pending');
+                state.issues=[];
+                if (state.live) schedule();
+            }
+        }
+        function updateDirty(draft) {
+            state.dirty = draft.dirty = !draft.base || draft.uniforms !== draft.savedUniforms ||
+                renderOptionsChanged(draft) || ['name','icon','vertex','fragment'].some(field => draft[field] !== draft.base[field]);
+        }
+        function renderOptionsChanged(draft) {
+            return Object.entries(draft.renderOptions).some(([key,value])=>value!==draft.savedRenderOptions?.[key]);
+        }
+        const materialEditState = draft => ({uniforms:draft.uniforms,renderOptions:draft.renderOptions});
+        function applyMaterialEdit(draft, editState) {
+            Object.assign(draft,editState);
+            state.uniformRevision++;
+            updateDirty(draft);
+            state.status = tr('pending');
+            if (state.live) schedule();
+        }
+        function changeMaterialEdit(draft, uniforms, options=draft.renderOptions) {
+            const history = draft.uniformHistory ||= {undo:[],redo:[]};
+            history.undo.push(materialEditState(draft));
+            if (history.undo.length > 60) history.undo.shift();
+            history.redo.length=0;
+            applyMaterialEdit(draft,{uniforms,renderOptions:options});
+        }
+        function changeUniforms(draft, uniforms) { changeMaterialEdit(draft,uniforms); }
+        function changeRenderOption(draft,key,value) {
+            if (!active() || draft !== drafts.get(state.selected) || draft.readOnly || draft.renderOptions[key]===value) return;
+            let uniforms=draft.uniforms;
+            if(key==='enableShadows'&&value){
+                const added=MaterialManager.addMaterialLightingUniforms({...uniforms});
+                if(Object.keys(added).length!==Object.keys(uniforms).length)uniforms=added;
+            }
+            if(key==='supportsScreenSpaceReflections'){
+                // The legacy helper mutates its target; call it only on an isolated draft copy.
+                const copy=cloneStudioMaterial({...draft.material,uniforms});
+                if(value)MaterialManager.enableScreenSpaceReflections(copy,{enabled:true,save:false});
+                else if(copy.uniforms.uSSREnabled)copy.uniforms.uSSREnabled.value=false;
+                uniforms=copy.uniforms;
+            }
+            changeMaterialEdit(draft,uniforms,{...draft.renderOptions,[key]:value});
+        }
+        function shaderOptionsMenu(draft, activate) {
+            const options=draft.renderOptions;
+            const toggle=(id,key,label,icon,description)=>({
+                id,name:tr(label),icon,description:tr(description),marked:options[key],
+                click:(_,event)=>activate(key,!draft.renderOptions[key],event)
+            });
+            return {
+                id:'sa_work_shader_options',name:tr('shader_options'),icon:'tune',description:tr('shader_options_hint'),
+                children:[
+                    toggle('sa_work_receive_shadows','enableShadows','receives_shadows','tonality','shader_options_hint'),
+                    {id:'sa_work_screen_access',name:tr('screen_access'),icon:'layers',description:tr('screen_access_hint'),
+                        children:['auto',SCREEN_ACCESS_MODE.NONE,SCREEN_ACCESS_MODE.COLOR,SCREEN_ACCESS_MODE.COLOR_DEPTH].map(value=>({
+                            id:'sa_work_screen_'+value,name:tr('screen_'+value),icon:null,marked:(options.screenAccess==null||String(options.screenAccess).trim().toLowerCase()==='auto'?'auto':normalizeScreenAccessMode(options.screenAccess))===value,
+                            click:(_,event)=>activate('screenAccess',value,event)
+                        }))},
+                    toggle('sa_work_reflections','supportsScreenSpaceReflections','screen_reflections','auto_awesome','screen_reflections_hint')
+                ]
+            };
+        }
+        function copyMaterial(useClassic = false, icon) {
+            const selected = drafts.get(state.selected);
+            const source = useClassic ? MaterialManager.materials.classic : selected && snapshot(selected);
+            if (!source) return;
+            const material = cloneStudioMaterial(source);
+            const recipe = !useClassic && describePortableMaterialProgram(source)?.recipe;
+            if (recipe) material.programRecipe = recipe;
+            material.id = guid(); material.isCustom = true;
+            delete material.vsgGraphId;
+            delete material.uniforms.uVSGGraphOwner;
+            const name = useClassic ? tl('shader_architect.material.new_material') :
+                (selected?.name || material.name).replace(/^\[Graph\]\s*/i, '') + ' ' + tr('copy_suffix');
+            addDraft(material, {name, icon:icon || (useClassic ? source.icon : selected.icon),
+                vertex:useClassic ? source.vertex : selected.vertex, fragment:useClassic ? source.fragment : selected.fragment});
+        }
+        function addDraft(material, fields = {}) {
+            drafts.set(material.id,{material, uniforms:material.uniforms, savedUniforms:null, renderOptions:renderOptions(material), savedRenderOptions:null, base:null, name:material.name, icon:material.icon,
+                vertex:material.vertex, fragment:material.fragment, ...fields, readOnly:false, dirty:true, views:{}});
+            materialsChanged();
+            selectMaterial(material.id);
+        }
+        const snapshot = draft => Object.assign(cloneStudioMaterial(Object.assign(
+            Object.create(Object.getPrototypeOf(draft.material)), draft.material, draft.renderOptions, {uniforms:draft.uniforms})), {
+            name:draft.name.trim() || tr('untitled'), icon:draft.icon, vertex:draft.vertex, fragment:draft.fragment
+        });
+        function exportWorkspaceMaterial(draft) {
+            if (draft.readOnly) return;
+            const material = snapshot(draft);
+            Blockbench.export({type:'Shader Architect Material', extensions:['samat'], name:material.name,
+                content:JSON.stringify(material.toJSON(), null, 4)});
+        }
+        function importWorkspaceMaterials() {
+            const project = owner;
+            Blockbench.import({type:'Shader Architect Material', extensions:['samat'], multiple:true}, files => {
+                if (!active() || owner !== project) return;
+                for (const file of files) {
+                    try {
+                        const data = JSON.parse(file.content);
+                        if (typeof data?.vertex !== 'string' || typeof data?.fragment !== 'string') throw Error('Missing shader source');
+                        const material = FancyShaderMaterial.fromJSON(data);
+                        material.id = guid();
+                        material.isCustom = true;
+                        delete material.vsgGraphId;
+                        delete material.uniforms.uVSGGraphOwner;
+                        addDraft(material);
+                    } catch (error) {
+                        console.warn('[Shader Architect] Custom material import failed.', error);
+                        Blockbench.showQuickMessage(tl('shader_architect.message.import_failed'));
+                    }
+                }
+            });
+        }
+        function removeWorkspaceMaterial(draft) {
+            if (draft.readOnly) return;
+            const key = draft.material.id, project = owner, base = draft.base;
+            Blockbench.showMessageBox({title:tr(base ? 'delete' : 'discard'),
+                message:tr(base ? 'confirm_delete' : 'confirm_discard'), icon:'delete',
+                buttons:['dialog.confirm','dialog.cancel'], confirm:0, cancel:1}, result => {
+                if (result !== 0 || !active() || owner !== project || drafts.get(key) !== draft) return;
+                if (MaterialManager.materials[key] !== (base || undefined)) {
+                    state.status = tr('conflict');
+                    return;
+                }
+                drafts.delete(key);
+                if (base) MaterialManager.deleteMaterial(key);
+                if (state.selected === key) selectMaterial('classic');
+                materialsChanged();
+            });
+        }
+        function save() {
+            const draft = drafts.get(state.selected);
+            if (!draft || !draft.dirty || draft.readOnly) return;
+            const current = MaterialManager.materials[draft.material.id];
+            if (draft.base && current !== draft.base) {
+                state.status = tr('conflict');
+                return;
+            }
+            const sourceChanged = !current || current.vertex !== draft.vertex || current.fragment !== draft.fragment;
+            const renderChanged = sourceChanged || draft.uniforms !== draft.savedUniforms || renderOptionsChanged(draft);
+            if (renderChanged && !compile()) return;
+            const saved = snapshot(draft);
+            MaterialManager.register(saved);
+            draft.base = saved;
+            draft.material = cloneStudioMaterial(saved);
+            draft.savedUniforms = draft.uniforms;
+            draft.savedRenderOptions = draft.renderOptions;
+            draft.name = state.name = saved.name;
+            draft.dirty = state.dirty = false;
+            materialsChanged();
+            if (current && renderChanged) ShaderEngine.updateAllCubes('material_studio_workspace_save');
+            state.status = tr('saved');
+        }
+        function activeProjectTrial() {
+            const trial=Project&&projectTrials.get(Project);
+            if(!trial)return null;
+            const pending=ShaderEngine.pendingGlobalRenderMode;
+            return (pending||ShaderEngine.globalRenderMode)===trial.target ? trial : null;
+        }
+        function testSavedMaterial(draft) {
+            if(!active()||!draft||draft!==drafts.get(state.selected))return;
+            const project=Project, target=draft.material.id;
+            const material=MaterialManager.materials[target];
+            if(!material||material.overrideOnly)return;
+            const trial=activeProjectTrial();
+            const original=trial?.original||ShaderEngine.globalRenderMode;
+            const renderMode=Modes.options.render;
+            if(renderMode&&Condition(renderMode.condition))renderMode.select();
+            else leave();
+            if(Project!==project)return;
+            if(target===ShaderEngine.globalRenderMode&&!ShaderEngine.pendingGlobalRenderMode){
+                ShaderEngine.activateLightflowViewMode('material_studio_project_test');
+                return;
+            }
+            if(ShaderEngine.requestGlobalRenderModeChange(target)){
+                projectTrials.set(project,{target,original});
+            }
+        }
+        function restoreWorldMaterial() {
+            const trial=activeProjectTrial();
+            if(!trial)return;
+            const original=MaterialManager.materials[trial.original]&&!MaterialManager.materials[trial.original].overrideOnly
+                ? trial.original : 'classic';
+            if(ShaderEngine.requestGlobalRenderModeChange(original)||ShaderEngine.globalRenderMode===original){
+                projectTrials.delete(Project);
+            }
+        }
+        function schedule(delay = 650) {
+            clearTimeout(timer);
+            if (active() && preview) timer = setTimeout(compile, delay);
+        }
+        function compile() {
+            clearTimeout(timer);
+            const draft = drafts.get(state.selected);
+            if (!active() || !preview || !draft) return false;
+            return preview.compile(snapshot(draft), state.shape, draft.uniforms, draft.renderOptions);
+        }
+        function disposePreview() {
+            clearTimeout(timer); preview?.dispose(); preview = null;
+            viewport = null;
+        }
+        function leave() {
+            const fallback = Modes.options[previousMode];
+            (fallback && fallback !== mode && Condition(fallback.condition) ? fallback : Modes.options.edit)?.select();
+        }
+        function codeEditor(root) {
+            return root.querySelector('.sa-work-editor textarea, .sa-work-editor [contenteditable="true"]');
+        }
+        function codeRange(element) {
+            if ('selectionStart' in element) return [element.selectionStart,element.selectionEnd];
+            const selection = window.getSelection();
+            if (!selection?.rangeCount) return null;
+            const range = selection.getRangeAt(0);
+            if (!element.contains(range.startContainer) || !element.contains(range.endContainer)) return null;
+            return ['start','end'].map(side => {
+                const prefix = document.createRange(); prefix.selectNodeContents(element);
+                prefix.setEnd(range[side+'Container'],range[side+'Offset']);
+                return prefix.toString().length;
+            });
+        }
+        function selectCodeRange(element, start, end, search = false) {
+            if (element.setSelectionRange) {if(!search)element.setSelectionRange(start,end);return;}
+            const locate = wanted => {
+                const walker = document.createTreeWalker(element,NodeFilter.SHOW_TEXT);
+                let node;
+                while ((node=walker.nextNode())) {
+                    if (wanted<=node.length) return [node,wanted];
+                    wanted-=node.length;
+                }
+                return [element,element.childNodes.length];
+            };
+            const range=document.createRange();
+            range.setStart(...locate(start));range.setEnd(...locate(end));
+            if (search) {
+                if (search === true && window.Highlight && window.CSS?.highlights) CSS.highlights.set('sa-work-match',new Highlight(range));
+                return range;
+            }
+            const selection=window.getSelection();selection.removeAllRanges();selection.addRange(range);
+        }
+        function mountWorkspaceSearch(host, key, {value,placeholder,update,onSubmit}) {
+            const form={form_data:{},updateValues:()=>update(field.getValue())};
+            const field=new FormElement.types.panel_search(id+'_'+key,LightManagerUI.formDesign.search({
+                query_only:true,value,placeholder,onSubmit
+            }),form);
+            form.form_data[field.id]=field;
+            field.build(host);field.setup();
+            return field;
+        }
+        const shared = {data:() => ({state}), methods:{tr,selectMaterial,save,compile}};
+        function applyDefaultDockWidth(reset = false) {
+            const modes = window.Interface?.data?.modes;
+            if (!modes) return;
+            const layout = modes[id] ??= {};
+            if (reset || layout.left_bar_width == null) {
+                layout.left_bar_width = Math.min(760, Math.max(280, Math.round(innerWidth * .49)));
+            }
+        }
+        // Seed before the native layout can populate its generic sidebar width.
+        applyDefaultDockWidth();
+        let restoreCodeSize = null;
+        function toggleCodeFocus() {
+            if (restoreCodeSize) {
+                restoreCodeSize();restoreCodeSize=null;state.codeFocus=false;
+            } else if (editor.slot==='bottom' && editor.position_data) {
+                const position=editor.position_data, old=position.height;
+                const height=document.getElementById('work_screen')?.clientHeight || innerHeight;
+                position.height=Math.max(245,Math.floor(height*.65));
+                restoreCodeSize=()=>{position.height=old;};
+                state.codeFocus=true;
+            } else if (['left_bar','right_bar'].includes(editor.slot)) {
+                const modeData=window.Interface?.getModeData?.(id);
+                if(!modeData)return;
+                const key=editor.slot+'_width', old=modeData[key];
+                modeData[key]=Math.min(innerWidth-180,Math.max(old+100,Math.floor(innerWidth*.62)));
+                restoreCodeSize=()=>{modeData[key]=old;};
+                state.codeFocus=true;
+            } else return;
+            editor.update();
+            if(typeof updateInterfacePanels==='function')updateInterfacePanels();
+            window.dispatchEvent(new Event('resize'));
+        }
+        const uniformTypes=['float','int','bool','vec2','vec3','vec4','color','sampler2D','mat3','mat4','floatv','intv','vec2v','vec3v'];
+        const uniformTypeLabel=type=>type.endsWith('v')?type.slice(0,-1)+'[]':type;
+        const uniformAxes=type=>/^vec[234]$/.test(type)?'xyzw'.slice(0,Number(type[3])).split(''):[];
+        const uniformRuntime=name=>name!=='map' && isSystemUniform(name);
+        function makeWorkspaceUniform(type) {
+            const axes=uniformAxes(type);
+            const value=axes.length ? new THREE['Vector'+axes.length]() :
+                type==='mat3' ? new THREE.Matrix3() : type==='mat4' ? new THREE.Matrix4() :
+                type.endsWith('v') ? [] : type==='sampler2D' ? null : type==='bool' ? false : 0;
+            return type==='color' ? {type:'vec3',value:new THREE.Vector3(1,1,1),is_color:true,hexValue:'#ffffff',expose:true}
+                : {type,value,expose:true,advanced:false};
+        }
+        // Keep Lightflow's axis controls, keyboard input and wheel/scrub behavior.
+        const workspaceVectorControl={
+            props:{value:Array,label:String,axisLabels:Boolean,integer:Boolean,locked:Boolean,ranges:Object},
+            template:'<div class="sa-uniform-native-vector" :class="{\'sa-uniform-neutral\':!axisLabels}"><div v-if="locked" class="sa-uniform-read-vector" :style="{gridTemplateColumns:\'repeat(\'+value.length+\',minmax(0,1fr))\'}"><label v-for="(item,index) in value" :key="index" :data-axis="axisLabels?\'xyzw\'[index]:null"><span v-if="axisLabels">{{\'XYZW\'[index]}}</span><input :value="item" readonly :aria-label="label+\' \'+(axisLabels?\'XYZW\'[index]:index+1)"></label></div><div v-else ref="host"></div></div>',
+            mounted(){this.mount();},
+            beforeDestroy(){this.unmount();},
+            watch:{
+                value(next){
+                    if(this._editing||!this._field)return;
+                    const value=this._field.getValue();
+                    if(this._scalarSlider){if(next[0]!==value)this._field.setValue(next[0],false);}
+                    else if(next.some((item,i)=>item!==value[i]))this._field.setValue(next,false);
+                },
+                locked(){this.$nextTick(()=>this.mount());},
+                ranges(next,previous){if(!this._editing&&JSON.stringify(next)!==JSON.stringify(previous))this.mount();}
+            },
+            methods:{
+                unmount(){
+                    this._editing=false;
+                    if(this._form)this._form._lightflowDeletingControls=true;
+                    this._field?.delete();
+                    this._field=null;
+                },
+                mount(){
+                    this.unmount();
+                    const host=this.$refs.host;
+                    if(!host)return;
+                    host.replaceChildren();
+                    const commit=()=>{if(this._field&&!this.locked)this.$emit('commit',this._field.getValue());};
+                    const form=this._form={form_data:{},updateValues:()=>{if(!this._editing)commit();}};
+                    const scalar=this.value.length===1&&!this.axisLabels&&this.ranges?.x;
+                    if(scalar&&Number.isFinite(scalar.min)&&Number.isFinite(scalar.max)&&scalar.max>scalar.min){
+                        const scalarForm=this._form={form_data:{},updateValues:()=>{
+                            if(!this._editing&&this._field&&!this.locked)this.$emit('commit',[this._field.getValue()]);
+                        }};
+                        const slider=this._field=new FormElement.types.combo_slider(id+'_uniform_scalar_'+guid(),{
+                            type:'combo_slider',label:this.label,value:this.value[0],min:scalar.min,max:scalar.max,
+                            step:Number.isFinite(scalar.step)&&scalar.step>0?scalar.step:this.integer?1:0.01,
+                            allow_lower:!!scalar.allow_lower,allow_higher:!!scalar.allow_higher,resettable:false,slider_fill:true,
+                            onBefore:()=>{this._editing=true;},
+                            onAfter:()=>{if(this._editing){this._editing=false;if(this._field&&!this.locked)this.$emit('commit',[this._field.getValue()]);}}
+                        },scalarForm);
+                        this._scalarSlider=true;
+                        scalarForm.form_data[slider.id]=slider;
+                        host.classList.add('sa-work-scalar-slider');
+                        slider.build(host);slider.setup();
+                        return;
+                    }
+                    this._scalarSlider=false;
+                    host.classList.remove('sa-work-scalar-slider');
+                    const field=this._field=new FormElement.types.custom_vector(id+'_uniform_vector_'+guid(),{
+                        type:'custom_vector',label:this.label,value:this.value,dimensions:this.value.length,
+                        axis_labels:this.axisLabels,integer:this.integer,resettable:false,hide_header:true,ranges:this.ranges,
+                        onBefore:()=>{this._editing=true;},
+                        onAfter:()=>{if(this._editing){this._editing=false;commit();}}
+                    },form);
+                    form.form_data[field.id]=field;
+                    field.build(host);field.setup();
+                    if(this.value.length===1&&!this.axisLabels&&field.inputs[0]?.is_custom){
+                        const axis=field.inputs_container.firstElementChild?.firstElementChild;
+                        if(axis?.matches('span'))axis.style.display='none';
+                    }
+                }
+            }
+        };
+        const workspaceTextureControl={
+            props:{value:String,label:String,emptyLabel:String,locked:Boolean},
+            template:'<div class="sa-uniform-texture-source"></div>',
+            mounted(){
+                const form=this._form={form_data:{},updateValues:()=>{if(!this.locked)this.$emit('commit',this._field.getValue());}};
+                const field=this._field=new FormElement.types.texture_source(id+'_uniform_texture_'+guid(),{
+                    type:'texture_source',project_reference:true,label:this.label,empty_label:this.emptyLabel,
+                    value:this.value,allow_import:!this.locked,search_menu:true
+                },form);
+                form.form_data[field.id]=field;
+                field.build(this.$el);field.setup();field.node.disabled=this.locked;
+            },
+            beforeDestroy(){
+                if(this._field){this._form.form_data={};this._field.delete();}
+            },
+            watch:{
+                value(value){if(this._field?.getValue()!==value)this._field?.setValue(value,false);},
+                locked(value){if(this._field)this._field.node.disabled=value;}
+            }
+        };
+        const workspaceEnumControl={
+            props:{label:String,value:[String,Number],baseline:[String,Number],options:Object,description:String,locked:Boolean,stringValues:Boolean},
+            template:'<div class="dialog_bar lf-controls lf-workspace-enum sa-work-native-enum"></div>',
+            computed:{
+                optionsSignature(){return JSON.stringify(this.options);},
+                hasReset(){return this.baseline!=null;}
+            },
+            mounted(){this.mount();},
+            beforeDestroy(){this.unmount();},
+            watch:{
+                value(value){this._field?.setValue(String(value));},
+                optionsSignature(){this.mount();},
+                baseline(value){
+                    if(!this._field)return;
+                    if(!!this._field.reset_button!==(value!=null)){this.mount();return;}
+                    this._field.options.reset_value=value==null?undefined:String(value);
+                    this._field.updateResetButton();
+                },
+                locked(){this.syncLock();}
+            },
+            methods:{
+                unmount(){
+                    if(this._field&&Menu.open?.id===this._field.id)Menu.open.hide();
+                    this._field?.delete();
+                    this._field=null;
+                },
+                mount(){
+                    this.unmount();this.$el.replaceChildren();this.$el.classList.remove('lf-inline-enum');
+                    const form={form_data:{},updateValues:()=>{
+                        if(!this.locked)this.$emit('commit',this.stringValues?this._field.getValue():Number(this._field.getValue()));
+                    }};
+                    const field=this._field=new FormElement.types.enum_select(id+'_workspace_enum_'+guid(),
+                        LightManagerUI.formDesign.enum({
+                            label:this.label?this.label+':':undefined,inline_label:!!this.label,
+                            value:String(this.value),options:this.options,
+                            resettable:this.hasReset,reset_value:this.hasReset?String(this.baseline):undefined,
+                            title:this.description,description:this.description,text_only_menu:this.stringValues,
+                            search_placeholder:tr('uniform_search'),onMenuOpen:menu=>this.$emit('menu-open',menu)
+                        }),form);
+                    form.form_data[field.id]=field;
+                    field.build(this.$el);field.setup();
+                    if(!this.label)field.node.setAttribute('aria-label',this.description||tr('uniform_value'));
+                    const guard=event=>{if(this.locked){event.preventDefault();event.stopImmediatePropagation();}};
+                    for(const node of [field.node,field.reset_button].filter(Boolean)){
+                        node.addEventListener('click',guard,true);node.addEventListener('keydown',guard,true);
+                    }
+                    this.syncLock();
+                },
+                syncLock(){
+                    if(!this._field)return;
+                    this._field.node.toggleAttribute('inert',this.locked);
+                    this._field.node.setAttribute('aria-disabled',String(this.locked));
+                    this._field.node.tabIndex=this.locked?-1:0;
+                    this._field.reset_button?.toggleAttribute('inert',this.locked);
+                }
+            }
+        };
+        const workspaceAppearanceSwitch={
+            props:{label:String,value:Boolean,disabled:Boolean},
+            template:'<button class="sa-uniform-switch lf-switch" type="button" role="switch" :aria-label="label" :aria-checked="String(value)" :disabled="disabled" @click="$emit(\'input\',!value)"><span>{{label}}</span><span class="lf-switch-track" aria-hidden="true"></span></button>'
+        };
+        const workspaceAppearanceColor={
+            props:{value:String,label:String,locked:Boolean},
+            template:'<div class="sa-appearance-color"><span v-if="locked" class="sa-appearance-swatch" :style="{background:value}" aria-hidden="true"></span><span v-if="locked" class="sa-work-state">{{value}}</span><div v-else ref="host"></div></div>',
+            mounted(){
+                if(!this.$refs.host)return;
+                const picker=this._picker=new window.AdvancedColorPicker(id+'_appearance_color_'+guid(),{
+                    name:this.label,private:true,alpha:false,value:this.value,
+                    onChange:color=>this.$emit('commit',color.toHexString())
+                });
+                picker.node.classList.add('light_manager_advanced_color_control');
+                this.$refs.host.append(picker.node);
+                const trigger=picker.node.querySelector('.sp-replacer');
+                if(trigger){
+                    trigger.tabIndex=0;trigger.setAttribute('role','button');trigger.setAttribute('aria-label',this.label);
+                    trigger.addEventListener('keydown',e=>{
+                        if(e.key==='Enter'||e.key===' '){e.preventDefault();picker.jq.spectrum('show');}
+                    });
+                }
+            },
+            beforeDestroy(){this._picker?.disposePicker();this._picker?.delete();},
+            watch:{value(value){if(this._picker&&!this._picker.popupStart&&this._picker.get().toHexString()!==value)this._picker.set(value);}}
+        };
+        // Vue bridge to the same native disclosure controls as Material Overrides.
+        const workspaceAppearanceFolder={
+            props:{label:String,icon:String,value:Boolean,locked:Boolean},
+            template:'<div class="dialog_bar light_manager_form_variant_group sa-appearance-folder"></div>',
+            mounted(){
+                const form={form_data:{},updateValues:()=>{
+                    this.$emit('input',this._field.getValue());
+                    this.$nextTick(()=>{if(this._field?.getValue()!==this.value)this._field?.setValue(this.value,false);});
+                }};
+                const field=this._field=new FormElement.types.custom_checkbox(id+'_appearance_folder_'+guid(),
+                    LightManagerUI.formDesign.group({
+                        label:this.label,label_icon:this.icon,label_icon_color:'var(--color-subtle_text)',
+                        value:this.value,animate:false,icon_size:'20px',
+                        icon_color_on:'var(--color-text)',icon_color_off:'var(--color-subtle_text)',
+                        disclosure_lock_when:()=>this.locked
+                    }),form);
+                form.form_data[field.id]=field;
+                field.build(this.$el);field.setup();
+            },
+            beforeDestroy(){this._field?.delete();},
+            watch:{
+                value(value){this._field?.setValue(value,false);},
+                locked(){this._field?.syncDisclosureAvailability();}
+            }
+        };
+        const workspaceAppearanceSubsection={
+            props:{label:String,icon:String},
+            template:'<div class="dialog_bar light_manager_form_variant_subsection sa-appearance-subheading"></div>',
+            mounted(){
+                const form={form_data:{},updateValues(){}};
+                const field=this._field=new FormElement.types.bar_display(id+'_appearance_subsection_'+guid(),
+                    LightManagerUI.formDesign.subsection({value:this.label,icon:this.icon,icon_size:'1em'}),form);
+                form.form_data[field.id]=field;
+                field.build(this.$el);field.setup();
+            },
+            beforeDestroy(){this._field?.delete();}
+        };
+        const workspaceAppearanceFolds=new Map();
+        const workspaceAppearance={
+            components:{
+                'uniform-vector':workspaceVectorControl,'uniform-texture':workspaceTextureControl,
+                'appearance-switch':workspaceAppearanceSwitch,'appearance-color':workspaceAppearanceColor,
+                'appearance-folder':workspaceAppearanceFolder,'appearance-subsection':workspaceAppearanceSubsection,'workspace-enum':workspaceEnumControl
+            },
+            data:()=>({state,query:'',advanced:false,folds:{}}),
+            computed:{
+                groups(){
+                    void state.uniformRevision;
+                    const draft=drafts.get(state.selected);
+                    const result=new Map(), query=this.query.trim().toLowerCase();
+                    const uniformLabel=(name,def)=>{
+                        const lang=settings.language.value,key='shader_architect.uniform.'+name,translated=tl(key);
+                        return def.translations?.[lang]||def.translations?.en||(translated===key?name:translated);
+                    };
+                    for(const [name,def] of Object.entries(draft?.uniforms||{})){
+                        if((name!=='map'&&(uniformRuntime(name)||(!def.expose&&!(def.type==='sampler2D'&&MATERIAL_PANEL_TEXTURES[name]))))||
+                            (def.advanced&&!this.advanced)||isUnwiredMaterialAO(draft.material.baseMaterialId||draft.material.id,name))continue;
+                        const label=uniformLabel(name,def);
+                        const group=def.type==='sampler2D'||['uNormalScale','uHeightScale'].includes(name)
+                            ? 'texture' : MaterialManager.getUniformGroupId(name,def);
+                        const definition=MaterialManager.getUniformGroupDefinition(group);
+                        const section=resolveUniformSubsectionId(group,name);
+                        const sectionLabel=tl(MATERIAL_UNIFORM_SUBSECTIONS[section]?.label||'shader_architect.uniform_section.general');
+                        if(query&&!(name+' '+label+' '+tl(definition.label)+' '+sectionLabel).toLowerCase().includes(query))continue;
+                        if(!result.has(group))result.set(group,{id:group,definition,label:tl(definition.label),rows:[]});
+                        result.get(group).rows.push({name,label,def,section,enumOptions:getUniformEnumOptions(name,def),
+                            baseline:(draft.base||draft.material).uniforms[name]?.value});
+                    }
+                    return [...result.values()].sort((a,b)=>a.definition.order-b.definition.order).map(group=>{
+                        const masterName=MATERIAL_PANEL_GROUP_TOGGLES[group.id], master=draft.uniforms[masterName];
+                        if(master?.type==='bool'&&master.expose&&(!master.advanced||this.advanced)){
+                            group.master={name:masterName,label:uniformLabel(masterName,master),def:master};
+                        }
+                        const subsections=new Map();
+                        for(const row of group.rows){
+                            if(row.name===group.master?.name)continue;
+                            if(!subsections.has(row.section))subsections.set(row.section,[]);
+                            subsections.get(row.section).push(row);
+                        }
+                        group.subsections=[...subsections.entries()].map(([id,rows])=>({id,rows,
+                            ...MATERIAL_UNIFORM_SUBSECTIONS[id]})).sort((a,b)=>a.order-b.order);
+                        return group;
+                    });
+                }
+            },
+            watch:{'state.selected'(){this.loadFolds();}},
+            mounted(){
+                this.loadFolds();
+                this._search=mountWorkspaceSearch(this.$refs.search,'appearance_search',{
+                    value:'',placeholder:tr('appearance_search'),update:value=>{this.query=value;}
+                });
+            },
+            beforeDestroy(){this._search?.delete?.();},
+            methods:{
+                tr,tl,isColorUniformDefinition,
+                focusSearch(){this._search?.input?.focus();},
+                loadFolds(){this.folds={...(workspaceAppearanceFolds.get(state.selected)||{})};},
+                locked(group){return !group.subsections.length||(!!group.master&&!group.master.def.value);},
+                expanded(group){return !this.locked(group)&&(!!this.query.trim()||
+                    (this.folds[group.id]??(group.definition.defaultOpen!==false||['surface','texture'].includes(group.id))));},
+                toggle(group,value){
+                    if(this.locked(group)||this.query.trim())return;
+                    this.folds={...this.folds,[group.id]:value};
+                    workspaceAppearanceFolds.set(state.selected,this.folds);
+                },
+                numeric(row){return ['float','int'].includes(row.def.type);},
+                axes(row){return uniformAxes(row.def.type);},
+                ranges(row){
+                    if(this.axes(row).length)return row.def.channels;
+                    const {min,max,step,allow_lower,allow_higher}=row.def;
+                    return {x:{min,max,step,allow_lower,allow_higher}};
+                },
+                values(row){return this.axes(row).length?this.axes(row).map((axis,index)=>Number(row.def.value?.[axis]??row.def.value?.[index])||0):[Number(row.def.value)||0];},
+                color(row){return MaterialManager.getUniformColorHex(row.def);},
+                change(row,operation){
+                    const draft=drafts.get(state.selected);
+                    if(!draft||draft.readOnly||draft.uniforms[row.name]!==row.def)return;
+                    const next=MaterialManager.cloneUniformDefinition(row.def);
+                    if(operation(next)!==false)changeUniforms(draft,{...draft.uniforms,[row.name]:next});
+                },
+                set(row,value){this.change(row,def=>{if(def.value===value)return false;def.value=value;});},
+                setVector(row,values){this.change(row,def=>{
+                    if(values.every((value,index)=>value===this.values(row)[index]))return false;
+                    def.value=values.length===1?values[0]:new THREE['Vector'+values.length]().fromArray(values);
+                });},
+                setColor(row,value){this.change(row,def=>{if(this.color(row)===value)return false;syncColorUniformValue(def,value);});},
+                setTexture(row,uuid){this.change(row,def=>{
+                    if((def.texture_uuid||def.textureUuid||'')===uuid)return false;
+                    delete def.textureUuid;delete def.saLinkedTexture;
+                    if(uuid)def.texture_uuid=uuid;else delete def.texture_uuid;
+                });},
+            },
+            template:`
+                <div class="sa-work-uniforms sa-work-appearance">
+                    <div class="sa-uniform-toolbar">
+                        <div ref="search" class="sa-work-search-mount"></div>
+                        <button class="sa-work-btn sa-work-icon" :title="tl('shader_architect.ui.advanced')" :aria-label="tl('shader_architect.ui.advanced')" :aria-pressed="advanced" @click="advanced=!advanced"><i class="material-icons">tune</i></button>
+                    </div>
+                    <div class="sa-appearance-scroll form lf-controls">
+                        <p v-if="!groups.length" class="sa-uniform-empty">{{tr('appearance_empty')}}</p>
+                        <section v-for="group in groups" :key="group.id" class="lf-disclosure-card" role="group" :aria-label="group.label" :data-appearance-group="group.id">
+                            <div class="form_row_group lf-disclosure-card-heading" :class="{'lf-effect-heading':!!group.master}">
+                                <appearance-folder :label="group.label" :icon="group.definition.icon" :value="expanded(group)" :locked="locked(group)" @input="toggle(group,$event)"></appearance-folder>
+                                <div v-if="group.master" class="dialog_bar sa-appearance-master">
+                                    <appearance-switch :label="group.master.label" :value="!!group.master.def.value" :disabled="state.readOnly" @input="set(group.master,$event)"></appearance-switch>
+                                </div>
+                            </div>
+                            <template v-if="expanded(group)">
+                                <div v-for="section in group.subsections" :key="section.id" class="lf-disclosure-branch" :class="{'lf-subsection-guide lf-component-subsection':group.subsections.length>1}">
+                                    <appearance-subsection v-if="group.subsections.length>1" :label="tl(section.label)" :icon="section.icon"></appearance-subsection>
+                                    <div class="dialog_bar sa-appearance-rows">
+                                <div v-for="row in section.rows" :key="state.selected+':'+row.name+':'+row.def.type" class="sa-appearance-row" :data-appearance-uniform="row.name">
+                                    <workspace-enum v-if="row.enumOptions" :label="row.label" :value="row.def.value"
+                                        :options="row.enumOptions" :baseline="row.baseline" :description="row.def.description||row.name"
+                                        :locked="state.readOnly" @commit="set(row,$event)"></workspace-enum>
+                                    <appearance-switch v-else-if="row.def.type==='bool'" :label="row.label" :value="!!row.def.value" :disabled="state.readOnly" @input="set(row,$event)"></appearance-switch>
+                                    <template v-else>
+                                        <label class="sa-appearance-label" :title="row.def.description||row.name">{{row.label}}</label>
+                                        <appearance-color v-if="isColorUniformDefinition(row.def)" :key="state.readOnly" :label="row.label" :value="color(row)" :locked="state.readOnly" @commit="setColor(row,$event)"></appearance-color>
+                                        <uniform-texture v-else-if="row.def.type==='sampler2D'" :label="row.label" :value="row.def.texture_uuid||row.def.textureUuid||''"
+                                            :empty-label="row.name==='map'?'shader_architect.material_panel.map_inherit':'shader_architect.material_panel.map_empty'" :locked="state.readOnly" @commit="setTexture(row,$event)"></uniform-texture>
+                                        <uniform-vector v-else-if="numeric(row)||axes(row).length" :label="row.label" :value="values(row)" :ranges="ranges(row)"
+                                            :axis-labels="!!axes(row).length" :integer="row.def.type==='int'" :locked="state.readOnly" @commit="setVector(row,$event)"></uniform-vector>
+                                        <button v-else class="sa-work-btn" @click="$emit('details',row.name)">{{tr('uniforms')}} <i class="material-icons">chevron_right</i></button>
+                                    </template>
+                                </div>
+                                    </div>
+                                </div>
+                            </template>
+                        </section>
+                    </div>
+                </div>`
+        };
+        const workspaceUniforms={
+            data:()=>({state,query:'',key:'',runtime:false,details:false,labelsOpen:false,arrayPage:0,adding:false,newName:'',newType:'float',error:''}),
+            components:{'uniform-vector':workspaceVectorControl,'uniform-texture':workspaceTextureControl,'uniform-switch':workspaceAppearanceSwitch,'workspace-enum':workspaceEnumControl,'appearance-folder':workspaceAppearanceFolder},
+            mounted(){
+                this._search=mountWorkspaceSearch(this.$refs.search,'uniform_search',{
+                    value:'',placeholder:tr('uniform_search'),update:value=>{this.query=value;},
+                    onSubmit:()=>{if(this.rows.length)this.select(this.rows[0]);}
+                });
+                this.mountColor();
+                document.addEventListener('pointerdown',this.dismissAddOutside,true);
+                document.addEventListener('focusin',this.dismissAddOutside,true);
+                document.addEventListener('keydown',this.handleAddKey,true);
+                this._addModeChange=Blockbench.on('select_mode',()=>{if(!active())this.cancelAdd();});
+            },
+            beforeDestroy(){
+                document.removeEventListener('pointerdown',this.dismissAddOutside,true);
+                document.removeEventListener('focusin',this.dismissAddOutside,true);
+                document.removeEventListener('keydown',this.handleAddKey,true);
+                this._addModeChange?.delete();
+                if(this._menu&&Menu.open===this._menu)this._menu.hide();
+                this._search?.delete?.();
+                this.disposeColor();
+            },
+            updated(){this.mountColor();},
+            watch:{
+                'state.selected'(){this.key='';this.cancelAdd();this.error='';},
+                rows(rows){if(!rows.includes(this.key))this.select(rows[0]||'');}
+            },
+            computed:{
+                draft(){return drafts.get(state.selected);},
+                uniforms(){void state.uniformRevision;return this.draft?.uniforms||{};},
+                rows(){
+                    const q=this.query.trim().toLowerCase();
+                    return Object.keys(this.uniforms).filter(name=>(this.runtime||!uniformRuntime(name))&&
+                        (!q||name.toLowerCase().includes(q)||this.uniforms[name].type.toLowerCase().includes(q))).sort((a,b)=>a.localeCompare(b));
+                },
+                uniform(){return this.uniforms[this.key||this.rows[0]];},
+                name(){return this.key||this.rows[0]||'';},
+                locked(){return state.readOnly||uniformRuntime(this.name);},
+                axes(){return uniformAxes(this.uniform?.type||'');},
+                numeric(){return ['float','int'].includes(this.uniform?.type);},
+                rangeAxes(){return this.color?[]:this.numeric?[null]:this.axes;},
+                enumOptions(){return this.uniform&&getUniformEnumOptions(this.name,this.uniform);},
+                typeOptions(){return Object.fromEntries(uniformTypes.map(type=>[type,{name:uniformTypeLabel(type),icon:null}]));},
+                enumBaseline(){return (this.draft?.base||this.draft?.material)?.uniforms[this.name]?.value;},
+                listValue(){return this.uniform?.type.endsWith('v');},
+                values(){return this.listValue?this.uniform.value||[]:[];},
+                arrayPages(){return Math.max(1,Math.ceil(this.values.length/6));},
+                arrayEntries(){
+                    const first=Math.min(this.arrayPage,this.arrayPages-1)*6;
+                    return this.values.slice(first,first+6).map((value,index)=>({value,index:first+index}));
+                },
+                matrixSize(){return this.uniform?.type==='mat3'?3:4;},
+                scalarRanges(){
+                    const uniform=this.uniform;
+                    if(!this.numeric)return undefined;
+                    const axis={};
+                    for(const key of ['min','max','step','allow_lower','allow_higher']){
+                        const value=uniform[key];
+                        if(value!==undefined)axis[key]=value;
+                    }
+                    return {x:axis};
+                },
+                matrix(){return ['mat3','mat4'].includes(this.uniform?.type);},
+                color(){return isColorUniformDefinition(this.uniform);},
+                undoable(){void state.uniformRevision;return !!this.draft?.uniformHistory?.undo.length;},
+                redoable(){void state.uniformRevision;return !!this.draft?.uniformHistory?.redo.length;}
+            },
+            methods:{
+                tr,tl,uniformRuntime,
+                focusSearch(){this._search?.input?.focus();},
+                toggleAdd(){
+                    if(this.adding){this.cancelAdd(true);return;}
+                    if(state.readOnly)return;
+                    this.adding=true;this.error='';
+                    this.$nextTick(()=>this.$refs.addName?.focus({preventScroll:true}));
+                },
+                rememberAddMenu(menu){this._addMenu=menu;},
+                cancelAdd(restoreFocus=false){
+                    if(!this.adding)return;
+                    this.adding=false;this.newName='';this.newType='float';this.error='';
+                    if(this._addMenu&&Menu.open===this._addMenu)this._addMenu.hide();
+                    this._addMenu=null;
+                    if(restoreFocus)this.$refs.addToggle?.focus({preventScroll:true});
+                },
+                dismissAddOutside(event){
+                    if(!this.adding)return;
+                    const target=event.target;
+                    if(this.$refs.addForm?.contains(target)||this.$refs.addToggle?.contains(target)||
+                        (this._addMenu&&Menu.open===this._addMenu&&this._addMenu.node.contains(target)))return;
+                    this.cancelAdd();
+                },
+                handleAddKey(event){
+                    if(!this.adding||event.isComposing||this._addMenu&&Menu.open===this._addMenu)return;
+                    if(event.key==='Enter'&&event.target===this.$refs.addName&&!event.ctrlKey&&!event.metaKey){
+                        event.preventDefault();event.stopImmediatePropagation();this.add();
+                    } else if(event.key==='Escape'){
+                        event.preventDefault();event.stopImmediatePropagation();this.cancelAdd(true);
+                    }
+                },
+                select(key){if(key!==this.key){this.details=false;this.labelsOpen=false;this.arrayPage=0;}this.key=key;this.error='';},
+                typeLabel(def){return isColorUniformDefinition(def)?'color':uniformTypeLabel(def.type);},
+                uniformTypeLabel,
+                validName(name){
+                    return /^[A-Za-z_][A-Za-z_0-9]*$/.test(name)&&!/^gl_|__/.test(name)&&
+                        !Object.prototype.hasOwnProperty.call(Object.prototype,name)&&
+                        !Object.hasOwn(this.uniforms,name)&&!uniformRuntime(name);
+                },
+                nativeMenu(event){
+                    if(state.readOnly)return;
+                    const defs=MaterialManager.createNativeMaterialUniforms();
+                    const choices=Object.keys(defs).filter(key=>!Object.hasOwn(this.uniforms,key)).sort((a,b)=>a.localeCompare(b));
+                    this.openMenu(event,choices.map((key,index)=>({id:'native_'+index,name:key,icon:null,description:defs[key].type,click:()=>{
+                        this.runtime ||= uniformRuntime(key);
+                        this.insert(key,MaterialManager.cloneUniformDefinition(defs[key]));
+                    }})));
+                },
+                openMenu(event,items){
+                    const anchor=event.currentTarget;
+                    this._menu=LightManagerUI.menus.create(id+'_uniforms',items,{class:'sa-uniform-menu',onClose:()=>anchor.setAttribute('aria-expanded','false')});
+                    const long=items.length>8;
+                    if(long)Object.assign(this._menu.node.style,{maxHeight:'320px',overflowY:'auto'});
+                    this._menu.open(anchor);
+                    if(this.$refs.addForm?.contains(anchor))this._addMenu=this._menu;
+                    anchor.setAttribute('aria-expanded','true');
+                    if(long){
+                        LightManagerUI.searchMenu(this._menu,Object.fromEntries(items.map(item=>[item.id,item])),anchor,
+                            {placeholder:tr('uniform_search'),descriptions:true});
+                        this._menu.node.style.maxHeight=Math.min(320,parseFloat(this._menu.node.style.maxHeight)||320)+'px';
+                    }
+                },
+                changeType(type){
+                    if(type===(isColorUniformDefinition(this.uniform)?'color':this.uniform.type))return;
+                    this.update(def=>{
+                        const next=makeWorkspaceUniform(type);
+                        for(const field of ['type','value','is_color','hexValue','min','max','step','channels','texture_uuid','textureUuid','repeat','options','saLinkedTexture'])delete def[field];
+                        Object.assign(def,next,{expose:def.expose,advanced:def.advanced});
+                    });
+                },
+                setTexture(uuid){
+                    if(uuid===(this.uniform.texture_uuid||this.uniform.textureUuid||''))return;
+                    this.update(def=>{
+                        delete def.textureUuid;delete def.saLinkedTexture;
+                        if(uuid)def.texture_uuid=uuid;else delete def.texture_uuid;
+                    });
+                },
+                insert(name,def){
+                    if(state.readOnly||Object.hasOwn(this.uniforms,name))return;
+                    changeUniforms(this.draft,{...this.uniforms,[name]:def});
+                    this.cancelAdd();
+                    this.query='';this._search?.setValue('');this.select(name);
+                },
+                add(){
+                    const name=this.newName.trim();
+                    if(!this.validName(name)){this.error=tr('uniform_invalid_name');return;}
+                    this.insert(name,makeWorkspaceUniform(this.newType));
+                },
+                rename(event){
+                    const name=event.target.value.trim();
+                    if(this.locked||name===this.name)return;
+                    if(this.name==='map'||!this.validName(name)){
+                        event.target.value=this.name;this.error=tr('uniform_invalid_name');return;
+                    }
+                    const next={...this.uniforms,[name]:this.uniform};
+                    delete next[this.name];
+                    changeUniforms(this.draft,next);this.query='';this._search?.setValue('');this.select(name);
+                },
+                remove(){
+                    if(this.locked||this.name==='map')return;
+                    const next={...this.uniforms};delete next[this.name];changeUniforms(this.draft,next);this.select('');
+                },
+                update(fn){
+                    if(this.locked||!this.uniform)return;
+                    const next=MaterialManager.cloneUniformDefinition(this.uniform);
+                    fn(next);changeUniforms(this.draft,{...this.uniforms,[this.name]:next});this.error='';
+                },
+                set(field,value){if(this.uniform[field]!==value)this.update(def=>{def[field]=value;});},
+                number(event,axis=null,field='value',channel=null){
+                    const input=event.target, raw=input.value.trim();
+                    const metadata=field!=='value', range=channel ? this.uniform.channels?.[channel]||{} : this.uniform;
+                    const current=metadata?range[field]:axis?this.uniform.value?.[axis]:this.uniform.value;
+                    const value=raw==='' ? undefined : Number(metadata?raw.replace(',','.'):raw);
+                    const invalid=(!metadata&&value===undefined)||(value!==undefined&&!Number.isFinite(value))||
+                        (field==='step'&&value!==undefined&&value<=0)||
+                        (field==='min'&&range.max!==undefined&&value>range.max)||
+                        (field==='max'&&range.min!==undefined&&value<range.min);
+                    if(invalid){input.value=current??'';this.error=tr('uniform_invalid_value');return;}
+                    const next=!metadata&&this.uniform.type==='int'?Math.trunc(value):value;
+                    if(next===current)return;
+                    this.update(def=>{
+                        if(axis){def.value[axis]=next;return;}
+                        const target=channel ? ((def.channels={...def.channels})[channel]={...def.channels[channel]}) : def;
+                        if(next===undefined)delete target[field];else target[field]=next;
+                    });
+                },
+                disposeColor(){
+                    this._colorPicker?.disposePicker();
+                    this._colorPicker?.delete();
+                    this._colorPicker=null;
+                    this._colorHost=null;
+                },
+                mountColor(){
+                    const host=this.$refs.colorPicker;
+                    if(host!==this._colorHost){
+                        this.disposeColor();
+                        if(!host)return;
+                        const name=this.name, draft=this.draft;
+                        this._colorHost=host;
+                        const picker=this._colorPicker=new window.AdvancedColorPicker(id+'_uniform_color_'+guid(),{
+                            name,private:true,alpha:false,value:this.colorHex(),onChange:color=>{
+                                if(draft===this.draft&&name===this.name&&color.toHexString()!==this.colorHex()){
+                                    this.update(def=>syncColorUniformValue(def,color.toHexString()));
+                                }
+                            }
+                        });
+                        picker.node.classList.add('light_manager_advanced_color_control');
+                        host.append(picker.node);
+                        const trigger=picker.node.querySelector('.sp-replacer');
+                        if(trigger){
+                            trigger.tabIndex=0;trigger.setAttribute('role','button');trigger.setAttribute('aria-label',name);
+                            trigger.addEventListener('keydown',e=>{
+                                if(e.key==='Enter'||e.key===' '){e.preventDefault();picker.jq.spectrum('show');}
+                            });
+                        }
+                    }
+                    if(this._colorPicker&&!this._colorPicker.popupStart&&this._colorPicker.get().toHexString()!==this.colorHex())this._colorPicker.set(this.colorHex());
+                },
+                colorValue(event){
+                    const raw=event.target.value.trim();
+                    if(!/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(raw)){
+                        this.error=tr('uniform_invalid_value');event.target.value=this.colorHex();return;
+                    }
+                    const hex=normalizeColorHex(raw);
+                    if(hex!==this.colorHex())this.update(def=>syncColorUniformValue(def,hex));
+                },
+                colorHex(){return MaterialManager.getUniformColorHex(this.uniform);},
+                rangeValue(axis,field){return axis?this.uniform.channels?.[axis]?.[field]:this.uniform[field];},
+                rangeKey(event,axis,field){
+                    if(event.key==='Escape'){
+                        event.stopPropagation();event.preventDefault();
+                        event.target.value=this.rangeValue(axis,field)??'';
+                        event.target.blur();
+                    } else if(event.key==='Enter'&&!event.isComposing&&!event.ctrlKey&&!event.metaKey){
+                        event.stopPropagation();event.preventDefault();event.target.blur();
+                    }
+                },
+                rangeFlag(field,value,axis){
+                    this.update(def=>{
+                        const target=axis ? ((def.channels={...def.channels})[axis]={...def.channels[axis]}) : def;
+                        target[field]=value;
+                    });
+                },
+                vectorValue(value,axes=this.axes){
+                    return axes.map((axis,index)=>Number(value?.[axis]??value?.[index])||0);
+                },
+                vectorCommit(values){
+                    if(values.every((value,index)=>value===this.vectorValue(this.uniform.value)[index]))return;
+                    this.update(def=>{def.value=new THREE['Vector'+values.length]().fromArray(values);});
+                },
+                matrixRow(row){
+                    const value=this.uniform.value, n=this.matrixSize;
+                    const array=value?.elements||value||[];
+                    return Array.from({length:n},(_,column)=>Number(array[column*n+row])||0);
+                },
+                matrixCommit(row,values){
+                    const n=this.matrixSize;
+                    if(values.every((value,column)=>value===this.matrixRow(row)[column]))return;
+                    this.update(def=>{
+                        const matrix=n===3?new THREE.Matrix3():new THREE.Matrix4();
+                        if(def.value?.elements||Array.isArray(def.value))matrix.fromArray(def.value.elements||def.value);
+                        values.forEach((value,column)=>{matrix.elements[column*n+row]=value;});
+                        def.value=matrix;
+                    });
+                },
+                entryValue(value){
+                    const type=this.uniform.type;
+                    return type==='vec2v'?this.vectorValue(value,['x','y']):type==='vec3v'?this.vectorValue(value,['x','y','z']):[Number(value)||0];
+                },
+                entryCommit(index,values){
+                    if(!Object.hasOwn(this.values,index)||values.every((value,i)=>value===this.entryValue(this.values[index])[i]))return;
+                    this.update(def=>{
+                        def.value[index]=values.length>1?new THREE['Vector'+values.length]().fromArray(values):values[0];
+                    });
+                },
+                addEntry(){
+                    if(this.locked||this.values.length>=4096)return;
+                    const index=this.values.length;
+                    this.update(def=>{
+                        const type=def.type;
+                        def.value.push(type==='vec2v'?new THREE.Vector2():type==='vec3v'?new THREE.Vector3():0);
+                    });
+                    this.arrayPage=Math.floor(index/6);
+                },
+                removeEntry(index){
+                    if(this.locked||!Object.hasOwn(this.values,index))return;
+                    this.update(def=>{def.value.splice(index,1);});
+                    this.arrayPage=Math.min(this.arrayPage,this.arrayPages-1);
+                },
+                page(delta){this.arrayPage=Math.max(0,Math.min(this.arrayPages-1,this.arrayPage+delta));},
+                pairsText(field){return Object.entries(this.uniform[field]||{}).map(([key,label])=>key+' = '+label).join('\n');},
+                setPairs(event,field){
+                    const input=event.target;
+                    if(input.value===this.pairsText(field))return;
+                    const pairs=Object.create(null);
+                    for(const line of input.value.split(/\n/).filter(line=>line.trim())){
+                        const split=line.indexOf('='), key=line.slice(0,split).trim(), label=line.slice(split+1).trim();
+                        if(split<1||!label||Object.hasOwn(pairs,key)||!(field==='options'?/^-?\d+$/.test(key):/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(key))){
+                            input.value=this.pairsText(field);this.error=tr('uniform_invalid_value');return;
+                        }
+                        pairs[key]=label;
+                    }
+                    this.set(field,{...pairs});
+                },
+                history(redo=false){
+                    const history=this.draft?.uniformHistory;
+                    if(state.readOnly||!history)return;
+                    const source=redo?history.redo:history.undo, other=redo?history.undo:history.redo;
+                    if(!source.length)return;
+                    other.push(materialEditState(this.draft));applyMaterialEdit(this.draft,source.pop());this.error='';
+                },
+                declaration(){
+                    const safe=this.name.replace(/[.*+?^$()|[\]\\]/g,'\\$&');
+                    const rx=new RegExp('\\buniform\\s+(?:(?:lowp|mediump|highp)\\s+)?\\w+\\s+'+safe+'\\b');
+                    for(const stage of [state.stage,state.stage==='fragment'?'vertex':'fragment']){
+                        const source=state[stage].replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g,comment=>comment.replace(/[^\n]/g,' '));
+                        const found=rx.exec(source);
+                        if(found){this.$emit('declaration',stage,source.slice(0,found.index).split('\n').length);return;}
+                    }
+                    this.error=tr('uniform_no_declaration');
+                }
+            },
+            template:`
+                <div class="sa-work-uniforms">
+                    <div class="sa-uniform-toolbar">
+                        <div ref="search" class="sa-work-search-mount"></div>
+                        <button class="sa-work-btn sa-work-icon" :aria-pressed="runtime" :title="tr('uniform_runtime')" :aria-label="tr('uniform_runtime')" @click="runtime=!runtime"><i class="material-icons">memory</i></button>
+                        <template v-if="!state.readOnly">
+                            <button class="sa-work-btn sa-work-icon" :title="tr('uniform_native')" :aria-label="tr('uniform_native')" aria-haspopup="menu" aria-expanded="false" @click="nativeMenu"><i class="material-icons">extension</i></button>
+                            <button ref="addToggle" class="sa-work-btn sa-work-icon" :title="tr('uniform_add')" :aria-label="tr('uniform_add')" :aria-expanded="adding" @click="toggleAdd"><i class="material-icons">add</i></button>
+                        </template>
+                    </div>
+                    <form v-if="adding" ref="addForm" class="sa-uniform-add" @submit.prevent="add">
+                        <input ref="addName" v-model="newName" :placeholder="tr('uniform_name')" :aria-label="tr('uniform_name')">
+                        <workspace-enum class="sa-uniform-type" :value="newType" :options="typeOptions" :string-values="true"
+                            description="GLSL" @commit="newType=$event" @menu-open="rememberAddMenu"></workspace-enum>
+                        <button type="submit" class="sa-work-btn sa-work-primary">{{tl('shader_architect.ui.add')}}</button>
+                    </form>
+                    <p v-if="error" class="sa-uniform-error" role="status">{{error}}</p>
+                    <div class="sa-uniform-split">
+                        <nav class="sa-uniform-list" :aria-label="tr('uniforms')">
+                            <div v-if="!rows.length" class="sa-uniform-empty">{{tr('uniform_empty')}}</div>
+                            <button v-for="item in rows" :key="item" type="button" :data-uniform="item" :aria-pressed="name===item" :title="item" @click="select(item)">
+                                <code>{{item}}</code><span>{{typeLabel(uniforms[item])}}</span>
+                            </button>
+                        </nav>
+                        <div v-if="uniform" :key="name" class="sa-uniform-detail">
+                            <div class="sa-uniform-heading">
+                                <input class="sa-uniform-name" :value="name" :aria-label="tr('uniform_name')" :readonly="locked||name==='map'" @change="rename">
+                                <workspace-enum v-if="!locked&&name!=='map'" class="sa-uniform-type" :value="color?'color':uniform.type" :options="typeOptions"
+                                    :string-values="true" :description="name+' · GLSL'" @commit="changeType"></workspace-enum>
+                                <span v-else class="sa-work-state">{{typeLabel(uniform)}}</span>
+                                <button class="sa-work-btn sa-work-icon" :title="tr('uniform_declaration')" :aria-label="tr('uniform_declaration')" @click="declaration"><i class="material-icons">code</i></button>
+                            </div>
+                            <p v-if="uniformRuntime(name)" class="sa-work-state">{{tr('uniform_runtime')}}</p>
+                            <div class="sa-uniform-value">
+                                <workspace-enum v-if="enumOptions" :value="uniform.value" :baseline="enumBaseline" :options="enumOptions"
+                                    :description="uniform.description||name" :locked="locked" @commit="set('value',$event)"></workspace-enum>
+                                <uniform-vector v-else-if="numeric" class="sa-uniform-number" :label="tr('uniform_value')" :value="[Number(uniform.value)||0]" :integer="uniform.type==='int'"
+                                    :ranges="scalarRanges" :locked="locked" @commit="set('value',$event[0])"></uniform-vector>
+                                <uniform-switch v-else-if="uniform.type==='bool'" :label="tr('uniform_value')" :value="!!uniform.value" :disabled="locked" @input="set('value',$event)"></uniform-switch>
+                                <uniform-texture v-else-if="uniform.type==='sampler2D'" :value="uniform.texture_uuid||uniform.textureUuid||''" :locked="locked"
+                                    :label="tl('light_manager.ui.texture_choose')" :empty-label="name==='map'?'shader_architect.material_panel.map_inherit':'shader_architect.material_panel.map_empty'"
+                                    @commit="setTexture"></uniform-texture>
+                                <div v-else-if="color" class="sa-uniform-color"><div v-if="!locked" ref="colorPicker"></div><span v-else :style="{background:colorHex()}" aria-hidden="true"></span>
+                                    <input :value="colorHex()" :readonly="locked" :aria-label="name" @change="colorValue">
+                                    <uniform-vector v-if="uniform.type==='vec4'" class="sa-uniform-alpha" label="A" :value="[uniform.value.w]" :locked="locked" @commit="update(def=>{def.value.w=$event[0];})"></uniform-vector>
+                                </div>
+                                <uniform-vector v-else-if="axes.length" :label="name" :value="vectorValue(uniform.value)" :axis-labels="true" :locked="locked" :ranges="uniform.channels" @commit="vectorCommit"></uniform-vector>
+                                <div v-else-if="matrix" class="sa-uniform-structured">
+                                    <strong>{{tr('uniform_matrix')}} {{matrixSize}} × {{matrixSize}}</strong>
+                                    <div v-for="row in matrixSize" :key="row" class="sa-uniform-index-row">
+                                        <span class="sa-uniform-index">{{row}}</span>
+                                        <uniform-vector :label="tr('uniform_matrix')+' '+row" :value="matrixRow(row-1)" :locked="locked" @commit="matrixCommit(row-1,$event)"></uniform-vector>
+                                    </div>
+                                </div>
+                                <div v-else-if="listValue" class="sa-uniform-structured">
+                                    <div class="sa-uniform-array-head">
+                                        <strong>{{tr('uniform_array')}} · {{values.length}}</strong>
+                                        <span class="sa-work-spacer"></span>
+                                        <template v-if="arrayPages>1">
+                                            <button class="sa-work-btn sa-work-icon" :disabled="arrayPage===0" :title="tr('uniform_page_prev')" :aria-label="tr('uniform_page_prev')" @click="page(-1)"><i class="material-icons">chevron_left</i></button>
+                                            <span class="sa-work-state">{{Math.min(arrayPage+1,arrayPages)}} / {{arrayPages}}</span>
+                                            <button class="sa-work-btn sa-work-icon" :disabled="arrayPage>=arrayPages-1" :title="tr('uniform_page_next')" :aria-label="tr('uniform_page_next')" @click="page(1)"><i class="material-icons">chevron_right</i></button>
+                                        </template>
+                                        <button v-if="!locked" class="sa-work-btn sa-work-icon" :title="tr('uniform_array_add')" :aria-label="tr('uniform_array_add')" @click="addEntry"><i class="material-icons">add</i></button>
+                                    </div>
+                                    <div v-if="!values.length" class="sa-work-state">{{tr('uniform_array_empty')}}</div>
+                                    <div v-for="entry in arrayEntries" :key="entry.index" class="sa-uniform-index-row">
+                                        <span class="sa-uniform-index">{{entry.index+1}}</span>
+                                        <uniform-vector :label="name+' '+(entry.index+1)" :value="entryValue(entry.value)" :integer="uniform.type==='intv'"
+                                            :axis-labels="uniform.type==='vec2v'||uniform.type==='vec3v'" :locked="locked" @commit="entryCommit(entry.index,$event)"></uniform-vector>
+                                        <button v-if="!locked" class="sa-work-btn sa-work-icon" :title="tr('uniform_array_remove')" :aria-label="tr('uniform_array_remove')+' '+(entry.index+1)" @click="removeEntry(entry.index)"><i class="material-icons">close</i></button>
+                                    </div>
+                                </div>
+                                <code v-else>{{String(uniform.value)}}</code>
+                            </div>
+                            <div class="form lf-controls sa-uniform-settings-frame">
+                                <section class="lf-disclosure-card sa-uniform-settings-card" role="group" :aria-label="tr('uniform_settings')">
+                                    <div class="form_row_group lf-disclosure-card-heading">
+                                        <appearance-folder :label="tr('uniform_settings')" icon="tune" :value="details" @input="details=$event"></appearance-folder>
+                                    </div>
+                                    <div v-if="details" class="dialog_bar sa-uniform-settings">
+                                <uniform-switch :label="tr('uniform_expose')" :value="!!uniform.expose" :disabled="locked" @input="set('expose',$event)"></uniform-switch>
+                                <uniform-switch :label="tl('shader_architect.ui.advanced')" :value="!!uniform.advanced" :disabled="locked" @input="set('advanced',$event)"></uniform-switch>
+                                <uniform-switch v-if="uniform.type==='sampler2D'" :label="tl('shader_architect.ui.repeat_tiling')" :value="!!uniform.repeat" :disabled="locked" @input="set('repeat',$event)"></uniform-switch>
+                                <div v-for="axis in rangeAxes" :key="axis||'scalar'" class="sa-uniform-range">
+                                    <strong class="sa-uniform-range-label">{{tr('uniform_range')}}<template v-if="axis"> · {{axis.toUpperCase()}}</template></strong>
+                                    <div class="sa-uniform-range-fields" role="group" :aria-label="tr('uniform_range')+(axis?' '+axis.toUpperCase():'')">
+                                        <label v-for="field in ['min','max','step']" :key="field" class="sa-uniform-range-cell">
+                                            <span>{{field==='min'?'Min':field==='max'?'Max':tr('uniform_step')}}</span>
+                                            <input type="text" inputmode="decimal" spellcheck="false" placeholder="—" :value="rangeValue(axis,field)" :readonly="locked"
+                                                @change="number($event,null,field,axis)" @keydown="rangeKey($event,axis,field)">
+                                        </label>
+                                    </div>
+                                    <div class="sa-uniform-range-flags">
+                                        <uniform-switch v-for="field in ['allow_lower','allow_higher']" :key="field" :label="tl('shader_architect.ui.'+field)"
+                                            :value="!!rangeValue(axis,field)" :disabled="locked" @input="rangeFlag(field,$event,axis)"></uniform-switch>
+                                    </div>
+                                </div>
+                                <label class="sa-uniform-field">{{tr('uniform_description')}}<input :value="uniform.description||''" :readonly="locked" @change="set('description',$event.target.value)"></label>
+                                <div class="lf-subsection-guide lf-component-subsection sa-uniform-label-branch">
+                                    <appearance-folder :label="tr('uniform_translations')+(uniform.type==='int'?' / '+tr('uniform_options'):'')" icon="translate"
+                                        :value="labelsOpen" @input="labelsOpen=$event"></appearance-folder>
+                                    <div v-if="labelsOpen" class="sa-uniform-labels">
+                                        <label v-if="uniform.type==='int'" class="sa-uniform-field">{{tr('uniform_options')}}<textarea :placeholder="tr('uniform_options_help')" :value="pairsText('options')" :readonly="locked" @change="setPairs($event,'options')"></textarea></label>
+                                        <label class="sa-uniform-field">{{tr('uniform_translations')}}<textarea placeholder="en = …" :value="pairsText('translations')" :readonly="locked" @change="setPairs($event,'translations')"></textarea></label>
+                                    </div>
+                                </div>
+                                <p v-if="!locked&&name!=='map'" class="sa-work-state">{{tr('uniform_source_help')}}</p>
+                                    </div>
+                                </section>
+                            </div>
+                        </div>
+                    </div>
+                    <div v-if="!state.readOnly" class="sa-uniform-footer">
+                        <button class="sa-work-btn sa-work-icon" :disabled="!undoable" :title="tr('uniform_undo')" :aria-label="tr('uniform_undo')" @click="history()"><i class="material-icons">undo</i></button>
+                        <button class="sa-work-btn sa-work-icon" :disabled="!redoable" :title="tr('uniform_redo')" :aria-label="tr('uniform_redo')" @click="history(true)"><i class="material-icons">redo</i></button>
+                        <span class="sa-work-spacer"></span>
+                        <button v-if="uniform&&!locked&&name!=='map'" class="sa-work-btn sa-work-icon" :title="tl('shader_architect.ui.remove_uniform')" :aria-label="tl('shader_architect.ui.remove_uniform')" @click="remove"><i class="material-icons">delete_outline</i></button>
+                    </div>
+                </div>`
+        };
+
+        const editor = new Panel(id+'_code',{name:tr('code'),icon:'code',condition:{modes:[id]},
+            default_position:{slot:'left_bar',height:360,float_size:[920,540]},growable:true,resizable:true,expand_button:true,
+            component:{...shared,data:()=>({state,materialSettingsOpen:false,uniformsOpen:false,appearanceOpen:false,findOpen:false,findText:'',findAt:-1,findStatus:'',matchCount:0,replaceOpen:false,replaceText:'',matchCase:false,wholeWord:false,problemsOpen:false,issueHint:null}),
+                directives:{'material-icon':{
+                    bind(node,binding){node.append(Blockbench.getIconNode(binding.value || 'code'));},
+                    update(node,binding){if(binding.value!==binding.oldValue)node.replaceChildren(Blockbench.getIconNode(binding.value || 'code'));}
+                }},
+                components:{'vue-prism-editor':window.VuePrismEditor || VuePrismEditor,'workspace-uniforms':workspaceUniforms,
+                    'workspace-appearance':workspaceAppearance,'material-switch':workspaceAppearanceSwitch},
+                mounted() {
+                    const tabs = new FormElement.types.tab_select(id+'_source_tabs', LightManagerUI.formDesign.tabs({
+                        presentation:'flat',dock:false,expand:false,label:tr('code'),value:state.stage,
+                        options:{appearance:{name:tr('appearance')},vertex:{name:'vertex.glsl'},fragment:{name:'fragment.glsl'},uniforms:{name:tr('uniforms')}}
+                    }),{updateValues:()=>{
+                        const view=tabs.getValue();
+                        if(view==='uniforms'||view==='appearance')this.showControls(view);
+                        else if(this.uniformsOpen||this.appearanceOpen||view!==state.stage)this.switchStage(view);
+                    }});
+                    tabs.build(this.$refs.tabs);tabs.setup();this._sourceTabs=tabs;
+                    // Keep the filename and accessible tab name; omit only the repeated suffix in a narrow dock.
+                    for(const stage of ['vertex','fragment']) {
+                        const label=this.$refs.tabs.querySelector('[data-key="'+stage+'"] .horizontal_select_label');
+                        if (!label) continue;
+                        const ext=document.createElement('span');
+                        ext.className='sa-file-extension';ext.textContent='.glsl';
+                        label.replaceChildren(stage,ext);
+                    }
+                },
+                watch:{code(){if(this.findOpen&&!this._replacing)this.$nextTick(()=>this.findMatch(1,true));},
+                    'state.issues'(){this.refreshIssueMarkers();},'state.stage'(stage){this._sourceTabs?.setValue(stage);this.findAt=-1;this.findStatus='';window.CSS?.highlights?.delete('sa-work-match');this.refreshIssueMarkers();},
+                    'state.selected'(){this.closeMaterialSettings();this.problemsOpen=false;this.findAt=-1;this.findStatus='';window.CSS?.highlights?.delete('sa-work-match');},
+                    'state.readOnly'(locked){if(locked)this.closeMaterialSettings();}},
+                beforeDestroy(){this.closeMaterialSettings();if(this._codeMenu&&Menu.open===this._codeMenu)this._codeMenu.hide();this.clearFindClearance();this.clearIssueMarkers();if (this._iconMenu && Menu.open===this._iconMenu)this._iconMenu.hide();if (this._materialMenu && Menu.open===this._materialMenu) this._materialMenu.hide();this._sourceTabs?.delete?.();this._codeSearch?.delete?.();window.CSS?.highlights?.delete('sa-work-match');},
+                computed:{code:{get(){return this.state[this.state.stage];},set(value){edit(this.state.stage,value);}},
+                    errorCount(){return state.issues.filter(i=>i.severity!=='warning').length;},warningCount(){return state.issues.filter(i=>i.severity==='warning').length;},
+                    activeMaterial(){return this.state.materials.find(item=>item.id===this.state.selected);},
+                    displayName(){return this.activeMaterial?.name||this.state.name;},
+                },
+                methods:{...shared.methods,
+                    highlight(code) { return typeof Prism !== 'undefined' && Prism.languages.glsl
+                        ? Prism.highlight(code,Prism.languages.glsl,'glsl') : code.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'})[c]); },
+                    rememberCodeView(draft) {
+                        if(!draft||this.uniformsOpen||this.appearanceOpen)return;
+                        const text=codeEditor(this.$el),scroller=this.$el.querySelector('.prism-editor-wrapper');
+                        const range=text&&codeRange(text);
+                        draft.views[state.stage]=[...(range||draft.views[state.stage]?.slice(0,2)||[0,0]),scroller?.scrollTop||0,scroller?.scrollLeft||0];
+                    },
+                    showControls(view,key) {
+                        this.clearFindClearance();
+                        if(this.findOpen)this.closeFind();
+                        this.rememberCodeView(drafts.get(state.selected));
+                        this.hideIssueHint();
+                        this.uniformsOpen=view==='uniforms';
+                        this.appearanceOpen=view==='appearance';
+                        this._sourceTabs?.setValue(view);
+                        if(key)this.$nextTick(()=>{const editor=this.$refs.uniformEditor;if(editor){editor.runtime ||= uniformRuntime(key);editor.select(key);}});
+                    },
+                    switchStage(stage,line = null) {
+                        const draft=drafts.get(state.selected);
+                        this.rememberCodeView(draft);
+                        this.uniformsOpen=false;this.appearanceOpen=false;
+                        this._sourceTabs?.setValue(stage);
+                        state.stage = stage;
+                        this.$nextTick(() => {
+                            const target = codeEditor(this.$el);
+                            target?.focus({preventScroll:true});
+                            const view = draft?.views[stage] || [0,0,0];
+                            if (line) {
+                                const start = state[stage].split('\n').slice(0,line-1).reduce((sum,s)=>sum+s.length+1,0);
+                                if (target) selectCodeRange(target,start,start);
+                            } else if (target) selectCodeRange(target,view[0],view[1]);
+                            const wrap = this.$el.querySelector('.prism-editor-wrapper');
+                            if (wrap) {
+                                const row = parseFloat(getComputedStyle(this.$el.querySelector('.prism-editor__code') || wrap).lineHeight) || 24;
+                                wrap.scrollTop = line ? Math.max(0,(line-3)*row) : view[2];
+                                wrap.scrollLeft = line ? 0 : view[3] || 0;
+                            }
+                        });
+                    },
+                    iconLabel(){return state.readOnly?tr('choose_copy_icon'):tl('shader_architect.material_panel.change_icon');},
+                    clearIssueMarkers() {
+                        this.hideIssueHint();this._issueHoverRows=[];
+                        for(const name of ['sa-work-glsl-error','sa-work-glsl-warning'])window.CSS?.highlights?.delete(name);
+                        this.$el?.querySelectorAll('[data-sa-problem]').forEach(node=>node.removeAttribute('data-sa-problem'));
+                    },
+                    refreshIssueMarkers() {
+                        this.$nextTick(()=>{
+                            this.clearIssueMarkers();
+                            if(!active())return;
+                            const source=state[state.stage], code=this.$el.querySelector('.prism-editor__code');
+                            if(!code)return;
+                            const lines=source.split('\n'),starts=[];
+                            let offset=0;
+                            for(const text of lines){starts.push(offset);offset+=text.length+1;}
+                            const gutters=this.$el.querySelectorAll('.prism-editor__line-number'), grouped={error:[],warning:[]};
+                            for(const issue of state.issues){
+                                if(issue.stage!==state.stage||!Number.isInteger(issue.line)||!lines[issue.line-1]?.trim())continue;
+                                const index=issue.line-1,text=lines[index],severity=issue.severity==='warning'?'warning':'error';
+                                const gutter=gutters[index];
+                                if(gutter&&(severity==='error'||!gutter.dataset.saProblem))gutter.dataset.saProblem=severity;
+                                const range=selectCodeRange(code,starts[index]+text.search(/\S/),starts[index]+text.trimEnd().length,'measure');
+                                if(range){grouped[severity].push(range);this._issueHoverRows.push({line:issue.line,range,gutter});}
+                            }
+                            if(window.Highlight&&window.CSS?.highlights){
+                                for(const [severity,ranges] of Object.entries(grouped)){
+                                    if(ranges.length){const mark=new Highlight(...ranges);mark.priority=severity==='error'?2:1;CSS.highlights.set('sa-work-glsl-'+severity,mark);}
+                                }
+                            }
+                        });
+                    },
+                    hideIssueHint() {
+                        clearTimeout(this._issueHintTimer);this._issueHintTimer=null;this._issueHintLine=null;
+                        this.issueHint=null;
+                    },
+                    hoverIssue(event) {
+                        if(event.target.closest('.sa-work-find')||!this._issueHoverRows?.length){this.hideIssueHint();return;}
+                        const {clientX:x,clientY:y}=event;
+                        const gutter=event.target.closest('[data-sa-problem]');
+                        const hit=this._issueHoverRows.find(row=>{
+                            if(gutter) return row.gutter===gutter;
+                            const rect=row.range.getBoundingClientRect();
+                            return y>=rect.top-2&&y<=rect.bottom+2&&x>=rect.left-2&&x<=rect.right+2;
+                        });
+                        if(!hit){this.hideIssueHint();return;}
+                        if(hit.line===this._issueHintLine)return;
+                        this.hideIssueHint();this._issueHintLine=hit.line;
+                        this._issueHintTimer=setTimeout(()=>{
+                            if(!active()||Menu.open)return;
+                            const pane=this.$el.querySelector('.sa-work-editor'), box=pane.getBoundingClientRect();
+                            const line=hit.range.getBoundingClientRect();
+                            this.issueHint={issues:state.issues.filter(issue=>issue.stage===state.stage&&issue.line===hit.line).slice(0,3),
+                                left:Math.max(6,Math.min(x-box.left+8,box.width-Math.min(344,box.width-12)-6)),
+                                top:Math.max(4,line.bottom-box.top+5)};
+                            this.$nextTick(()=>{
+                                const tooltip=this.$refs.issueHint;
+                                if(!tooltip||!this.issueHint)return;
+                                if(tooltip.getBoundingClientRect().bottom>box.bottom-4)
+                                    this.issueHint.top=Math.max(4,line.top-box.top-tooltip.offsetHeight-5);
+                            });
+                        },260);
+                    },
+                    formatSource() {
+                        if(state.readOnly||this.uniformsOpen||this.appearanceOpen)return;
+                        const before=state[state.stage], formatted=formatGLSL(before);
+                        if(before===formatted)return;
+                        // Refuse changes to GLSL tokens or preprocessor content.
+                        // The legacy formatter is whitespace-only, not a full parser.
+                        const tokens=source=>(source.match(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*|"(?:\\.|[^"\\])*"|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?[uUfF]?|[A-Za-z_]\w*|(?:<<|>>)=?|\+\+|--|&&|\|\||\^\^|[+*/%<>=!&|^-]=|[^\s]/g)||[]).join('\u0001');
+                        const directives=source=>(source.match(/^[\t ]*#[^\r\n]*/gm)||[]).map(line=>line.trim()).join('\n');
+                        if(/\\\s*\r?\n/.test(before)||tokens(before)!==tokens(formatted)||directives(before)!==directives(formatted)){
+                            Blockbench.showQuickMessage(tr('format_skipped'));return;
+                        }
+                        const input=codeEditor(this.$el);
+                        const previous=(input&&codeRange(input))||[0,0], [start,end]=previous.map(offset=>Math.min(offset,formatted.length));
+                        if(this.writeCodeEdit(formatted,{start,end},{start:previous[0],end:previous[1]})){
+                            this.$nextTick(()=>{const target=codeEditor(this.$el);target?.focus({preventScroll:true});if(target)selectCodeRange(target,start,end);});
+                        }
+                    },
+                    writeCodeEdit(content, selection, previous) {
+                        const before=state[state.stage], prism=this.$refs.prism;
+                        if(state.readOnly||before===content)return false;
+                        if(prism?.recordChange&&prism?.updateContent){
+                            const prior=prism.undoStack?.at?.(-1)?.plain;
+                            if(prior!==before||prism.undoOffset){
+                                prism.undoTimestamp=0;
+                                prism.recordChange(before,previous);
+                            }
+                            prism.undoTimestamp=0;
+                            prism.recordChange(content,selection);
+                            prism.selection=selection;prism.updateContent(content);
+                        } else edit(state.stage,content);
+                        return true;
+                    },
+                    openCodeMenu(event) {
+                        if(!event.target.closest('.prism-editor-wrapper'))return;
+                        this.hideIssueHint();
+                        const target=this.$el.querySelector('.prism-editor__code, .prism-editor__textarea');
+                        if(!target)return;
+                        event.preventDefault();event.stopPropagation();
+                        const material=state.selected,stage=state.stage,source=state[stage],prism=this.$refs.prism;
+                        const selected=codeRange(target), caret=prism?.selection;
+                        const [start,end]=selected || [caret?.start||0,caret?.end||0];
+                        const text=source.slice(start,end), current=()=>active()&&state.selected===material&&state.stage===stage&&state[stage]===source;
+                        const focus=()=>codeEditor(this.$el)?.focus({preventScroll:true});
+                        const write=async(value,cut)=>{
+                            try{await navigator.clipboard.writeText(value);}
+                            catch{Blockbench.showQuickMessage(tr('clipboard_unavailable'));return;}
+                            if(cut&&current()){
+                                this.writeCodeEdit(source.slice(0,start)+source.slice(end),{start,end:start},{start,end});
+                                this.$nextTick(focus);
+                            }
+                        };
+                        const replace=async()=>{
+                            let value;
+                            try{value=await navigator.clipboard.readText();}
+                            catch{Blockbench.showQuickMessage(tr('clipboard_unavailable'));return;}
+                            if(!current()||!value)return;
+                            const pasted=value.replace(/\r\n?/g,'\n'), next=start+pasted.length;
+                            this.writeCodeEdit(source.slice(0,start)+pasted+source.slice(end),{start:next,end:next},{start,end});
+                            this.$nextTick(focus);
+                        };
+                        const row=(key,icon,click,condition=true)=>({id:'sa_work_code_'+key,name:tr(key),icon,click,condition});
+                        const items=[];
+                        if (!state.readOnly) {
+                            items.push(row('undo','undo',()=>{prism?.undo();this.$nextTick(focus);},(prism?.undoStack?.length||0)>1+(prism?.undoOffset||0)),
+                                row('redo','redo',()=>{prism?.redo();this.$nextTick(focus);},(prism?.undoOffset||0)>0),
+                                row('cut','content_cut',()=>write(text,true),!!text));
+                        }
+                        items.push(row('copy_text','content_copy',()=>write(text,false),!!text));
+                        if(!state.readOnly)items.push(row('paste','content_paste',replace));
+                        items.push(row('select_all','select_all',()=>{
+                            focus();selectCodeRange(target,0,source.length);
+                        }),row('find_selection','search',()=>{
+                            this.findText=text;
+                            this._codeSearch?.setValue(text);
+                            this.openFind();
+                        },!state.readOnly&&!!text&&!/[\r\n]/.test(text)));
+                        const menu=new Menu(id+'_code_context',items,{class:'sa-work-material-menu'});
+                        this._codeMenu=menu;menu.open(event);
+                    },
+                    jumpToIssue(issue) {
+                        if(!issue.stage||!issue.line)return;
+                        this.problemsOpen=false;
+                        if(this.findOpen)this.closeFind();
+                        this.switchStage(issue.stage,issue.line);
+                    },
+                    issueSource(issue) {
+                        return issue.stage ? issue.stage+'.glsl'+(issue.line?':'+issue.line:'') : tr('compiler');
+                    },
+                    showIcons(e) {
+                        const anchor=e.currentTarget, key=state.selected, editors=new Map();
+                        const current=MaterialManager.normalizeMaterialInstanceIcon(state.icon);
+                        const items=LightManagerUI.GridMenu.iconItems(editors,{
+                            id:'sa_work_icon', value:current,
+                            options:MATERIAL_OVERRIDE_ICON_PRESETS.map(option=>({...option,label:tl(option.label)})),
+                            label:state.readOnly ? tr('choose_copy_icon') : tl('shader_architect.material_panel.icon_preset.custom'),
+                            apply:icon=>{
+                                if (key!==state.selected) return;
+                                const next=MaterialManager.normalizeMaterialInstanceIcon(icon,current);
+                                if (next===current) return;
+                                if(state.readOnly)copyMaterial(false,next);else edit('icon',next);
+                            }
+                        });
+                        const menu=new Menu(id+'_icons',items,{class:'sa-work-material-menu',onClose:()=>anchor.setAttribute('aria-expanded','false')});
+                        this._iconMenu=menu;menu.open(anchor);anchor.setAttribute('aria-expanded','true');
+                        LightManagerUI.GridMenu.decorate(menu,{
+                            itemSelector:'li[menu_item^="sa_work_icon_"]',columns:5,maxColumns:5,cellSize:32,padding:5,refined:true,iconEditors:editors,anchor
+                        });
+                    },
+                    toggleMaterialSettings(event) {
+                        if (this.materialSettingsOpen) {this.closeMaterialSettings(true);return;}
+                        const anchor=event.currentTarget, draft=drafts.get(state.selected);
+                        if(!active()||!draft||draft.readOnly||!anchor)return;
+                        const options=shaderOptionsMenu(draft,(key,value,click)=>{
+                            // Keep only setting edits open; Blockbench owns submenu and key navigation.
+                            click?.stopPropagation();
+                            if(!active()||drafts.get(state.selected)!==draft)return;
+                            changeRenderOption(draft,key,value);
+                            refreshChecks();
+                        });
+                        const listeners=new AbortController(), {signal}=listeners;
+                        let exitTimer=null, releasePalette;
+                        const cancelExit=()=>{clearTimeout(exitTimer);exitTimer=null;};
+                        const dismiss=()=>{if(Menu.open===menu)menu.hide();};
+                        const queueExit=()=>{if(exitTimer===null)exitTimer=setTimeout(dismiss,160);};
+                        const cleanup=()=>{
+                            cancelExit();listeners.abort();releasePalette?.();
+                            if(this._materialSettingsMenu===menu)this._materialSettingsMenu=null;
+                            if(dismissMaterialSettings===dismiss)dismissMaterialSettings=null;
+                            this.materialSettingsOpen=false;
+                            anchor.setAttribute('aria-expanded','false');
+                        };
+                        const menu=LightManagerUI.menus.create(id+'_shader_options_menu',options.children,{class:'sa-work-shader-options',onClose:cleanup});
+                        const entry=id=>menu.node.querySelector('li[menu_item="'+id+'"]');
+                        const refreshChecks=()=>{
+                            const o=draft.renderOptions;
+                            for(const [name,key] of [['sa_work_receive_shadows','enableShadows'],['sa_work_reflections','supportsScreenSpaceReflections']]){
+                                const row=entry(name);
+                                if(!row)continue;
+                                if(!row.classList.contains('sa-work-menu-toggle')){
+                                    row.classList.add('sa-work-menu-toggle','lf-switch');
+                                    row.setAttribute('role','menuitemcheckbox');
+                                    row.append(Interface.createElement('span',{class:'lf-switch-track','aria-hidden':'true'}));
+                                }
+                                row.classList.remove('marked');
+                                row.setAttribute('aria-checked',String(!!o[key]));
+                            }
+                            const raw=o.screenAccess;
+                            const selected=raw==null||String(raw).trim().toLowerCase()==='auto'?'auto':normalizeScreenAccessMode(raw);
+                            menu.node.querySelectorAll('li[menu_item^="sa_work_screen_"]').forEach(row=>{
+                                if(row.getAttribute('menu_item')!=='sa_work_screen_access')
+                                    row.classList.toggle('marked',row.getAttribute('menu_item')==='sa_work_screen_'+selected);
+                            });
+                        };
+                        releasePalette=LightManagerUI.menus.mountOppositePalette?.(menu,this.$el);
+                        menu.open(anchor);
+                        refreshChecks();
+                        this._materialSettingsMenu=menu;
+                        this.materialSettingsOpen=true;
+                        dismissMaterialSettings=dismiss;
+                        anchor.setAttribute('aria-expanded','true');
+                        menu.node.addEventListener('pointerenter',cancelExit,{signal});
+                        menu.node.addEventListener('pointerleave',e=>{if(e.pointerType==='mouse')queueExit();},{signal});
+                        menu.node.addEventListener('pointerover',cancelExit,{signal});
+                        document.addEventListener('pointerdown',e=>{
+                            if(!menu.node.contains(e.target)&&!anchor.contains(e.target))dismiss();
+                        },{signal,capture:true});
+                        document.addEventListener('focusin',e=>{
+                            if(!menu.node.contains(e.target)&&e.target!==anchor)dismiss();
+                        },{signal,capture:true});
+                        window.addEventListener('blur',dismiss,{signal});
+                    },
+                    closeMaterialSettings(restoreFocus=false) {
+                        const menu=this._materialSettingsMenu;
+                        if(menu&&Menu.open===menu)menu.hide();
+                        if(restoreFocus)this.$refs.materialSettingsTrigger?.focus({preventScroll:true});
+                    },
+                    showMaterials(e) {
+                        this.closeMaterialSettings();
+                        const anchor=e.currentTarget;
+                        const definition=(material)=>({id:'sa_work_pick_'+material.id,name:material.name,icon:material.icon,
+                            marked:material.id===state.selected,click:()=>selectMaterial(material.id)});
+                        const builtIn=state.materials.filter(m=>m.builtIn);
+                        const items=builtIn.map(definition), search=new Map();
+                        const appendGroup=(key,label,icon,materials)=>{
+                            if (!materials.length) return;
+                            if (!search.size && items.length) items.push('_');
+                            items.push({id:key,name:label,icon,children:materials.map(definition),
+                                marked:materials.some(material=>material.id===state.selected)});
+                            search.set(key,{height:244,placeholder:tr('search'),anchor});
+                        };
+                        const graphOutputs=state.materials.filter(m=>m.graph);
+                        appendGroup('sa_work_graph',tr('graph'),'lightflow:shader_graph',graphOutputs);
+                        const manageGraphOutputs=window.VisualShaderGraph?.openSavedGraphMaterials;
+                        if (manageGraphOutputs) {
+                            const current = MaterialManager.materials[state.selected];
+                            items.push({id:'sa_work_manage_graph_materials',name:tr('manage_graph_materials'),
+                                icon:'view_list',click:()=>manageGraphOutputs(current && isOwnedVisualShaderGraphMaterial(current)?state.selected:'')});
+                        }
+                        appendGroup('sa_work_custom',tr('authored'),'lightflow:material_orbs',state.materials.filter(m=>!m.builtIn&&!m.graph));
+                        const selected = drafts.get(state.selected);
+                        items.push('_',
+                            {id:'sa_work_new',name:tr('new'),icon:'add_circle',click:()=>copyMaterial(true)},
+                            {id:'sa_work_import',name:tl('shader_architect.ui.import_samat'),icon:'file_upload',click:importWorkspaceMaterials});
+                        if (selected) {
+                            items.push('_',{id:'sa_work_copy',name:tr('copy'),icon:'content_copy',click:()=>copyMaterial(false)});
+                            if (!selected.readOnly) items.push(
+                                {id:'sa_work_export',name:tr('export'),icon:'file_download',click:()=>exportWorkspaceMaterial(selected)},
+                                {id:'sa_work_remove',name:tr(selected.base?'delete':'discard'),icon:'delete',click:()=>removeWorkspaceMaterial(selected)});
+                        }
+                        if(selected&&MaterialManager.materials[selected.material.id]&&!MaterialManager.materials[selected.material.id].overrideOnly)items.push(
+                            {id:'sa_work_test_in_project',name:tr(selected.dirty?'try_saved_project':'try_project'),icon:'visibility',
+                                description:tr('try_project_hint'),click:()=>testSavedMaterial(selected)});
+                        if(activeProjectTrial())items.push({id:'sa_work_restore_world',name:tr('restore_world'),icon:'restore',click:restoreWorldMaterial});
+                        const closed=()=>anchor.setAttribute('aria-expanded','false');
+                        const menu=new Menu(id+'_materials_menu',items,{class:'sa-work-material-menu',onClose:closed});
+                        this._materialMenu=menu;
+                        menu.open(anchor);
+                        anchor.setAttribute('aria-expanded','true');
+                        LightManagerUI.prepareScrollableMenu(menu,undefined,search);
+                    },
+                    updateName(e) {edit('name',e.target.value);},
+                    toggleCodeFocus,
+                    syncFindClearance() {
+                        const wrap=this.$el.querySelector('.prism-editor-wrapper'), dock=this.$refs.findOverlay;
+                        if(!wrap||!dock||!this.findOpen)return;
+                        const prior=Number(wrap.dataset.saFindInset)||0;
+                        const next=Math.ceil(dock.getBoundingClientRect().height+12);
+                        if(next===prior){if(this._foundRange)this.revealFindRange(...this._foundRange);return;}
+                        // Give the scroller enough headroom for its first line to
+                        // sit below Find. This does not change the dock dimensions.
+                        const scroll=wrap.scrollTop;
+                        wrap.style.setProperty('--sa-find-inset',next+'px');
+                        wrap.dataset.saFindInset=String(next);
+                        if(scroll>0)wrap.scrollTop=Math.max(0,scroll+next-prior);
+                        if(this._foundRange)this.revealFindRange(...this._foundRange);
+                    },
+                    clearFindClearance() {
+                        this._findObserver?.disconnect();this._findObserver=null;this._foundRange=null;
+                        const wrap=this.$el.querySelector('.prism-editor-wrapper');
+                        if(!wrap)return;
+                        const inset=Number(wrap.dataset.saFindInset)||0, scroll=wrap.scrollTop;
+                        wrap.style.removeProperty('--sa-find-inset');
+                        delete wrap.dataset.saFindInset;
+                        if(inset)wrap.scrollTop=Math.max(0,scroll-inset);
+                    },
+                    revealFindRange(start,end) {
+                        const pane=this.$el.querySelector('.prism-editor-wrapper'),target=this.$el.querySelector('.prism-editor__code');
+                        if(!pane||!target)return;
+                        const match=selectCodeRange(target,start,end,'measure')?.getBoundingClientRect();
+                        if(!match?.height)return;
+                        const view=pane.getBoundingClientRect(), edge=10;
+                        if(match.left<view.left+edge)pane.scrollLeft+=match.left-view.left-edge;
+                        else if(match.right>view.right-edge)pane.scrollLeft+=Math.min(match.left-view.left-edge,match.right-view.right+edge);
+                        const source=state[state.stage], first=start===0?0:source.lastIndexOf('\n',start-1)+1;
+                        const breakAt=source.indexOf('\n',end);
+                        const line=selectCodeRange(target,first,breakAt<0?source.length:breakAt,'measure')?.getBoundingClientRect();
+                        if(!line?.height)return;
+                        const overlay=this.$refs.findOverlay?.getBoundingClientRect();
+                        const intersects=overlay&&line.right>overlay.left&&line.left<overlay.right;
+                        const safeTop=intersects?Math.max(view.top+4,overlay.bottom+5):view.top+4;
+                        if(line.top<safeTop)pane.scrollTop+=line.top-safeTop;
+                        else if(line.bottom>view.bottom-5)pane.scrollTop+=line.bottom-view.bottom+5;
+                    },
+                    openFind(replace = false) {
+                        this.findOpen=true;
+                        if(replace===true && !state.readOnly) this.replaceOpen=true;
+                        this.$nextTick(()=>{
+                            if (!this.$refs.find) return;
+                            if (!this._codeSearch) {
+                                this._codeSearch=mountWorkspaceSearch(this.$refs.find,'code_search',{
+                                    value:this.findText,placeholder:tr('find'),
+                                    update:value=>{this.findText=value;this.findMatch(1,true);},
+                                    onSubmit:event=>this.findMatch(event.shiftKey?-1:1)
+                                });
+                                this._codeSearch.input.addEventListener('keydown',this.findKey,true);
+                            }
+                            if(!this._findObserver && typeof ResizeObserver !== 'undefined' && this.$refs.findOverlay){
+                                this._findObserver=new ResizeObserver(()=>this.syncFindClearance());
+                                this._findObserver.observe(this.$refs.findOverlay);
+                            }
+                            this.syncFindClearance();
+                            this._codeSearch.input.focus();this._codeSearch.input.select();
+                            if(this.findText)this.findMatch(1,true);
+                        });
+                    },
+                    closeFind() {
+                        this.clearFindClearance();
+                        this._codeSearch?.delete?.();this._codeSearch=null;this.findOpen=false;
+                        window.CSS?.highlights?.delete('sa-work-match');codeEditor(this.$el)?.focus({preventScroll:true});
+                    },
+                    getMatches() {
+                        const query=this.findText, source=state[state.stage];
+                        if(!query) return [];
+                        const literal = query.replace(/[.*+?^$\x7B\x7D()|[\]\\]/g,'\\$&');
+                        const pattern=new RegExp(literal,this.matchCase?'g':'gi');
+                        return Array.from(source.matchAll(pattern), m=>({start:m.index,end:m.index+m[0].length}))
+                            .filter(m=>!this.wholeWord||(!/\w/.test(source[m.start-1]||'')&&!/\w/.test(source[m.end]||'')));
+                    },
+                    findMatch(direction=1, fresh=false, from=null) {
+                        window.CSS?.highlights?.delete('sa-work-match');
+                        this.findStatus='';this._foundRange=null;if(fresh)this.findAt=-1;
+                        this.syncFindClearance();
+                        const hits=this.getMatches();this.matchCount=hits.length;
+                        if(!hits.length){if(this.findText)this.findStatus=tr('no_matches');return;}
+                        if(from!==null){const next=hits.findIndex(m=>m.start>=from);this.findAt=next<0?0:next;}
+                        else this.findAt = this.findAt<0 ? (direction>0?0:hits.length-1) : (this.findAt+direction+hits.length)%hits.length;
+                        this.findStatus=(this.findAt+1)+' / '+hits.length;
+                        const {start,end}=hits[this.findAt], target=codeEditor(this.$el)||this.$el.querySelector('.prism-editor__code');
+                        if(!target)return;
+                        this._foundRange=[start,end];
+                        selectCodeRange(target,start,end,true);
+                        this.revealFindRange(start,end);
+                    },
+                    replaceMatches(all=false) {
+                        if (state.readOnly) return;
+                        const hits=this.getMatches();
+                        if (!hits.length) return;
+                        const selected=hits[Math.max(0,this.findAt)] || hits[0];
+                        const list=all?hits:[selected], before=state[state.stage], replacement=this.replaceText;
+                        let content='', at=0;
+                        for(const {start,end} of list){content+=before.slice(at,start)+replacement;at=end;}
+                        content+=before.slice(at);
+                        if (content===before) {this.findMatch();return;}
+                        const caret=list[0].start+replacement.length;
+                        this._replacing=true;
+                        this.writeCodeEdit(content,{start:caret,end:caret},{start:selected.start,end:selected.end});
+                        this.$nextTick(()=>{this._replacing=false;this.findMatch(1,true,all?0:caret);});
+                    },
+                    findKey(e) {
+                        if (e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();this.closeFind();}
+                    },
+                    replaceKey(e) {
+                        if(e.key==='Enter'&&!e.isComposing){e.preventDefault();this.replaceMatches(false);}
+                        if(e.key==='Escape'){e.preventDefault();this.closeFind();}
+                    },
+                    shortcut(e) {
+                        if (!(e.ctrlKey || e.metaKey)) return;
+                        if (['f','h'].includes(e.key.toLowerCase())) {e.preventDefault();e.stopPropagation();
+                            if(this.uniformsOpen)this.$refs.uniformEditor?.focusSearch(); else if(this.appearanceOpen)this.$refs.appearanceEditor?.focusSearch(); else this.openFind(e.key.toLowerCase()==='h');}
+                        if (e.key === 'Enter') {e.preventDefault();e.stopPropagation();compile();}
+                        if (e.key.toLowerCase() === 's') {e.preventDefault();e.stopPropagation();save();}
+                    }
+                },
+                template:`
+                <div class="sa-work-code" @keydown.capture="shortcut">
+                    <div class="sa-work-material-strip">
+                        <button class="sa-work-btn sa-work-icon sa-work-icon-picker" @click="showIcons" aria-haspopup="menu" aria-expanded="false"
+                            :title="iconLabel()" :aria-label="iconLabel()">
+                            <span class="sa-work-glyph" v-material-icon="state.icon" aria-hidden="true"></span>
+                        </button>
+                        <strong v-if="state.readOnly" class="sa-work-file-label" :title="displayName">{{displayName}}</strong>
+                        <input v-else class="sa-work-file-input" :value="state.name" @input="updateName" :aria-label="tr('material_name')">
+                        <button class="sa-work-btn sa-work-icon sa-work-title-menu" @click="showMaterials" :title="tr('choose_material')" :aria-label="tr('choose_material')"
+                            aria-haspopup="menu" aria-expanded="false"><i class="material-icons">more_horiz</i></button>
+                        <button v-if="!state.readOnly" type="button" ref="materialSettingsTrigger"
+                            class="sa-work-btn sa-work-icon sa-work-settings-trigger" @click="toggleMaterialSettings"
+                            aria-haspopup="menu" :aria-expanded="String(materialSettingsOpen)" :title="tr('shader_options')" :aria-label="tr('shader_options')">
+                            <i class="material-icons" aria-hidden="true">tune</i>
+                        </button>
+                        <span v-if="state.readOnly" class="sa-work-state">{{tr('read_only')}}</span>
+                        <span v-else-if="state.dirty" class="sa-work-state sa-work-dirty" role="status" :title="tr('unsaved')">{{tr('unsaved')}}</span>
+                        <span class="sa-work-spacer"></span>
+                        <button v-if="!state.readOnly" class="sa-work-btn sa-work-primary" @click="save" :disabled="!state.dirty" title="Ctrl+S">{{tr('save')}}</button>
+                    </div>
+                    <div class="sa-work-head">
+                        <div class="sa-work-tabs" ref="tabs"></div>
+                        <div class="sa-work-tools">
+                        <button v-if="!uniformsOpen&&!appearanceOpen&&!state.readOnly" class="sa-work-btn sa-work-icon sa-work-format" @click="formatSource"
+                            :title="tr('format_glsl')" :aria-label="tr('format_glsl')"><i class="material-icons">format_align_left</i></button>
+                        <button v-if="!uniformsOpen&&!appearanceOpen" class="sa-work-btn sa-work-icon" @click="openFind" :title="tr('find')+' (Ctrl+F)'" :aria-label="tr('find')"><i class="material-icons">search</i></button>
+                        <button class="sa-work-btn sa-work-icon sa-work-expand" @click="toggleCodeFocus" :data-label="tr(state.codeFocus?'restore_editor':'expand_editor')" :title="tr(state.codeFocus?'balance':'more_code')" :aria-label="tr(state.codeFocus?'balance':'more_code')" :aria-pressed="state.codeFocus"><i class="material-icons">{{state.codeFocus?'vertical_align_center':'vertical_align_top'}}</i></button>
+                        </div>
+                    </div>
+                    <workspace-uniforms v-if="uniformsOpen" ref="uniformEditor" @declaration="switchStage"></workspace-uniforms>
+                    <workspace-appearance v-if="appearanceOpen" ref="appearanceEditor" @details="showControls('uniforms',$event)"></workspace-appearance>
+                    <div v-show="!uniformsOpen&&!appearanceOpen" class="sa-work-editor" @mousemove="hoverIssue" @mouseleave="hideIssueHint" @scroll.capture="hideIssueHint" @contextmenu="openCodeMenu">
+                        <vue-prism-editor ref="prism" :key="state.selected+state.stage" v-model="code" :highlight="highlight"
+                            :line-numbers="true" :readonly="state.readOnly" language="glsl"></vue-prism-editor>
+                        <div v-if="issueHint" class="sa-work-issue-hint" role="tooltip" ref="issueHint"
+                            :style="{left:issueHint.left+'px',top:issueHint.top+'px'}">
+                            <div v-for="(issue,index) in issueHint.issues" :key="index" class="sa-work-issue" :data-severity="issue.severity==='warning'?'warning':'error'">
+                                <i class="material-icons" aria-hidden="true">{{issue.severity==='warning'?'warning_amber':'error_outline'}}</i>
+                                <span class="sa-work-issue-text">{{issue.message}}</span>
+                            </div>
+                        </div>
+                        <div v-if="findOpen" class="sa-work-find" ref="findOverlay" role="group" :aria-label="tr('find')">
+                            <div class="sa-work-find-row">
+                                <button v-if="!state.readOnly" class="sa-work-btn sa-work-icon" @click="replaceOpen=!replaceOpen"
+                                    :title="tr('replace_toggle')" :aria-label="tr('replace_toggle')" :aria-expanded="replaceOpen">
+                                    <i class="material-icons">{{replaceOpen?'expand_more':'chevron_right'}}</i>
+                                </button>
+                                <div class="sa-work-search-mount" ref="find"></div>
+                                <button class="sa-work-btn sa-work-icon" :aria-pressed="matchCase" @click="matchCase=!matchCase;findMatch(1,true)" :title="tr('match_case')" :aria-label="tr('match_case')">Aa</button>
+                                <button class="sa-work-btn sa-work-icon" :aria-pressed="wholeWord" @click="wholeWord=!wholeWord;findMatch(1,true)" :title="tr('whole_word')" :aria-label="tr('whole_word')">ab</button>
+                                <span class="sa-work-state" :title="findStatus" aria-live="polite">{{findStatus}}</span>
+                                <button class="sa-work-btn sa-work-icon" @click="findMatch(-1)" :title="tr('previous')" :aria-label="tr('previous')"><i class="material-icons">expand_less</i></button>
+                                <button class="sa-work-btn sa-work-icon" @click="findMatch(1)" :title="tr('next')" :aria-label="tr('next')"><i class="material-icons">expand_more</i></button>
+                                <button class="sa-work-btn sa-work-icon" @click="closeFind" :title="tr('close_find')" :aria-label="tr('close_find')"><i class="material-icons">close</i></button>
+                            </div>
+                            <div v-if="replaceOpen&&!state.readOnly" class="sa-work-find-row">
+                                <input class="sa-work-replace-input" type="text" v-model="replaceText" @keydown="replaceKey" :placeholder="tr('replace')" :aria-label="tr('replace')">
+                                <button class="sa-work-btn sa-work-icon" :disabled="!matchCount" @click="replaceMatches(false)" :title="tr('replace_one')" :aria-label="tr('replace_one')"><i class="material-icons">find_replace</i></button>
+                                <button class="sa-work-btn sa-work-icon" :disabled="!matchCount" @click="replaceMatches(true)" :title="tr('replace_all')" :aria-label="tr('replace_all')"><i class="material-icons">done_all</i></button>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="sa-work-problem-bar" @keydown.esc.stop="problemsOpen=false">
+                        <span class="sa-work-visually-hidden" role="status" aria-live="polite" v-if="state.issues.length">{{tr('errors')}}: {{errorCount}}. {{tr('warnings')}}: {{warningCount}}.</span>
+                        <button v-if="state.issues.length" class="sa-work-problem-toggle" @click="problemsOpen=!problemsOpen"
+                            :aria-expanded="problemsOpen" :aria-label="tr('problems')" :title="tr('problems')">
+                            <span v-if="errorCount" class="sa-work-problem-stat" data-severity="error" :title="tr('errors')"><i class="material-icons" aria-hidden="true">error_outline</i>{{errorCount}}</span>
+                            <span v-if="warningCount" class="sa-work-problem-stat" data-severity="warning" :title="tr('warnings')"><i class="material-icons" aria-hidden="true">warning_amber</i>{{warningCount}}</span>
+                            <i class="material-icons" aria-hidden="true">{{problemsOpen?'expand_more':'expand_less'}}</i>
+                        </button>
+                        <span v-else-if="state.status===tr('compiled')" aria-live="polite">{{tr('no_problems')}}</span>
+                        <section v-if="problemsOpen&&state.issues.length" class="sa-work-problems" :aria-label="tr('problems')">
+                            <ul class="sa-work-issues">
+                                <li v-for="(issue,index) in state.issues" :key="index" class="sa-work-issue"
+                                    :data-severity="issue.severity==='warning'?'warning':'error'" :data-jump="!!(issue.stage&&issue.line)">
+                                    <button v-if="issue.stage&&issue.line" @click="jumpToIssue(issue)"
+                                        :title="tr('go_to_issue')+' '+issue.line" :aria-label="tr(issue.severity==='warning'?'warning':'error')+' · '+issueSource(issue)+' · '+issue.message">
+                                        <i class="material-icons" aria-hidden="true">{{issue.severity==='warning'?'warning_amber':'error_outline'}}</i>
+                                        <span class="sa-work-issue-source">{{issueSource(issue)}}</span><span class="sa-work-issue-text">{{issue.message}}</span>
+                                    </button>
+                                    <template v-else>
+                                        <i class="material-icons" :aria-label="tr(issue.severity==='warning'?'warning':'error')">{{issue.severity==='warning'?'warning_amber':'error_outline'}}</i>
+                                        <span class="sa-work-issue-source">{{issueSource(issue)}}</span><span class="sa-work-issue-text">{{issue.message}}</span>
+                                    </template>
+                                </li>
+                            </ul>
+                        </section>
+                    </div>
+                </div>`}
+        });
+        function openPreview() {
+            if (!active() || viewport) return;
+            viewport = ShaderEngine.mountWorkspacePreview({id, state, active, actions:{
+                shape:() => schedule(0),
+                live(value) { if(value) schedule(0); else clearTimeout(timer); },
+                compile,
+                scene(value) { if(!value && state.live) schedule(0); }
+            }});
+            preview = viewport;
+            if (preview) schedule(0);
+        }
+        mode = new Mode(id,{name:tr('mode'),icon:'lightflow:material_orbs',category:'edit',
+            condition:()=>!!Project && mode?.selected === true,
+            onSelect(){
+                if(Modes.previous_id&&Modes.previous_id!==id)previousMode=Modes.previous_id;
+                applyDefaultDockWidth();
+                showing = true; owner = Project; materialsChanged();
+                const selected = state.selected && drafts.has(state.selected) ? state.selected : 'classic';
+                selectMaterial(MaterialManager.materials[selected] || drafts.has(selected) ? selected : 'classic');
+                requestAnimationFrame(openPreview);
+            },
+            onUnselect(){dismissMaterialSettings?.();if(state.codeFocus) toggleCodeFocus();for(const name of ['sa-work-match','sa-work-glsl-error','sa-work-glsl-warning'])window.CSS?.highlights?.delete(name);showing=false;owner=null;disposePreview();Vue.nextTick(() => Modes.vue?.$forceUpdate());}
+        });
+        const classicDialog = new Action('sa_open_studio_legacy',{
+            name:tr('legacy'),icon:'launch',category:'view',click:openClassicMaterialStudio
+        });
+        MenuBar.addAction(classicDialog,'view');
+        const restoreTrial=new Action('sa_restore_studio_world_material',{
+            name:tr('restore_world'),icon:'restore',category:'view',condition:()=>!!activeProjectTrial(),click:restoreWorldMaterial
+        });
+        MenuBar.addAction(restoreTrial,'view');
+        const layoutReset = Blockbench.on('reset_layout', () => {
+            // Native Reset Layout replaces its mode data; a focus snapshot is now stale.
+            restoreCodeSize = null;
+            state.codeFocus = false;
+            applyDefaultDockWidth(true);
+            if (active() && typeof updateInterfacePanels === 'function') updateInterfacePanels();
+        });
+        const registry = Blockbench.on(GLOBAL_MATERIAL_LIST_EVENT,()=>{if(active()) materialsChanged();});
+        const projectSelected = Blockbench.on('select_project',()=>{
+            if (mode.selected && Project !== owner) {
+                dismissMaterialSettings?.();
+                disposePreview();
+                if (Project?.mode === id) { owner = Project; requestAnimationFrame(openPreview); }
+            }
+        });
+        deletables.push({delete(){
+            if(mode.selected) leave();
+            disposePreview();drafts.clear();classicDialog.delete();restoreTrial.delete();mode.delete();
+            editor.delete();layoutReset.delete();registry.delete();projectSelected.delete();styles.delete();
+        }});
+    }
+
+    function openClassicMaterialStudio() {
+        MaterialStudioDialog.show();
+        const library = MaterialStudioDialog.content_vue;
+        if (library?.materials) library.syncLibrary();
     }
 
     function initMaterialStudio() {
@@ -59450,10 +63569,13 @@ ${stochasticAlpha
                             fragment: this.activeMat.fragment,
                             uniforms: MaterialManager.cloneUniformMap(this.activeMat.uniforms),
                             isCustom: true,
+                            programRecipe: describePortableMaterialProgram(this.activeMat)?.recipe,
                             enableShadows: this.activeMat.enableShadows,
                             supportsScreenSpaceReflections: this.activeMat.supportsScreenSpaceReflections,
                             screenAccess: this.activeMat.screenAccess
                         });
+                        // A Studio copy has its own identity and is no longer graph-owned.
+                        delete m.uniforms.uVSGGraphOwner;
                         this.$set(this.materials, m.id, m);
                         MaterialManager.register(cloneStudioMaterial(m));
                         this.materialQuery = ''; this.materialFilter = 'all';
@@ -59562,6 +63684,7 @@ ${stochasticAlpha
                                     let newMat = FancyShaderMaterial.fromJSON(json);
                                     newMat.id = guid(); // Prevent ID clashes
                                     newMat.isCustom = true;
+                                    delete newMat.uniforms.uVSGGraphOwner;
 
                                     this.$set(this.materials, newMat.id, newMat);
                                     MaterialManager.register(cloneStudioMaterial(newMat));
@@ -61355,7 +65478,7 @@ ${stochasticAlpha
         });
     }
 
-    function registerViewportGamma() {
+    function registerLightflowShaderPreferences() {
         const key = 'lightflow_viewport_gamma';
         const min = 0.7, max = 1.4;
         const normalize = value => {
@@ -61364,8 +65487,16 @@ ${stochasticAlpha
                 ? 1 : Math.max(min, Math.min(max, number));
         };
         let saved = normalize(localStorage.getItem(key));
-        let dialog;
+        let dialog, gammaPreference;
         let svg, style, channels;
+        // The viewport must remain interactive; only the active calibrator owns Escape.
+        const cancelCalibration = event => {
+            if (event.key !== 'Escape' || !dialog || Dialog.open !== dialog) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            dialog.cancel();
+        };
+        window.addEventListener('keydown', cancelCalibration, true);
         const setPreview = value => {
             const gamma = normalize(value);
             if (gamma === 1) {
@@ -61403,6 +65534,13 @@ ${stochasticAlpha
             }
         };
         const chartStyle = Blockbench.addCSS(`
+            /* The calibration window floats over, rather than covering, the live viewport. */
+            body:has(#dialog_wrapper > #sa_viewport_gamma_dialog:last-child) #blackout:not(.darken) { pointer-events: none; }
+            #sa_viewport_gamma_dialog {
+                max-width: calc(100vw - 24px);
+                max-height: calc(100vh - 32px);
+                box-shadow: none;
+            }
             #sa_viewport_gamma_dialog .sa-gamma-chart {
                 display: grid; gap: 12px; padding-bottom: 16px;
                 margin-bottom: 14px; border-bottom: 1px solid var(--color-border);
@@ -61459,13 +65597,32 @@ ${stochasticAlpha
             category: 'view',
             click() {
                 if (dialog) return;
-                const close = () => {
-                    dialog?.delete();
-                    dialog = null;
+                saved = normalize(gammaPreference?.value ?? saved);
+                const preferences = window.Settings?.dialog;
+                const returnToPreferences = !!preferences && Dialog.open === preferences;
+                const reopenPreferences = () => {
+                    if (returnToPreferences && !Dialog.open) preferences.show();
                 };
-                dialog = new Dialog('sa_viewport_gamma_dialog', {
+                const close = () => {
+                    const closing = dialog;
+                    dialog = null;
+                    closing?.hide();
+                    closing?.resize_observer?.disconnect();
+                    setPreview(saved);
+                    queueMicrotask(() => {
+                        closing?.delete();
+                        reopenPreferences();
+                    });
+                    return false; // Native Dialog.close must not hide the next dialog.
+                };
+                if (returnToPreferences) preferences.hide();
+                const current = dialog = new Dialog('sa_viewport_gamma_dialog', {
                     title: 'shader_architect.viewport_gamma.title',
-                    width: 420,
+                    width: 400,
+                    darken: false,
+                    draggable: true,
+                    cancel_on_click_outside: false,
+                    buttons: ['dialog.save', 'dialog.cancel'],
                     form: (window.LightManagerUI?.prepareForm || (form => form))({
                         gamma: {
                             label: 'shader_architect.viewport_gamma.label',
@@ -61475,26 +65632,118 @@ ${stochasticAlpha
                             marks: [{value: 1, label: '1.00'}]
                         }
                     }),
-                    onFormChange(result) { setPreview(result.gamma); },
-                    onCancel() {
-                        setPreview(saved);
-                        close();
+                    onFormChange(result) {
+                        // A queued slider update must not outlive its calibration window.
+                        if (dialog === current && Dialog.open === current) setPreview(result.gamma);
                     },
+                    onCancel() { return close(); },
                     onConfirm(result) {
                         saved = normalize(result.gamma);
-                        localStorage.setItem(key, String(saved));
+                        if (gammaPreference) {
+                            const profile = window.SettingsProfile?.all.find(p => p.isActive() &&
+                                p.settings[gammaPreference.id] !== undefined);
+                            if (profile) {
+                                profile.settings[gammaPreference.id] = saved;
+                                gammaPreference.onChange(saved);
+                                Settings.saveLocalStorages();
+                            } else {
+                                gammaPreference.set(saved);
+                                saved = normalize(gammaPreference.value);
+                            }
+                        } else {
+                            localStorage.setItem(key, String(saved));
+                        }
                         setPreview(saved);
-                        close();
+                        return close();
                     }
                 });
-                dialog.show();
-                const gammaBar = dialog.form?.form_data?.gamma?.bar;
-                if (gammaBar?.parentElement) showChart(gammaBar.parentElement);
+                try {
+                    dialog.show();
+                    const gammaBar = dialog.form?.form_data?.gamma?.bar;
+                    if (gammaBar?.parentElement) showChart(gammaBar.parentElement);
+                    // Keep the scene center clear at ordinary viewport widths.
+                    const node = dialog.object;
+                    node.style.left = Math.max(12, innerWidth - node.offsetWidth - 16) + 'px';
+                    node.style.top = Math.max(12, Math.min(56, innerHeight - node.offsetHeight - 16)) + 'px';
+                } catch (error) {
+                    setPreview(saved);
+                    close();
+                    throw error;
+                }
             }
         });
-        MenuBar.addAction(action, 'view');
+        if (typeof Setting === 'function' && typeof Settings?.addCategory === 'function') {
+            const category = 'lightflow', gammaId = 'lightflow_viewport_gamma', keysId = CLASSIC_KEY_PREVIEW_SETTING_ID;
+            if (!Settings.structure[category]) {
+                // Blockbench builds the settings dialog lazily; addCategory
+                // rebuilds its sidebar and requires an existing DOM.
+                if (Settings.dialog.object) Settings.addCategory(category, {name: 'Lightflow'});
+                else {
+                    Settings.structure[category] = {name: 'Lightflow', open: false, items: {}};
+                    Settings.dialog.sidebar.pages[category] = 'Lightflow';
+                }
+            }
+            // Restart rather than invalidating compiled programs and changing
+            // the first frame of an open project mid-session.
+            const warmupPreference = String(THREE.REVISION) === "129" ? new Setting("lightflow_rendercraft_fast_start", {
+                category, type: "toggle", value: true, requires_restart: true,
+                condition: () => !Settings.dialog.content_vue?.$data.profile && isLightflowMRTAvailable(),
+                name: tl("shader_architect.fast_start"), description: tl("shader_architect.fast_start.desc"),
+                onChange() {
+                    Settings.stored[warmupPreference.id] = {value: warmupPreference.master_value === true};
+                }
+            }) : null;
+            const gammaStored = Settings.stored[gammaId]?.value;
+            const keyPreference = new Setting(keysId, {
+                category, type: 'toggle', value: true,
+                name: tl('shader_architect.key_preview'), description: tl('shader_architect.key_preview.desc'),
+                onChange(value) {
+                    Settings.stored[keysId] = {value: keyPreference.master_value};
+                    const enabled = value === true;
+                    if (!!ShaderEngine.classicKeyPreviewEnabled === enabled) return;
+                    ShaderEngine.classicKeyPreviewEnabled = enabled;
+                    Blockbench.dispatchEvent('lightflow_classic_key_preview_changed');
+                    ShaderEngine.requestPreviewRender({cause: 'classic_key_preview'});
+                }
+            });
+            keyPreference.onChange(keyPreference.value);
+            gammaPreference = new Setting(gammaId, {
+                category, type: 'number', value: 1, min, max, step: 0.01,
+                name: tl('shader_architect.viewport_gamma.title'), description: tl('shader_architect.viewport_gamma.desc'),
+                onChange(value) {
+                    Settings.stored[gammaId] = {value: gammaPreference.master_value};
+                    localStorage.setItem(key, String(normalize(gammaPreference.master_value)));
+                    saved = normalize(value);
+                    setPreview(saved);
+                }
+            });
+            if (!Number.isFinite(gammaStored)) gammaPreference.set(saved);
+            gammaPreference.onChange(gammaPreference.value);
+            const calibrate = new Setting('lightflow_calibrate_viewport_gamma', {
+                category, type: 'click', icon: 'contrast',
+                name: tl('shader_architect.viewport_gamma.calibrate'),
+                description: tl('shader_architect.viewport_gamma.calibrate.desc'),
+                click: () => action.click()
+            });
+            deletables.push({delete() {
+                for (const setting of [calibrate, gammaPreference, keyPreference, warmupPreference].filter(Boolean)) {
+                    if (Settings.structure[category]?.items[setting.id] === setting) setting.delete();
+                }
+                if (Object.keys(Settings.structure[category]?.items || {}).length) return;
+                const sidebar = Settings.dialog.sidebar;
+                if (Settings.dialog.object && sidebar.page === category) sidebar.setPage('general');
+                delete Settings.structure[category];
+                delete sidebar.pages[category];
+                if (Settings.dialog.object) sidebar.build();
+            }});
+        } else {
+            MenuBar.addAction(action, 'view');
+        }
         deletables.push(action, {delete() {
+            window.removeEventListener('keydown', cancelCalibration, true);
+            dialog?.hide();
             dialog?.delete();
+            dialog = null;
             style?.remove();
             svg?.remove();
             chartStyle?.delete();
@@ -61629,7 +65878,8 @@ ${stochasticAlpha
             return true;
         },
         materialHint() {
-            if (!window.Project?.parsed || Blockbench.hasFlag('switching_project')) return;
+            // A preview hint must never cover a consent or file dialog.
+            if (!window.Project?.parsed || Blockbench.hasFlag('switching_project') || window.Dialog?.open) return;
             const state = this.state();
             if (state.materialHintShown || ShaderEngine.getActiveViewMode() !== 'textured' ||
                 !ShaderEngine.projectHasMaterialOverrides()) return;
@@ -62219,11 +66469,11 @@ ${stochasticAlpha
 
     Plugin.register('shader_architect', {
         title: 'Shader Architect',
-        icon: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABwAAAAcCAYAAAByDd+UAAAA3UlEQVR4AeyQIQsCMRiGXy7aBDWZZFZNgsVgMd0/EJs/QxCb+Ds02MyCyeJvEDGISYNBEE26g/s+dseCO7YLx8YettuO79n3BkI0v3kSIOfhhdYD50jv2x5UKuMjbEIvZ2F0sHpNQUzCC0zpfBbQEdUmEkI6dLlqhV1RhwlQRqNWhgpSQytM/WP1s5jC3brFKRWzQ25PbnyHMgS700dqN09ZTRvp4XSFCbIOz/PtARW+iDdaYXznZEkIh6UZTOmPQhDzzRI61JezsDrYIwvt5xv/QFIW0oHr1QutJ/wDAAD//1z4gAsAAAAGSURBVAMA8gTgCbqmVtYAAAAASUVORK5CYII=',
+        icon: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABwAAAAcCAYAAAByDd+UAAAA1klEQVR4AeyQsQrCMBRFbx11EBcnp+LsJnR17x+Ii98hiFvxI5x0cPMH3N0cXKWDOLmIi+AUU2hCUt5g5EWhJOTw0qTk5N0GfjyCkD3w/0XazqfCJMmE4ERFZXW4ec6hmKUXuDJ8LUGhZEW1hMWGb0hh0u/BBRgj7nZggsoghZV/WD/rKdxvBzqlenao25OL0KEMgXeGSHnzlLeRkR7OV7gg79Ezv91hog/KBSksz7wUSzhuLuDKaJJCke3WoDBfroWPeBV9Q+t4ij5BSbVQbfiuQcie8BsAAP//eAAc9AAAAAZJREFUAwAMp9o5BFE6rgAAAABJRU5ErkJggg==',
         author: 'MidFord327',
         description: 'Build advanced Blockbench materials with real-time Lightflow presets, editable GLSL, material instances, and deep Light Manager integration. Requires Light Manager for lights and shadows.',
         tags: ['Lightflow', 'Shaders', 'Materials'],
-        version: '3.3.0',
+        version: '3.4.0',
         min_version: '4.9.0',
         variant: 'both',
         dependencies: ['light_manager'],
@@ -62306,10 +66556,10 @@ ${stochasticAlpha
             );
             publishWindowBinding(
                 'ShaderArchitectPrepareStudioRenderer',
-                (preview, options = {}) => ShaderEngine.prepareExternalRendererPrograms(preview, {
+                Object.assign((preview, options = {}) => ShaderEngine.prepareExternalRendererPrograms(preview, {
                     cause: 'studio_render',
                     ...options
-                })
+                }), { supportsDeferredBake: true })
             );
             publishWindowBinding(
                 'ShaderArchitectBeginStudioRenderBake',
@@ -62394,7 +66644,7 @@ ${stochasticAlpha
                         features: { ...program.features },
                         runtime: { ...(program.runtime || {}) },
                         vertexChars: program.vertexShader.length,
-                        fragmentChars: program.fragmentShader.length,
+                        fragmentChars: program.driverFragmentShader.length,
                         sourceValidation: program.sourceValidation,
                         containsInlineSSR: program.fragmentShader.includes('saApplyScreenSpaceReflection') ||
                             program.fragmentShader.includes('SCREEN_SPACE_REFLECTIONS_PARS_FRAGMENT'),
@@ -62474,6 +66724,16 @@ ${stochasticAlpha
             publishWindowBinding('LightflowFrameTime', LightflowAnimationRuntime.frameContext);
             publishWindowBinding('LightflowFrameProfiler', Object.freeze({
                 getProfile: preview => LightflowFrameProfiler.getProfile(preview),
+                peekViewportFrame(preview) {
+                    const state = LightflowFrameProfiler.states.get(preview);
+                    const frame = state?.lastProfile;
+                    if (!frame || state.active || frame.studio || frame.calls <= 0 ||
+                        state.renderer !== preview?.renderer ||
+                        !Number.isFinite(frame.rendererFrame) ||
+                        frame.rendererFrame !== preview.renderer.info?.render?.frame) return null;
+                    // Only these existing counters reach the viewport. Never poll GPU queries here.
+                    return { calls:frame.calls, triangles:frame.triangles };
+                },
                 getFirstWarmupVisibleFrameProfile: preview => LightflowFrameProfiler.getFirstWarmupVisibleFrameProfile(preview),
                 getStatistics: preview => LightflowFrameProfiler.getStatistics(preview),
                 getFrameResources: preview => LightflowFramePipeline.getFrameResources(preview),
@@ -62490,9 +66750,15 @@ ${stochasticAlpha
             publishWindowBinding('LightflowFrameBudget', Object.freeze({
                 setTargetFps: value => LightflowFrameBudgetController.setTargetFps(value),
                 setEnabled: enabled => LightflowFrameBudgetController.setEnabled(enabled),
+                setEditingPreset: preset => LightflowFrameBudgetController.setEditingPreset(preset),
+                getShadowScale: () => LightflowFrameBudgetController.shadowScale,
                 reset: () => LightflowFrameBudgetController.reset(),
                 get: () => LightflowFrameBudgetController.snapshot()
             }));
+            try {
+                const preset = localStorage.getItem('lightflow_editing_budget');
+                if (preset && preset !== 'adaptive') LightflowFrameBudgetController.setEditingPreset(preset);
+            } catch (_) {}
             publishWindowBinding('RendercraftConnectedBevel', PromotionalBevelJoinManager);
             publishWindowBinding('MinecraftPromotionalSilhouetteManager', MinecraftPromotionalSilhouetteManager);
             bindShaderArchitectLightCallbacks();
@@ -62847,6 +67113,7 @@ ${stochasticAlpha
             AmbientOcclusionManager.init({ patchPreviews: false });
             MinecraftPromotionalSilhouetteManager.init({ patchPreviews: false });
             LightflowFramePipeline.init();
+            LightflowFramePipeline.installProjectThumbnailHook();
             LightflowAnimationRuntime.init();
             const setStudioReliefRenderScale = (sampleScale, frameScale = 1.0) => {
                 ShaderEngine.setStudioRenderSampleScale(sampleScale, frameScale);
@@ -62914,37 +67181,8 @@ ${stochasticAlpha
 
             ShaderEngine.startAnimationLoop();
 
-            let openStudioAction = new Action('sa_open_studio', {
-                name: tl('shader_architect.menu.material_studio'),
-                description: tl('shader_architect.menu.material_studio.desc'),
-                icon: 'lightflow:material_orbs',
-                category: 'view',
-                click() {
-                    MaterialStudioDialog.show();
-                    if (MaterialStudioDialog.content_vue && MaterialStudioDialog.content_vue.materials) {
-                        MaterialStudioDialog.content_vue.syncLibrary();
-                    }
-                }
-            });
-            MenuBar.addAction(openStudioAction, 'view');
-            deletables.push(openStudioAction);
-            registerViewportGamma();
-
-            const classicKeyPreviewAction = new Toggle('sa_classic_key_preview', {
-                name: tl('shader_architect.key_preview'),
-                description: tl('shader_architect.key_preview.desc'),
-                icon: 'lightflow:key-light-rim',
-                category: 'view',
-                condition: () => ShaderEngine.canPreviewClassicKeys(),
-                value: false,
-                onChange(value) {
-                    ShaderEngine.classicKeyPreviewEnabled = value;
-                    ShaderEngine.requestPreviewRender({cause: 'classic_key_preview'});
-                }
-            });
-            const viewModeIndex = MenuBar.menus.view?.structure.findIndex(item => (item?.id || item) === 'view_mode') ?? -1;
-            MenuBar.addAction(classicKeyPreviewAction, viewModeIndex < 0 ? 'view' : `view.${viewModeIndex + 1}`);
-            deletables.push(classicKeyPreviewAction);
+            initMaterialStudioWorkspace();
+            registerLightflowShaderPreferences();
 
             for (const enabled of [true, false]) {
                 const label = enabled ? 'on' : 'off';
@@ -62970,10 +67208,7 @@ ${stochasticAlpha
                 icon: 'speed',
                 category: 'view',
                 click() {
-                    LightflowFrameProfiler.setMode('inspector');
                     PerformanceDialog.show();
-                    ShaderEngine.requestPreviewRender?.({ cause: 'performance_inspector_opened' });
-                    PerformanceDialog.content_vue?.refresh?.();
                 }
             });
             MenuBar.addAction(openPerformanceAction, 'view');
@@ -63049,14 +67284,27 @@ ${stochasticAlpha
             deletables.push(contextApply, contextClear);
 
             // UI: Global Render Mode Selector (In Preview window)
-            const getGlobalMaterialMenuOptions = () => {
-                let globalMaterialMenuOptions = {};
+            const getGlobalMaterialMenuOptions = (worldSelector = false) => {
+                const globalMaterialMenuOptions = {};
+                const shaderGraphs = [], studioMaterials = [];
+                const graphPrefix = /^\[Graph\]\s*/i;
                 for (let id in MaterialManager.materials) {
                     let m = MaterialManager.materials[id];
                     if (m.overrideOnly) continue;
-                    globalMaterialMenuOptions['sa_' + id] = { name: m.name, icon: m.icon };
-                };
-                return globalMaterialMenuOptions;
+                    const key = 'sa_' + id;
+                    // Restored definitions do not serialize vsgGraphId. The hidden owner uniform
+                    // survives project load, including graphs with a user-chosen material ID.
+                    const isGraph = worldSelector && isOwnedVisualShaderGraphMaterial(m);
+                    if (isGraph) {
+                        const name = String(m.name || id).replace(graphPrefix, '').trim() || id;
+                        shaderGraphs.push([key,{name,icon:'lightflow:shader_graph',menu_icon:null,menu_group:'sa_visual_shader_graph'}]);
+                    } else if (worldSelector && m.isCustom) {
+                        studioMaterials.push([key,{name:m.name || id,icon:m.icon,menu_icon:null,menu_group:'sa_material_studio'}]);
+                    } else globalMaterialMenuOptions[key] = {name:m.name,icon:m.icon};
+                }
+                const byName = (a,b) => a[1].name.localeCompare(b[1].name);
+                return Object.assign(globalMaterialMenuOptions,
+                    Object.fromEntries(shaderGraphs.sort(byName)), Object.fromEntries(studioMaterials.sort(byName)));
             };
             const getOverrideMaterialMenuOptions = () => ({
                 ...getGlobalMaterialMenuOptions(),
@@ -63087,7 +67335,14 @@ ${stochasticAlpha
                 background: 'transparent',
                 icon_size: 22,
                 icon_mode: true,
-                options: getGlobalMaterialMenuOptions(),
+                wheel_root_only: true,
+                menu_groups: {
+                    sa_visual_shader_graph: {name:'Visual Shader Graph',icon:'lightflow:shader_graph',separator_before:true,
+                        search:{height:244,placeholder:tl('shader_architect.menu.search_materials')}},
+                    sa_material_studio: {name:tl('shader_architect.menu.material_studio'),icon:'lightflow:material_orbs',separator_before:true,
+                        search:{height:244,placeholder:tl('shader_architect.menu.search_materials')}}
+                },
+                options: getGlobalMaterialMenuOptions(true),
                 onChange() {
                     const nextRenderMode = this.value.replace('sa_', '');
                     ShaderEngine.requestGlobalRenderModeChange(nextRenderMode);
@@ -63107,7 +67362,7 @@ ${stochasticAlpha
 
             const refreshGlobalMaterialSelector = () => {
                 if (!renderModeSelector) return;
-                renderModeSelector.setOptions(getGlobalMaterialMenuOptions());
+                renderModeSelector.setOptions(getGlobalMaterialMenuOptions(true));
                 const selectorValue = 'sa_' + ShaderEngine.globalRenderMode;
                 renderModeSelector.set(selectorValue);
                 renderModeSelector.update();
@@ -64238,23 +68493,14 @@ ${stochasticAlpha
                             _sa_uniform_search: materialFormDesign.search({
                                 placeholder: tl('generic.search') || 'Find setting',
                                 active_label: 'Active only',
-                                collapse_label: 'Collapse all',
-                                icon_toolbar: true,
+                                compact_toolbar: true,
+                                hide_collapse: true,
                                 fast_filter: true
                             }),
-                            _sa_show_advanced_uniforms: materialFormDesign.checkbox({
+                            _sa_show_advanced_uniforms: materialFormDesign.advancedSearchToggle({
                                 label: tl('shader_architect.material_panel.advanced_short'),
                                 value: materialPropertiesShowAdvanced,
-                                search_ignore:true,
-                                icon_size: '20px',
-                                layout: 'space_between',
-                                icon_on: 'check_box',
-                                icon_off: 'check_box_outline_blank',
-                                icon_color_on: 'var(--color-accent)',
-                                icon_color_off: 'var(--color-subtle_text)',
-                                title: tl('shader_architect.material_panel.show_advanced.desc'),
-                                description: tl('shader_architect.material_panel.show_advanced.desc'),
-                                padding: '2px 8px'
+                                description: tl('shader_architect.material_panel.show_advanced.desc')
                             })
                         });
                         const groupedUniformControls = {};
@@ -64419,16 +68665,17 @@ ${stochasticAlpha
                                     formConfig[group.groupKey] = materialFormDesign.group({
                                         label: group.definition.label,
                                         search_origin: MATERIAL_PANEL_CATEGORIES[categoryForGroup(group.id)].label,
+                                        disclosure_toggle: master?.formKey,
                                         condition: () => hasBasicControls || showMaterialAdvancedControls(),
                                         label_icon: group.definition.icon,
-                                        label_icon_color: group.definition.color,
+                                        label_icon_color: master ? 'var(--color-subtle_text)' : group.definition.color,
                                         value: isOpen,
                                         icon_size: '20px',
                                         layout: 'space_between',
                                         icon_on: 'expand_more',
                                         icon_off: 'chevron_right',
-                                        icon_color_on: group.definition.color,
-                                        icon_color_off: `color-mix(in srgb, ${group.definition.color} 55%, var(--color-subtle_text))`,
+                                        icon_color_on: master ? 'var(--color-text)' : group.definition.color,
+                                        icon_color_off: master ? 'var(--color-subtle_text)' : `color-mix(in srgb, ${group.definition.color} 55%, var(--color-subtle_text))`,
                                         label_color: 'var(--color-text)',
                                         padding: '2px 8px',
                                         description: group.definition.label,
@@ -64437,11 +68684,11 @@ ${stochasticAlpha
                                             return entry.controlConfig.modified(form);
                                         }),
                                         modified_label: 'Contains modified settings',
-                                        modified_color: group.definition.color
+                                        modified_color: master ? 'var(--color-accent)' : group.definition.color
                                     });
                                     if (master) {
                                         master.controlConfig.label='';
-                                        master.controlConfig.condition=()=>true;
+                                        master.controlConfig.condition=()=>hasBasicControls || showMaterialAdvancedControls();
                                         master.controlConfig.title=tl('shader_architect.material_panel.toggle_effect')+': '+tl(group.definition.label);
                                         master.controlConfig.description=master.controlConfig.title;
                                         master.controlConfig.padding='0';
@@ -64467,24 +68714,6 @@ ${stochasticAlpha
                                                 value: tl(subsection.label),
                                                 icon: subsection.icon,
                                                 icon_size: '1em',
-                                                icon_color: group.definition.color,
-                                                color: 'var(--color-text)',
-                                                font_size: '13px',
-                                                font_weight: 500,
-                                                separator: true,
-                                                separator_color: `color-mix(in srgb, ${group.definition.color} 58%, var(--color-border))`,
-                                                separator_thickness: '1px',
-                                                leading_line_width: '6px',
-                                                padding_top: '1px',
-                                                padding_bottom: '1px',
-                                                padding_left: '6px',
-                                                padding_right: '6px',
-                                                margin_top: '3px',
-                                                margin_left: '4px',
-                                                margin_right: '4px',
-                                                border_left: 'none',
-                                                border_radius: '2px',
-                                                background: 'transparent',
                                                 condition: form => form && Object.prototype.hasOwnProperty.call(form, group.groupKey)
                                                     ? form[group.groupKey] !== false
                                                     : isOpen
@@ -64556,6 +68785,7 @@ ${stochasticAlpha
                                 if (uniformEnumOptions) {
                                     addGroupedUniformControl(uniName, materialFormDesign.enum({
                                         label: resolvedLabel + ':',
+                                        inline_label: true,
                                         value: String(Number(uni.value) || 0),
                                         options: uniformEnumOptions,
                                         resettable: true,
@@ -64780,10 +69010,11 @@ ${stochasticAlpha
             };
 
             let materialPanelRefreshFrame = null;
+            const materialInspectorAcceptsRefresh = () => !!window.Project && Project.mode === 'render';
             const requestMaterialInstancePanelUpdate = () => {
                 if (
                     ShaderEngine.isUnloading ||
-                    !window.Project ||
+                    !materialInspectorAcceptsRefresh() ||
                     !Project.parsed ||
                     Blockbench.hasFlag('switching_project') ||
                     materialPanelRefreshFrame !== null
@@ -64795,6 +69026,7 @@ ${stochasticAlpha
                     if (
                         ShaderEngine.isUnloading ||
                         scheduledProject !== window.Project ||
+                        !materialInspectorAcceptsRefresh() ||
                         !Project?.parsed ||
                         Blockbench.hasFlag('switching_project')
                     ) return;
@@ -64888,9 +69120,14 @@ ${stochasticAlpha
                             },
                             icon: {
                                 label: 'shader_architect.material_panel.instance_icon',
-                                type: 'icon_select',
+                                type: 'compact_select', expand: true, show_value_text: true,
                                 value: initialIcon,
-                                placeholder: 'texture',
+                                options: Object.fromEntries(MATERIAL_OVERRIDE_ICON_PRESETS.map(option =>
+                                    [option.icon, { name: tl(option.label), icon: option.icon }])),
+                                icon_grid: {
+                                    options: MATERIAL_OVERRIDE_ICON_PRESETS.map(option => ({ ...option, label: tl(option.label) })),
+                                    label: tl('shader_architect.material_panel.icon_preset.custom')
+                                },
                                 description: 'shader_architect.material_panel.instance_icon.desc'
                             },
                             icon_color: {
@@ -65041,6 +69278,10 @@ ${stochasticAlpha
                 requestMaterialInstancePanelUpdate();
             });
             deletables.push(materialPanelSelectionListener);
+            deletables.push(Blockbench.on('select_mode', () => {
+                if(materialInspectorAcceptsRefresh()) requestMaterialInstancePanelUpdate();
+                else {cancelShaderWarmupFrame(materialPanelRefreshFrame);materialPanelRefreshFrame=null;}
+            }));
             deletables.push(Blockbench.on('lightflow_scene_link_material_scope_changed', requestMaterialInstancePanelUpdate));
 
             let materialInstancesListener = Blockbench.on('shader_architect_material_instances_changed', (event) => {
@@ -65354,7 +69595,7 @@ ${stochasticAlpha
                                 name: 'shader_architect.material_panel.change_icon',
                                 children: window.LightManagerUI.GridMenu.iconItems(iconEditors, {
                                     id: `sa_override_icon_${instance.id}`,
-                                    options: MATERIAL_OVERRIDE_ICON_PRESETS.map(option => ({...option, label: tl(option.label)})),
+                                    options: MaterialManager.getMaterialOverrideIconPresets(),
                                     value: MaterialManager.normalizeMaterialInstanceIcon(instance.icon),
                                     label: tl('shader_architect.material_panel.icon_preset.custom'),
                                     color: MaterialManager.getMaterialInstanceIconColorCSS(instance.iconColor),
@@ -65502,11 +69743,16 @@ ${stochasticAlpha
                     elements: ['_sa_properties_info_label_', '_sa_instance_menu'], gap: '4px',
                     flex: { _sa_properties_info_label_: '1 1 0', _sa_instance_menu: '0 0 30px' }
                 },
-                ...Object.entries(MATERIAL_PANEL_GROUP_TOGGLES).map(([group,toggle])=>({
-                    elements:[MaterialManager.getUniformGroupFormKey(group),toggle],gap:'2px',class_name:'sa-material-effect-heading',
-                    flex:{[MaterialManager.getUniformGroupFormKey(group)]:'1 1 0',[toggle]:'0 0 28px'}
-                }))
+                {
+                    elements: ['_sa_uniform_search', '_sa_show_advanced_uniforms'], gap: '5px',
+                    class_name: 'sa-material-find lf-advanced-search',
+                    flex: { _sa_uniform_search: '1 1 0', _sa_show_advanced_uniforms: '0 0 32px' }
+                },
+                ...Object.entries(MATERIAL_PANEL_GROUP_TOGGLES).map(([group,toggle])=>
+                    materialFormDesign.effectHeading(MaterialManager.getUniformGroupFormKey(group), toggle, 'sa-material-effect-heading'))
             ]);
+            const disclosureCards = window.LightManagerUI.installDisclosureCards?.(materialPropertiesPanel.form, MATERIAL_UNIFORM_GROUP_FORM_PREFIX);
+            if (disclosureCards) deletables.push(disclosureCards);
             window.LightManagerUI.workspace?.register(materialPropertiesPanel);
 
             const materialPropertiesFormListener = materialPropertiesPanel.form.on('change', ({ result, changed_keys }) => {
@@ -65545,6 +69791,7 @@ ${stochasticAlpha
                             (isToonOutline && group === 'outline' ? 'outline' : getMaterialPanelCategory(group))
                                 === materialPropertiesCategory;
                     }
+                    materialPropertiesPanel.form.update();
                     materialPropertiesPanel.form.form_data?._sa_uniform_search?.applyFilter?.();
                     node.scrollTop=materialPanelScrollPositions.get(materialPropertiesCategory)||0;
                     return;
@@ -65694,12 +69941,8 @@ ${stochasticAlpha
             const materialPanelStyle = Blockbench.addCSS(`
                 #panel_material_properties .form_bar__sa_instance_context { padding:0 6px 2px; }
                 #panel_material_properties .form_bar__sa_category { position:sticky;top:0;z-index:7;background:var(--color-ui) !important;box-shadow:0 3px 0 var(--color-ui); }
-                #panel_material_properties .light_manager_panel_search_bar { top:35px !important;z-index:6; }
-                #panel_material_properties .form_bar__sa_show_advanced_uniforms { padding:0 4px 3px !important; }
-                #panel_material_properties .form_bar__sa_show_advanced_uniforms .custom_checkbox { min-height:28px !important;height:28px !important;padding:0 4px !important; }
-                #panel_material_properties .sa-material-effect-heading { flex-wrap:nowrap !important; }
-                #panel_material_properties .sa-material-effect-heading > .dialog_bar:last-child:not(:first-child) { width:28px !important;min-width:28px !important;padding:0 !important; }
-                #panel_material_properties .sa-material-effect-heading > .dialog_bar:last-child:not(:first-child) .custom_checkbox { min-height:30px !important;height:30px !important;padding:0 !important; }
+                #panel_material_properties .sa-material-find { position:sticky;top:35px;z-index:6;align-items:center !important;background:var(--color-ui) !important; }
+                #panel_material_properties .lf-switch > span > span { color:var(--color-subtle_text) !important; }
                 #panel_material_properties .form_bar__sa_scope .horizontal_select_btn {
                     width: auto !important;
                     min-width: 0 !important;
@@ -66123,8 +70366,10 @@ ${stochasticAlpha
                 deferredShaderArchitectLightManagerInit = null;
             }
             ShaderEngine.isUnloading = true;
+            destroyIdleWorkspaceRenderer();
             window.LightManagerUI?.workspace?.unregister?.(materialPropertiesPanel);
             LightflowAnimationRuntime.dispose();
+            LightflowFramePipeline.removeProjectThumbnailHook();
             LightflowFramePipeline.dispose();
             ShaderEngine.restoreNativePreviewLights();
             ShaderEngine.beginProjectLifecycle(null, { force: true });

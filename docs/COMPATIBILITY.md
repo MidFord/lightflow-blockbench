@@ -1,10 +1,14 @@
 # Will my scene travel?
 
-[Module minimums and dependencies](MODULES.md) · [Backup and rollback](INSTALLATION.md#roll-back)
+[Module requirements](MODULES.md) · [Pack a Scene Bundle](SCENE_LINKS.md#move-the-scene) · [Backup and rollback](INSTALLATION.md#roll-back)
 
 **Sending the finished picture?** [Save a PNG](FIRST_RENDER.md#save-the-png) or [export a clip](MOTION.md). No one needs the plugins to view that result. **Sending an editable set?** Include the project files and the settings that made the shot. A saved render isn't a backup.
 
 Use Blockbench Desktop with WebGL for local projects. Web can install from a URL, but browser storage, file permissions and available encoders differ. The minimum versions describe plugin registration. They don't predict how large a scene your GPU can draw.
+
+For a set with Terrain and many linked actors, edit in Classic. Rendercraft can stall while preparing its first frame or lose the graphics context. Try one actor and a small output before switching the entire set.
+
+## What to send and what to test
 
 | Keep | Check on the destination |
 | --- | --- |

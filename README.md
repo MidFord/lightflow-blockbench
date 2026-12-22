@@ -1,93 +1,66 @@
 # Lightflow for Blockbench
 
-**Bring your models to light.**
-
-Lightflow is a creative rendering toolkit built for [Blockbench](https://www.blockbench.net/). From a simple character to a carefully staged scene, it helps you tell a story with **light, shadows, materials, atmosphere, and a final render**—right where you made your model.
+<p align="center">
+  <a href="README.0.2.0.md"><img src="assets/readme/0.2.0/release-media/brand/logo/lightflow-reframed.webp" width="500" alt="Lightflow: Reframed"></a>
+</p>
 
 <p align="center">
-  <img src="assets/lightflow_beta_showcase.png" width="480" alt="An early Lightflow showcase render: a grassy Minecraft-style block with a small red flower, softly lit against a bright blue sky.">
+  <a href="docs/GALLERY.md"><img src="assets/readme/0.2.0/hero/night-time-lightflow.webp" width="680" alt="Steve raises a sword over a crowd of zombies beside a yellow lantern under a starry sky."></a><br>
+  <sub><b>Night Time: Fireworks</b> · Rendercraft in Blockbench · No external post-processing</sub>
 </p>
-<p align="center"><sub>Artwork from an early Lightflow preview. The renderer and its visual identity continue to evolve.</sub></p>
 
-<p align="center">
-  <a href="https://github.com/MidFord/lightflow-blockbench/releases"><img alt="GitHub releases" src="https://img.shields.io/badge/Get%20Lightflow-Releases-2ea6a6?style=flat-square"></a>
-  <a href="docs/INSTALLATION.md"><img alt="Installation guide" src="https://img.shields.io/badge/Install-with%20Lightflow%20Hub-3b82f6?style=flat-square"></a>
-  <a href="LICENSE"><img alt="License Apache 2.0" src="https://img.shields.io/badge/License-Apache%202.0-6b7280?style=flat-square"></a>
-</p>
+I made Lightflow for that moment when the model is finished and the picture in my head still looks better. Now I can move the light, paint the sky and save the shot as a PNG without leaving [Blockbench](https://www.blockbench.net/). It's free and open source.
+
+**[Install or update](#start-here)** · **[Make your first PNG](docs/FIRST_RENDER.md)** · **[See Reframed 0.2.0](README.0.2.0.md)** · **[Artist manual](docs/README.md)**
+
+## Start here
+
+For a still, all you need is Blockbench **4.9 or newer**, WebGL and the five essentials. Desktop is the easiest place to start.
+
+1. In [GitHub Releases](https://github.com/MidFord/lightflow-blockbench/releases), open **v0.2.0 → Assets**. Download and extract **`lightflow-0.2.0.zip`**. It's not the automatic **Source code** ZIP.
+2. In Blockbench, go to **File → Plugins → Load Plugin from File** and choose the extracted **`lightflow_hub.js`**.
+3. Open **Tools → Lightflow Hub → Installation and updates → Local folder → Choose folder**. Choose the folder containing **`lightflow.manifest.json`**, with **`dist`** still inside. Then go to **Home → Install essentials**.
+
+**Already on Lightflow 0.1.0?** [Back up and upgrade a copy of your scene](docs/INSTALLATION.md#upgrade-from-the-first-preview). On **Web**, or if you'd rather update through GitHub, [use the online Hub instructions](docs/INSTALLATION.md#install-or-update-through-hub).
 
 ## A little more than a viewport
 
-Sometimes a model is finished, but the image doesn't feel finished yet. Maybe the shadows aren't telling the right story, the world needs a sunset, or the final shot deserves a little more atmosphere.
+<p align="center">
+  <img src="assets/readme/0.2.0/dummy/captures/torch-lighting.gif" width="600" alt="Dummy raises a torch; the light reaches his face."><br>
+  <sub>Light the model, shape the shadow and decide what belongs in the frame.</sub>
+</p>
 
-That's what I'm building Lightflow for: a way to go from **"I made this"** to **"this is how I imagined it"** without leaving Blockbench.
+You can keep a model simple or build the whole shot: linked characters, editable terrain, a sky that changes with the light, materials that make individual faces behave differently, cameras and a final image. [See what changed in Reframed](README.0.2.0.md).
 
-With Lightflow, you can:
+## Your first render
 
-- **Shape the lighting.** Place and aim lights, soften shadows, and make the important details stand out.
-- **Find your look.** Work with stylized and PBR-inspired materials, including Lightflow and Rendercraft.
-- **Build the mood.** Create skies, day-and-night lighting, clouds, fog, and light shafts.
-- **Finish the shot.** Adjust composition, color, and Bloom, then export a high-resolution image.
-- **Explore more.** Optional tools for camera sequences, shader graphs, linked scenes, and structure/terrain workflows are also in development.
+[![A simple cream-colored block with a red stripe casts a shadow across its floor.](assets/readme/0.2.0/release-media/first/plinth.webp)](docs/FIRST_RENDER.md)
 
-Lightflow focuses on **real-time, artist-friendly rendering**. It's not an offline path tracer; the idea is to give you creative control while you keep working in the editor you know.
+Two cubes, one light, one shadow that actually touches the floor. [Follow the guide from an empty project to an HD PNG](docs/FIRST_RENDER.md), then try it on a model you already like.
 
-## Get started in a few minutes
+## What are you making?
 
-Start here: **[Artist manual](docs/README.md)** · **[Presentation files](docs/PRESENTATION.md#presentation-files)** · **[Install and releases](docs/INSTALLATION.md)**
-
-The easiest way to install and manage Lightflow is with **Lightflow Hub**.
-
-1. Install [Lightflow Hub v1.0.1](https://github.com/MidFord/lightflow-blockbench/releases/tag/lightflow-hub-v1.0.1) using the [step-by-step installation guide](docs/INSTALLATION.md).
-2. In Blockbench, open **Tools → Lightflow Hub** and install the recommended modules from the **Stable** channel.
-3. Open a model and follow [Your first Lightflow render](docs/FIRST_RENDER.md) to build your first scene.
-
-**You'll need:** Blockbench 4.9 or newer and a WebGL-capable GPU. Blockbench Desktop is recommended, especially for demanding renders. Some optional modules need newer versions of Blockbench.
-
-> **Which version should I install?** The [v0.1.0 suite preview](https://github.com/MidFord/lightflow-blockbench/releases/tag/v0.1.0) is a frozen pre-release snapshot. Meanwhile, `main` is where the next generation of Lightflow is being developed, currently targeting `0.2.0-rc.1`. The Hub's **Stable** channel is the safer starting point; choose **Main** only if you want to try development builds. [Read about the channels](docs/INSTALLATION.md).
-
-## Made of small tools that work together
-
-You can start with the essentials and bring in other modules as your project needs them.
-
-| Module | What it brings to your scene |
+| I want to… | Start here |
 | --- | --- |
-| **Light Manager** | Place lights, control their shadows, and animate lighting |
-| **Shader Architect** | Create and assign Lightflow, Rendercraft, and other materials |
-| **Lightflow Environment** | Skies, the sun and moon, changing time of day, and clouds |
-| **Lightflow Atmosphere** | Mist, atmospheric volumes, and light shafts |
-| **Studio Render** | Final composition, effects, and high-resolution image export |
+| Light my model or change the mood | [Lights and shadows](docs/WORKFLOWS.md#lights-and-shadows) · [Sky and fog](docs/WORKFLOWS.md#sky-and-fog) |
+| Make one part glow, lose its bevel or ignore the lights | [Material Overrides](docs/MATERIALS.md) |
+| Invent a finish I can use again | [Material Studio](docs/MATERIAL_STUDIO.md) · [Visual Shader Graph](docs/GRAPH.md) (Beta) |
+| Put two characters in one shot | [Scene Links](docs/SCENE_LINKS.md#pose-a-player) · [Designer controls](docs/DESIGNER.md) · [Skin Workshop](docs/SKINS.md) |
+| Edit the ground under my characters | [Terrain Render](docs/TERRAIN.md) (Beta) |
+| Frame a thumbnail or make a short clip | [Studio Render](docs/WORKFLOWS.md#frame-and-export) · [Cinematic](docs/MOTION.md) (Experimental) |
 
-There are also **optional and experimental tools** such as Lightflow Cinematic, Visual Shader Graph, Scene Links, and Lightflow Terrain Render. Their maturity and requirements vary; they are not all part of the frozen Stable preview.
+Hub installs **Light Manager, Shader Architect, Environment, Atmosphere** and **Studio Render** as the essentials. Add the rest when a shot asks for them. [See where each tool lives and what it needs](docs/MODULES.md). Scene Links and Designer require Desktop. Lightflow renders *in* Blockbench; exporting a model to a game doesn't take the renderer with it.
 
-[Explore every module →](docs/MODULES.md)
+## Made with Lightflow
 
-## Learn and create
+[![Players scatter through the yellow corridors of The Backrooms as a spider drops from above.](assets/readme/0.2.0/gallery/the-backrooms.webp)](docs/GALLERY.md)
 
-| Where to go | What you'll find |
-| --- | --- |
-| [Install Lightflow](docs/INSTALLATION.md) | Installation, updates, and release channels |
-| [Make your first render](docs/FIRST_RENDER.md) | A friendly walkthrough from first light to final image |
-| [Try different workflows](docs/WORKFLOWS.md) | Ideas for cinematic, outdoor, product, and atmospheric scenes |
-| [Explore the modules](docs/MODULES.md) | Each tool, its purpose, and its dependencies |
-| [Troubleshooting](docs/TROUBLESHOOTING.md) | Solutions for common issues and performance problems |
-| [Full documentation](docs/README.md) | More guides, technical details, and historical notes |
+*The Backrooms*. If you'd rather stay somewhere warm, [there's a treehouse in the gallery](docs/GALLERY.md), too.
 
-## Building Lightflow in the open
+## Show me what you're making
 
-Lightflow is an evolving project. There are still things to improve, experiments to validate, and ideas I want to explore. I care about making it **useful, approachable, visually consistent, and enjoyable to create with**.
+If something looks wrong, try [Troubleshooting](docs/TROUBLESHOOTING.md) or [open an issue](https://github.com/MidFord/lightflow-blockbench/issues) with your versions, a screenshot and the smallest scene you can share. If something looks right, I want to see that too. I'm [@ford_mid_wells](https://x.com/ford_mid_wells). ♡
 
-Found a bug? Have an idea? Made something you want to show?
+**Created by MidFord.** [Artwork and credits](assets/PROVENANCE.md) · [Apache 2.0](LICENSE) · [Notice](NOTICE) · [Third-party licenses](THIRD_PARTY_NOTICES.md)
 
-**[Open an issue or share feedback →](https://github.com/MidFord/lightflow-blockbench/issues)**
-
-If you're interested in helping develop Lightflow, start with the [contribution guide](CONTRIBUTING.md) and [developer documentation](docs/DEVELOPMENT.md). The repository keeps its installable JavaScript entry points at their established paths for compatibility with Blockbench and Lightflow Hub.
-
-You can also follow the project at [@ford_mid_wells](https://x.com/ford_mid_wells).
-
-## License
-
-Lightflow is licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for legal attribution and project affiliations.
-
-Lightflow is an independent community project and is not affiliated with or endorsed by Blockbench, Mojang Studios, or Microsoft. Minecraft and related trademarks belong to their respective owners.
-
-**Created by MidFord.**
+Lightflow is an independent project. Blockbench, Mojang Studios and Microsoft don't sponsor or endorse it. Their names and trademarks belong to their respective owners.

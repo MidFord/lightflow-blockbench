@@ -2,6 +2,7 @@
     'use strict';
 
     const PLUGIN_ID = 'studio_render';
+    if (globalThis.LightflowLifecycle?.reuseStartupFile?.(PLUGIN_ID)) return;
     const STORAGE_KEY = 'studio_render.settings';
     const FRAME_STORAGE_KEY = 'studio_render.frame';
     const PROJECT_CAMERA_PRESETS_PROPERTY = 'studio_render_camera_presets_json';
@@ -208,12 +209,16 @@
         vignette: 0.0,
         zoom: null,
         destination: 'preview',
-        file_name: 'studio_render'
+        file_name: 'studio_render',
+        credit_text: ''
     };
 
+    const selectedStudioShots = new WeakMap();
+    let previousOutputName = '';
     let exportAction;
     let quickRenderAction;
     let reopenRenderAction;
+    let exportPassesAction;
     let cancelRenderAction;
     let frameAction;
     let resetFrameAction;
@@ -334,7 +339,8 @@
         const values = {
             LightManagerStudioRenderSession: true,
             LightManagerStudioRenderActive: true,
-            LightManagerStudioRenderPreview: preview
+            LightManagerStudioRenderPreview: preview,
+            LightManagerStudioLightVisibility: session.lightVisibility || null
         };
         session.windowFlags = Object.entries(values).map(([name, ownedValue]) => ({
             name,
@@ -761,6 +767,8 @@
             'studio_render.panel.composer': 'Output',
             'studio_render.workflow.camera': 'Camera & frame',
             'studio_render.workflow.save': 'Apply settings',
+            'studio_render.workflow.file_details': 'File details',
+            'studio_render.workflow.credits': 'Credits',
             'studio_render.workflow.quality': 'Quality',
             'studio_render.workflow.draft': 'Draft · 1 sample',
             'studio_render.workflow.standard': 'Balanced · 4 samples',
@@ -801,7 +809,31 @@
             'studio_render.workflow.more_output': 'Performance & helpers',
             'studio_render.workflow.essentials': 'Essentials',
             'studio_render.workflow.advanced': 'Advanced',
+            'studio_render.workflow.advanced_controls': 'Show more settings without changing active effects.',
             'studio_render.workflow.output': 'Output',
+            'studio_render.doctor.title': "Render Doctor",
+            'studio_render.doctor.action': "Check output",
+            'studio_render.doctor.copy': "Copy report",
+            'studio_render.doctor.copied': "Diagnostic report copied.",
+            'studio_render.doctor.copy_failed': "Could not copy the report.",
+            'studio_render.doctor.ready': "No blockers found. No test render was run.",
+            'studio_render.doctor.size': "The image exceeds the output pixel limit. Reduce the resolution or output scale.",
+            'studio_render.doctor.viewport': "Open a 3D viewport for this project and check again.",
+            'studio_render.doctor.context': "The viewport has no working WebGL context. Check that the model is visible before exporting.",
+            'studio_render.doctor.clipboard': "PNG clipboard is unavailable. Choose Save PNG or Preview.",
+            'studio_render.doctor.busy': "Wait for the current render to finish or cancel it.",
+            'studio_render.doctor.texture': "Open a project or choose another output destination.",
+            'studio_render.doctor.software': "WebGL is using software rendering. Check GPU acceleration before a large render.",
+            'studio_render.doctor.module': "An installed Lightflow module is incompatible with this Blockbench. Check it in Hub.",
+            'studio_render.doctor.source': "Some installed modules do not match the selected Hub source. Check versions before updating.",
+            'studio_render.doctor.rate_limit': "Hub hit a GitHub rate limit. Wait before retrying in Hub.",
+            'studio_render.doctor.not_found': "Hub did not find the selected catalog (404). Check its channel, branch or tag.",
+            'studio_render.doctor.timeout': "The last Hub request timed out. Retry when the connection is stable.",
+            'studio_render.doctor.offline': "Hub could not reach the catalog. Check the connection.",
+            'studio_render.doctor.unavailable': "The last Hub catalog request failed. Review its source in Hub.",
+            'studio_render.doctor.tile': "Estimated tile width",
+            'studio_render.doctor.rgba': "One uncompressed image buffer",
+            'studio_render.doctor.disk': "Free space in the save destination is not checked.",
             'studio_render.workflow.image': 'Image',
             'studio_render.workflow.preview_off': 'Bloom is enabled for export, but its viewport preview is off.',
             'studio_render.workflow.preview_on': 'Bloom preview enabled · Export uses final quality.',
@@ -836,7 +868,11 @@
             'studio_render.field.gpu': 'GPU',
             'studio_render.field.gpu_renderer': 'Renderer',
             'studio_render.field.destination': 'After Render',
-            'studio_render.field.file_name': 'File Name',
+            'studio_render.field.file_name': 'File name',
+            'studio_render.field.project_file_name': 'File name · project',
+            'studio_render.field.preset_file_name': 'File name · preset',
+            'studio_render.field.restore_name': 'Use previous name',
+            'studio_render.message.name_not_saved': 'The camera library could not be read. Check the project before saving a render name.',
             'studio_render.group.camera': 'Camera',
             'studio_render.group.camera_presets': 'Project Camera Presets',
             'studio_render.group.output': 'Output',
@@ -978,12 +1014,19 @@
             'studio_render.text.empty': 'Enter some text first.',
             'studio_render.text.filter': 'Texture filtering',
             'studio_render.text.font': 'Font',
-            'studio_render.text.font_import_failed': 'Could not import the font. Use a valid TTF, OTF or WOFF file up to 4 MB.',
+            'studio_render.text.font_import_failed': 'Could not import the font. Use a valid TTF, OTF, WOFF or WOFF2 file up to 4 MB.',
             'studio_render.text.font_library': 'Font Library',
             'studio_render.text.font_library_desc': 'Import fonts available to all Lightflow projects on this device.',
             'studio_render.text.font_library_empty': 'No custom fonts imported yet.',
-            'studio_render.text.font_library_hint': 'Import fonts licensed for your intended use. The library is shared across projects in this Blockbench profile.',
+            'studio_render.text.font_library_hint': 'Import a licensed TTF, OTF, WOFF or WOFF2 up to 4 MB. Fonts stay in this Blockbench profile.',
             'studio_render.text.font_library_local': 'Imported fonts',
+            'studio_render.text.remove_font': 'Remove selected font…',
+            'studio_render.text.confirm_remove_font': 'Remove font',
+            'studio_render.text.remove_font_hint': 'This removes the font from this profile only. Text using it will use a fallback until you reimport the same file.',
+            'studio_render.text.font_removed': 'Font removed from this profile.',
+        'studio_render.text.font_from_project': 'Project font',
+        'studio_render.text.font_export_fallback': 'Using Sans Serif instead of',
+        'studio_render.text.font_mismatch': 'This file doesn’t match. Choose the original font file.',
             'studio_render.text.font_storage_failed': 'Could not access the local font library. Check that Blockbench can store local data.',
             'studio_render.text.glow': 'Glow',
             'studio_render.text.glow_radius': 'Radius (% of font size)',
@@ -991,7 +1034,9 @@
             'studio_render.text.import_font': 'Import font…',
             'studio_render.text.left': 'Left',
             'studio_render.text.local_font': 'Local font',
-            'studio_render.text.local_hint': 'Local fonts come from this Blockbench profile’s library. Import the same file on another device to restore it there.',
+            'studio_render.text.local_hint': 'This font stays in this Blockbench profile, not in the project.',
+            'studio_render.text.font_search': 'Search fonts',
+            'studio_render.text.font_missing_hint': 'Missing font. Preview and export use Sans Serif. Import the original file to restore it.',
             'studio_render.text.missing_font': 'Unavailable',
             'studio_render.text.nearest': 'Nearest (pixelated)',
             'studio_render.text.outline': 'Outline',
@@ -1117,6 +1162,8 @@
             'studio_render.panel.composer': 'SALIDA',
             'studio_render.workflow.camera': 'Cámara y encuadre',
             'studio_render.workflow.save': 'Aplicar ajustes',
+            'studio_render.workflow.file_details': 'Detalles del archivo',
+            'studio_render.workflow.credits': 'Créditos',
             'studio_render.workflow.quality': 'Calidad',
             'studio_render.workflow.draft': 'Borrador · 1 muestra',
             'studio_render.workflow.standard': 'Equilibrada · 4 muestras',
@@ -1157,7 +1204,31 @@
             'studio_render.workflow.more_output': 'Rendimiento y ayudas',
             'studio_render.workflow.essentials': 'Básicos',
             'studio_render.workflow.advanced': 'Avanzados',
+            'studio_render.workflow.advanced_controls': 'Muestra más ajustes sin cambiar los efectos activos.',
             'studio_render.workflow.output': 'Salida',
+            'studio_render.doctor.title': "Render Doctor",
+            'studio_render.doctor.action': "Comprobar salida",
+            'studio_render.doctor.copy': "Copiar informe",
+            'studio_render.doctor.copied': "Informe de diagnóstico copiado.",
+            'studio_render.doctor.copy_failed': "No se pudo copiar el informe.",
+            'studio_render.doctor.ready': "No se detectaron bloqueos. No se hizo un render de prueba.",
+            'studio_render.doctor.size': "La imagen supera el límite de píxeles. Reduce la resolución o la escala de salida.",
+            'studio_render.doctor.viewport': "Abre una vista 3D del proyecto y vuelve a comprobar.",
+            'studio_render.doctor.context': "La vista no tiene un contexto WebGL activo. Comprueba que el modelo se vea antes de exportar.",
+            'studio_render.doctor.clipboard': "No se puede copiar un PNG aquí. Elige Guardar PNG o Vista previa.",
+            'studio_render.doctor.busy': "Espera a que termine el render actual o cancélalo.",
+            'studio_render.doctor.texture': "Abre un proyecto o elige otro destino de salida.",
+            'studio_render.doctor.software': "WebGL está renderizando por software. Comprueba la aceleración por GPU antes de un render grande.",
+            'studio_render.doctor.module': "Un módulo instalado de Lightflow no es compatible con este Blockbench. Revísalo en Hub.",
+            'studio_render.doctor.source': "Algunos módulos instalados no coinciden con el origen seleccionado. Revisa sus versiones antes de actualizar.",
+            'studio_render.doctor.rate_limit': "Hub encontró un límite de GitHub. Espera antes de reintentar en Hub.",
+            'studio_render.doctor.not_found': "Hub no encontró el catálogo (404). Revisa el canal, la rama o la etiqueta.",
+            'studio_render.doctor.timeout': "La última consulta de Hub agotó el tiempo. Reintenta cuando la conexión sea estable.",
+            'studio_render.doctor.offline': "Hub no pudo conectar con el catálogo. Comprueba la conexión.",
+            'studio_render.doctor.unavailable': "Falló la última consulta al catálogo. Revisa el origen en Hub.",
+            'studio_render.doctor.tile': "Ancho de mosaico estimado",
+            'studio_render.doctor.rgba': "Un búfer de imagen sin comprimir",
+            'studio_render.doctor.disk': "No se comprobó el espacio libre del destino de guardado.",
             'studio_render.workflow.image': 'Imagen',
             'studio_render.workflow.preview_off': 'Bloom activo para exportar, pero su previsualización está desactivada.',
             'studio_render.workflow.preview_on': 'Bloom previsualizado · La exportación usa calidad final.',
@@ -1191,17 +1262,21 @@
             'studio_render.field.zoom': 'Distancia Focal',
             'studio_render.field.gpu': 'GPU',
             'studio_render.field.gpu_renderer': 'Renderer',
-            'studio_render.field.destination': 'Despues de Render',
-            'studio_render.field.file_name': 'Nombre de Archivo',
+            'studio_render.field.destination': 'Después de renderizar',
+            'studio_render.field.file_name': 'Nombre de archivo',
+            'studio_render.field.project_file_name': 'Nombre · proyecto',
+            'studio_render.field.preset_file_name': 'Nombre · toma',
+            'studio_render.field.restore_name': 'Usar nombre anterior',
+            'studio_render.message.name_not_saved': 'No se pudo leer la biblioteca de cámaras. Revisa el proyecto antes de guardar el nombre.',
             'studio_render.group.camera': 'Cámara',
             'studio_render.group.camera_presets': 'Presets de Cámara del Proyecto',
             'studio_render.group.output': 'Salida',
             'studio_render.group.frame': 'Marco',
             'studio_render.group.look': 'Aspecto',
             'studio_render.group.effects': 'Efectos Finales',
-            'studio_render.group.export': 'Exportacion',
+            'studio_render.group.export': 'Exportación',
             'studio_render.option.camera.view': 'Vista Actual',
-            'studio_render.option.camera_preset.none': 'Ningun Preset Seleccionado',
+            'studio_render.option.camera_preset.none': 'Ningún preset seleccionado',
             'studio_render.option.resolution.hd': 'HD - 1920 x 1080',
             'studio_render.option.resolution.uhd': '4K UHD - 3840 x 2160',
             'studio_render.option.resolution.dci_4k': '4K DCI - 4096 x 2160',
@@ -1224,11 +1299,11 @@
             'studio_render.option.gpu.software': 'Renderer por software',
             'studio_render.option.gpu.unknown': 'GPU desconocida',
             'studio_render.option.gpu.unavailable': 'Renderer WebGL no disponible',
-            'studio_render.option.area.full': 'Composicion Completa',
+            'studio_render.option.area.full': 'Composición completa',
             'studio_render.option.area.frame': 'Marco de Render',
             'studio_render.option.background.transparent': 'Transparente',
-            'studio_render.option.background.solid': 'Color Solido',
-            'studio_render.option.destination.preview': 'Abrir Preview',
+            'studio_render.option.background.solid': 'Color sólido',
+            'studio_render.option.destination.preview': 'Abrir vista previa',
             'studio_render.option.destination.save': 'Guardar PNG',
             'studio_render.option.destination.clipboard': 'Copiar PNG',
             'studio_render.option.destination.texture': 'Cargar como Textura',
@@ -1334,12 +1409,19 @@
             'studio_render.text.empty': 'Escribe un texto primero.',
             'studio_render.text.filter': 'Filtrado de textura',
             'studio_render.text.font': 'Fuente',
-            'studio_render.text.font_import_failed': 'No se pudo importar la fuente. Usa un TTF, OTF o WOFF válido de hasta 4 MB.',
+            'studio_render.text.font_import_failed': 'No se pudo importar la fuente. Usa un TTF, OTF, WOFF o WOFF2 válido de hasta 4 MB.',
             'studio_render.text.font_library': 'Biblioteca de fuentes',
             'studio_render.text.font_library_desc': 'Importa fuentes para todos los proyectos de Lightflow en este dispositivo.',
             'studio_render.text.font_library_empty': 'Aún no hay fuentes personalizadas.',
-            'studio_render.text.font_library_hint': 'Importa fuentes cuya licencia permita el uso que les darás. La biblioteca se comparte entre los proyectos de este perfil de Blockbench.',
+            'studio_render.text.font_library_hint': 'Importa un TTF, OTF, WOFF o WOFF2 con licencia de hasta 4 MB. Las fuentes quedan en este perfil de Blockbench.',
             'studio_render.text.font_library_local': 'Fuentes importadas',
+            'studio_render.text.remove_font': 'Quitar fuente seleccionada…',
+            'studio_render.text.confirm_remove_font': 'Quitar fuente',
+            'studio_render.text.remove_font_hint': 'Solo se quita la fuente de este perfil. Los textos que la usan mostrarán una fuente de respaldo hasta que vuelvas a importar el mismo archivo.',
+            'studio_render.text.font_removed': 'Fuente quitada de este perfil.',
+        'studio_render.text.font_from_project': 'Fuente del proyecto',
+        'studio_render.text.font_export_fallback': 'Sans Serif en lugar de',
+        'studio_render.text.font_mismatch': 'El archivo no coincide. Elige la fuente original.',
             'studio_render.text.font_storage_failed': 'No se pudo acceder a la biblioteca de fuentes. Comprueba que Blockbench pueda guardar datos locales.',
             'studio_render.text.glow': 'Resplandor',
             'studio_render.text.glow_radius': 'Radio (% del tamaño de fuente)',
@@ -1347,7 +1429,9 @@
             'studio_render.text.import_font': 'Importar fuente…',
             'studio_render.text.left': 'Izquierda',
             'studio_render.text.local_font': 'Fuente local',
-            'studio_render.text.local_hint': 'Las fuentes locales vienen de la biblioteca de este perfil de Blockbench. Importa el mismo archivo en otro dispositivo para recuperarlas allí.',
+            'studio_render.text.local_hint': 'La fuente se guarda en este perfil de Blockbench, no en el proyecto.',
+            'studio_render.text.font_search': 'Buscar fuentes',
+            'studio_render.text.font_missing_hint': 'Falta la fuente. La vista previa y la exportación usan Sans Serif. Importa el archivo original para recuperarla.',
             'studio_render.text.missing_font': 'No disponible',
             'studio_render.text.nearest': 'Nearest (pixelado)',
             'studio_render.text.outline': 'Contorno',
@@ -1397,6 +1481,12 @@
         const legacyViewportComposer = toNumber(stored.viewport_composer_revision, 0) < 2;
         const legacyBloomPipeline = toNumber(stored.bloom_pipeline_revision, 0) < 2;
         const settings = Object.assign({}, DEFAULT_SETTINGS, stored);
+        // Legacy names have no owner. Offer the original value for recovery,
+        // never infer a project from a path, title, or whichever tab opens first.
+        const previous = stored.previous_file_name || stored.file_name;
+        previousOutputName = typeof previous === 'string' && previous.trim() !== DEFAULT_SETTINGS.file_name ? previous.trim() : '';
+        delete settings.previous_file_name;
+        Object.assign(settings, getStudioOutputScope(selectedStudioShots.get(getActiveProject())));
         if (legacyBloomPipeline) {
             const migrateLegacyDefault = (key, previousValue, nextValue) => {
                 if (
@@ -1466,7 +1556,10 @@
     function saveSettings(settings) {
         currentSettings = Object.assign({}, settings);
         currentSettings.background_color = normalizeColor(currentSettings.background_color);
-        writeJSON(STORAGE_KEY, currentSettings);
+        const {file_name, camera_preset_id, ...shared} = currentSettings;
+        if (typeof Project !== 'undefined' && Project) selectedStudioShots.set(Project, camera_preset_id || '');
+        if (previousOutputName) shared.previous_file_name = previousOutputName;
+        writeJSON(STORAGE_KEY, shared);
     }
 
     function syncFrameAction() {
@@ -1522,7 +1615,7 @@
         // output/effect choices, including auto-crop when no frame is visible.
         const settings = StudioRenderFrame.node && StudioRenderFrame.stateOwner !== 'lightflow_cinematic'
             ? getFrameSettings() : currentSettings;
-        return normalizeFrameForm({...settings, angle_preset: 'view', zoom: null, camera_preset_id: ''});
+        return normalizeFrameForm({...settings, angle_preset: 'view', zoom: null, ...getStudioOutputScope('')});
     }
 
     function captureCurrentView() {
@@ -2117,6 +2210,7 @@
             },
             frame: normalizeFrameState(entry.frame),
             output: {
+                ...(typeof output.file_name === 'string' && output.file_name.trim() ? {file_name: output.file_name.trim()} : {}),
                 resolution_preset: RESOLUTION_PRESETS[output.resolution_preset] ? output.resolution_preset : 'custom',
                 resolution,
                 output_scale: clamp(toNumber(output.output_scale, 1), 0.1, 8),
@@ -2234,7 +2328,9 @@
         const elementType = 'lightflow_scene_text';
         const fonts = new Map();
         const localFonts = new Map();
+        const failedFonts = new Set();
         const loads = new Map();
+        const removingFonts = new Set();
         const rasters = new Map();
         const overlays = new Map();
         const linkedTexts = new Set();
@@ -2427,10 +2523,11 @@
             return new FontFace(family, bytes).load().then(async face => {
                 if (!enabled || generation !== current) return null;
                 if (persist && await persist() === false) return null;
-                if (!enabled || generation !== current) return null;
+                if (!enabled || generation !== current || removingFonts.has(id)) return null;
                 if (fonts.has(id)) return fonts.get(id);
                 document.fonts.add(face);
                 fonts.set(id, {...details, family, face});
+                if (failedFonts.delete(id)) requestFontNotice();
                 for (const element of textElements()) {
                     if (element.scene_text.font === id) controller.updateGeometry(element);
                 }
@@ -2443,6 +2540,7 @@
         }
 
         function loadFont(id) {
+            if (removingFonts.has(id)) return Promise.resolve(false);
             if (fonts.has(id) || id === 'sans') return Promise.resolve(true);
             if (loads.has(id)) return loads.get(id);
             const current = generation;
@@ -2461,6 +2559,13 @@
             }).catch(error => {
                 console.warn('[Studio Render] Could not load scene text font.', error);
                 return false;
+            }).then(ok => {
+                if (!ok && enabled && generation === current && !fonts.has(id) && id.startsWith('local-')) {
+                    failedFonts.add(id);
+                    requestFontNotice();
+                    if (textPanelOwner?.scene_text.font === id) textPanel?.form?.update?.();
+                }
+                return ok;
             });
             loads.set(id, promise);
             return promise;
@@ -2576,10 +2681,15 @@
             return Number.isFinite(value) ? Math.max(0.001, value) : 1;
         }
 
+        const designerTextPreviews=new WeakMap();
+        function effectiveSceneText(element) {
+            const entry=element.textConfig();
+            return designerTextPreviews.has(element)?{...entry,text:designerTextPreviews.get(element)}:entry;
+        }
         function syncRenderable(element) {
             const node = element.mesh;
             if (!enabled || !node) return;
-            syncTextNode(node, element.textConfig(), element.scale);
+            syncTextNode(node, effectiveSceneText(element), element.scale);
         }
 
         function syncTextNode(node, entry, scale) {
@@ -2617,6 +2727,22 @@
 
         const linkedTextBridge = {
             normalize,
+            setDesignerPreview(element, value) {
+                if (!(element instanceof ElementType)) return;
+                const mesh=element.mesh;
+                const previous=designerTextPreviews.get(element);
+                designerTextPreviews.set(element,String(value));
+                if(enabled&&mesh)syncTextNode(mesh,effectiveSceneText(element),element.scale);
+                scheduleRefresh();
+                return ()=>{
+                    if(previous===undefined)designerTextPreviews.delete(element);
+                    else designerTextPreviews.set(element,previous);
+                    // Project is temporarily unset while Blockbench switches tabs.
+                    // Restore the exact mesh captured from the outgoing project.
+                    if(enabled&&mesh)syncTextNode(mesh,effectiveSceneText(element),element.scale);
+                    scheduleRefresh();
+                };
+            },
             mount(node, entry, scale, project) {
                 const linked = {node, entry, scale, project};
                 linkedTexts.add(linked);
@@ -2690,18 +2816,21 @@
         }
 
 
-        function visibleOverlayEntries(project) {
+        function visibleOverlayEntries(project, shotOptions = null) {
             if (!project || project !== getActiveProject()) return [];
             const hasLinkedOverlay = [...linkedTexts].some(linked => linked.project === project && linked.entry.mode === 'overlay');
             if (!hasLinkedOverlay && !textElements(project).some(element => element.scene_text.mode === 'overlay')) return [];
             const entries = [];
             const append = entry => {
-                if (entry.mode === 'overlay' && entry.text.trim()) entries.push(entry);
+                if (entry.mode!=='overlay')return;
+                if(shotOptions?.overlay_text && Object.hasOwn(shotOptions.overlay_text,entry.id))
+                    entry={...entry,text:shotOptions.overlay_text[entry.id]};
+                if(entry.text.trim())entries.push(entry);
             };
             function visit(elements) {
                 for (const element of elements) {
                     if (element.visibility === false) continue;
-                    if (element.type === elementType) append(element.textConfig());
+                    if (element.type === elementType) append(effectiveSceneText(element));
                     if (hasLinkedOverlay && element.type === 'lightflow_scene_instance') {
                         for (const entry of window.LightflowSceneLinks?.visibleSceneTextOverlays?.(element) || []) append(entry);
                     }
@@ -2712,16 +2841,26 @@
             return entries;
         }
 
-        function overlayLayers(project) {
-            return visibleOverlayEntries(project).map(entry => {
+        function overlayLayers(project, shotOptions = null) {
+            if(!project||project!==getActiveProject())return [];
+            const layers=visibleOverlayEntries(project,shotOptions).map(entry => {
                 void loadFont(entry.font);
                 return {entry, image: rasterize(entry)};
             });
+            if(shotOptions?.subtitle){
+                const entry=normalize({id:'lightflow-cinema-shot-subtitle',text:shotOptions.subtitle,
+                    mode:'overlay',font:'sans',color:'#ffffff',align:'center',screenPosition:[50,92],
+                    screenAnchor:'bc',screenSnap:false,screenSize:5,effects:{outline:{enabled:true,size:3,color:'#202020'}}});
+                layers.push({entry,image:rasterize(entry),cinemaSubtitle:true});
+            }
+            return layers;
         }
 
         function refreshOverlay() {
             if (!enabled) return;
-            const layers = overlayLayers(previewProject);
+            const ids=window.LightflowCinematic?.previewTextLayers;
+            const options=window.LightflowCinematic?.previewLayerOptions;
+            const layers = overlayLayers(previewProject,options).filter(layer=>layer.cinemaSubtitle||!ids||ids.includes(layer.entry.id));
             const previews = layers.length ? [...collectStudioRenderPreviews()].filter(preview =>
                 preview.canvas?.parentElement === preview.node && preview.node?.isConnected) : [];
             for (const [preview, canvas] of overlays) {
@@ -3066,7 +3205,44 @@
             dialog = null;
         }
 
-        function selectLocalFont(callback) {
+        // Only show the warning for text that contributes to this scene. Linked
+        // 3D nodes inherit visibility from their runtime ancestors; overlays
+        // have a different visibility path, shared with the export compositor.
+        function missingVisibleFonts() {
+            const missing = new Map(), project = getActiveProject();
+            if (!enabled || !project || !failedFonts.size) return missing;
+            const include = entry => {
+                if (entry?.text?.trim() && failedFonts.has(entry.font)) {
+                    missing.set(entry.font, entry.fontName || entry.font.slice(6, 14));
+                }
+            };
+            for (const entry of visibleOverlayEntries(project)) include(entry);
+            const visible = node => {
+                for (let parent = node; parent; parent = parent.parent) {
+                    if (parent.visible === false || parent.visibility === false) return false;
+                }
+                return true;
+            };
+            for (const element of textElements(project)) {
+                if (element.scene_text.mode !== 'overlay' && visible(element)) include(effectiveSceneText(element));
+            }
+            for (const linked of linkedTexts) {
+                if (linked.project === project && linked.entry.mode !== 'overlay' && visible(linked.node)) include(linked.entry);
+            }
+            return missing;
+        }
+
+        let fontNoticeQueued = false;
+        function requestFontNotice() {
+            if (fontNoticeQueued || !enabled || (!activeDialog && !StudioRenderFrame.toolbar)) return;
+            fontNoticeQueued = true;
+            queueMicrotask(() => {
+                fontNoticeQueued = false;
+                if (enabled) updateStudioFontNotice();
+            });
+        }
+
+        function selectLocalFont(callback, required = null) {
             const input = document.createElement('input');
             input.type = 'file';
             input.accept = '.ttf,.otf,.woff,.woff2';
@@ -3080,6 +3256,10 @@
                     const hash = new Uint8Array(await window.crypto.subtle.digest('SHA-256', bytes));
                     const id = 'local-' + [...hash.slice(0, 20)].map(value => value.toString(16).padStart(2, '0')).join('');
                     if (!enabled || generation !== current) return;
+                    if (required && !required.has(id)) {
+                        Blockbench.showQuickMessage(label('font_mismatch'), 3500);
+                        return;
+                    }
                     const name = localFonts.get(id) || file.name.replace(/\.[^.]+$/, '').slice(0, 100);
                     const font = await installFont(id, {name}, bytes, () => saveLocalFont({id, name, bytes}).catch(error => {
                         if (enabled && generation === current) Blockbench.showQuickMessage(label('font_storage_failed'), 3500);
@@ -3089,11 +3269,150 @@
                     localFonts.set(id, name);
                     loads.delete(id);
                     callback(id);
+                    // The library and the export dialog can import a face while
+                    // an inspector with a snapshot of the old list stays open.
+                    if (enabled && generation === current && textPanelOwner) syncTextPanel(true);
                 } catch (error) {
                     if (enabled && generation === current) Blockbench.showQuickMessage(label('font_import_failed'), 3500);
                 }
             }, {once: true});
             input.click();
+        }
+
+        const missingFont = id => !!id?.startsWith('local-') && (!localFonts.has(id) || failedFonts.has(id));
+
+        // Show examples only while their rows are visible. Browsing a long library
+        // must not decode every font in the profile or change the user's selection.
+        function decorateFontMenu(root, options) {
+            const paint = async row => {
+                const id = row.getAttribute('menu_item');
+                const sample = row.querySelector('.lf-type-example');
+                if (!sample || !id || !root.isConnected) return;
+                const ok = await loadFont(id);
+                if (!root.isConnected || !sample.isConnected) return;
+                if (!ok) {
+                    sample.textContent = label('missing_font');
+                    return;
+                }
+                sample.style.fontFamily = (fonts.get(id) || builtinFonts.sans).family;
+                sample.textContent = 'Aa 12';
+            };
+            const visible = typeof IntersectionObserver === 'function' && new IntersectionObserver(entries => {
+                for (const entry of entries) if (entry.isIntersecting) {
+                    visible.unobserve(entry.target);
+                    void paint(entry.target);
+                }
+            }, {root});
+            for (const row of root.querySelectorAll(':scope > li[menu_item]')) {
+                const id = row.getAttribute('menu_item');
+                if (!Object.hasOwn(options, id)) continue;
+                row.classList.add('lf-type-row');
+                row.title = options[id].name;
+                const sample = document.createElement('small');
+                sample.className = 'lf-type-example';
+                sample.setAttribute('aria-hidden', 'true');
+                row.append(sample);
+                if (missingFont(id)) sample.textContent = label('missing_font');
+                else if (visible) visible.observe(row);
+                else void paint(row);
+            }
+            return () => visible?.disconnect();
+        }
+
+        function fontSelector(entry, library = false) {
+            const options = {};
+            const counts = new Map();
+            const add = (id, name, section) => {
+                const key = name.toLocaleLowerCase();
+                const count = (counts.get(key) || 0) + 1;
+                counts.set(key, count);
+                const display = count === 1 ? name : name + ' · ' + count;
+                options[id] = {name: display, menu_section_label: section};
+            };
+            if (!library) for (const [id, font] of Object.entries(builtinFonts)) add(id, font.name);
+            let heading = !library && label('font_library_local');
+            for (const [id, name] of localFonts) {
+                add(id, name, heading);
+                heading = false;
+            }
+            if (entry.font && !options[entry.font]) add(entry.font, entry.fontName || label('local_font'), label('font_from_project'));
+            if (!window.LightManagerUI?.prepareForm) return {
+                options: Object.fromEntries(Object.entries(options).map(([id, option]) => [id, option.name]))
+            };
+            return {options, menu_class:'lf-scene-font-menu', decorate_menu:decorateFontMenu,
+                searchable:Object.keys(options).length > 7,
+                menu_search:{placeholder:label('font_search'), preferResults:true, labeledSections:true}};
+        }
+
+        function attachFontImport(field, click) {
+            field.menu_actions = [{id:'lf_import_scene_font', name:label('import_font'), icon:'file_upload', click}];
+        }
+
+        async function removeLocalFont(id) {
+            if (!enabled || !localFonts.has(id) || !id.startsWith('local-') || removingFonts.has(id)) return false;
+            const current = generation;
+            removingFonts.add(id);
+            try {
+                const db = await openFontDatabase();
+                if (!enabled || generation !== current) return false;
+                await new Promise((resolve, reject) => {
+                    const transaction = db.transaction('fonts', 'readwrite');
+                    transaction.objectStore('fonts').delete(id);
+                    transaction.oncomplete = resolve;
+                    transaction.onabort = () => reject(transaction.error);
+                });
+                if (!enabled || generation !== current) return false;
+                await loads.get(id);
+                if (!enabled || generation !== current) return false;
+                const oldFont = fonts.get(id);
+                if (oldFont) document.fonts.delete(oldFont.face);
+                fonts.delete(id);
+                loads.delete(id);
+                localFonts.delete(id);
+                failedFonts.add(id);
+                for (const element of textElements()) {
+                    if (element.scene_text.font === id) controller.updateGeometry(element);
+                }
+                for (const linked of linkedTexts) {
+                    if (linked.entry.font === id) syncTextNode(linked.node, linked.entry, linked.scale);
+                }
+                if (textPanelOwner) syncTextPanel(true);
+                requestFontNotice();
+                refreshText();
+                return true;
+            } catch {
+                if (enabled && generation === current) Blockbench.showQuickMessage(label('font_storage_failed'), 3500);
+                return false;
+            } finally {
+                removingFonts.delete(id);
+            }
+        }
+
+        function confirmLocalFontRemoval(owner) {
+            const id = owner.getFormResult().font;
+            const name = localFonts.get(id);
+            if (dialog !== owner || !name || removingFonts.has(id)) return;
+            const current = generation;
+            const prompt = new Dialog({
+                id: 'studio_render_confirm_font_removal',
+                title: label('confirm_remove_font'),
+                width: 360,
+                form: {name:{type:'info',text:''},hint:{type:'info',text:label('remove_font_hint')}},
+                buttons: [label('confirm_remove_font'), 'dialog.cancel'], confirmIndex: 0, cancelIndex: 1,
+                async onConfirm() {
+                    prompt.hide();
+                    if (dialog === owner && enabled && generation === current && await removeLocalFont(id)) {
+                        if (dialog === owner) void openFontLibrary();
+                        Blockbench.showQuickMessage(label('font_removed'), 2500);
+                    } else if (dialog === owner) owner.show();
+                    return false;
+                },
+                onCancel() { prompt.hide(); if (dialog === owner) owner.show(); return false; }
+            });
+            owner.hide();
+            prompt.show();
+            const text = prompt.object.querySelector('.form_bar_name .small_text');
+            if (text) text.textContent = name;
         }
 
         async function openFontLibrary(selected) {
@@ -3105,16 +3424,18 @@
             }
             if (!enabled || generation !== current) return;
             closeDialog();
-            const options = Object.fromEntries(localFonts);
-            const entries = Object.keys(options);
+            const entries = [...localFonts.keys()];
             const owner = dialog = new Dialog({
                 id: 'studio_render_font_library', title: label('font_library'), width: 440,
-                form: {
+                form: (window.LightManagerUI?.prepareForm || (fields => fields))({
                     hint: {type: 'info', text: label('font_library_hint')},
                     ...(entries.length ? {
-                        font: {type: 'select', label: label('font_library_local'), options, value: options[selected] ? selected : entries[0]}
+                        font: {type:'select', label:label('font_library_local'), ...fontSelector({}, true),
+                            value:localFonts.has(selected) ? selected : entries[0]},
+                        remove: {type:'action_button', icon:'delete_outline', text:label('remove_font'),
+                            click:() => confirmLocalFontRemoval(owner)}
                     } : {empty: {type: 'info', text: label('font_library_empty')}})
-                },
+                }),
                 buttons: [label('import_font'), 'dialog.close'], confirmIndex: 0, cancelIndex: 1,
                 onConfirm() {
                     selectLocalFont(id => { if (dialog === owner) void openFontLibrary(id); });
@@ -3126,9 +3447,6 @@
         }
 
         function sceneTextEditorForm(entry, panel = false) {
-            const options = Object.fromEntries(Object.entries(builtinFonts).map(([id, font]) => [id, font.name]));
-            for (const [id, name] of localFonts) options[id] = name;
-            if (!options[entry.font]) options[entry.font] = `${entry.fontName || label('local_font')} (${label('missing_font')})`;
             const field = (type, name, value, extra = {}) => ({type, label: label(name), value, ...extra});
             const world = result => result.mode !== 'overlay';
             const overlay = result => result.mode === 'overlay';
@@ -3143,7 +3461,8 @@
                 tab: sharedTabs || {type: 'select', value: tab, options: tabs},
                 text: field('textarea', 'content', entry.text, {height: panel ? 76 : 80, placeholder: label('placeholder')}),
                 mode: field('select', 'placement', entry.mode, {options: Object.fromEntries(Object.keys(modeIcons).map(id => [id, label(id)]))}),
-                font: field('select', 'font', entry.font, {options}),
+                font: field('select', 'font', entry.font, fontSelector(entry)),
+                unavailable: {type:'info', text:label('font_missing_hint'), condition:result=>missingFont(result.font)},
                 textureFilter: field('select', 'filter', entry.textureFilter, {
                     options: {auto: label('auto_filter'), nearest: label('nearest'), antialias: label('antialias')}
                 }),
@@ -3160,7 +3479,7 @@
                 letterSpacing: field('number', 'letter_spacing', entry.letterSpacing, {min: -15, max: 50, step: 1}),
                 lineSpacing: field('number', 'line_spacing', entry.lineSpacing, {min: 50, max: 240, step: 5}),
                 hint: {type: 'info', text: label('overlay_hint'), condition: overlay},
-                local: {type: 'info', text: label('local_hint'), condition: result => result.font?.startsWith('local-')}
+                local: {type: 'info', text: label('local_hint'), condition: result => result.font?.startsWith('local-') && !missingFont(result.font)}
             };
             for (const [id, row] of Object.entries(form)) {
                 if (id === 'tab') continue;
@@ -3185,7 +3504,7 @@
 
         function textFromForm(entry, result) {
             return normalize({...entry, ...result,
-                fontName: !Object.hasOwn(result, 'font') || result.font === entry.font ? (localFonts.get(entry.font) || entry.fontName) : (localFonts.get(result.font) || ''),
+                fontName: !Object.hasOwn(result, 'font') || result.font === entry.font ? (entry.fontName || localFonts.get(entry.font)) : (localFonts.get(result.font) || ''),
                 effects: Object.fromEntries(Object.keys(effectDefaults).map(id => [id, {
                     enabled: result[id] ?? entry.effects[id].enabled,
                     size: result[id + 'Size'] ?? entry.effects[id].size,
@@ -3218,6 +3537,10 @@
             const entry = normalize({...element?.textConfig(), ...draft, id: commitLinked ? draft.id : element?.uuid || guid()});
             const {form, effectPreview, editEffects} = sceneTextEditorForm(entry);
             const entryFromForm = result => textFromForm(entry, result);
+            const importFont = () => selectLocalFont(font => {
+                if (dialog === owner) void edit(project, element, {...entryFromForm(owner.getFormResult()), font, fontName:localFonts.get(font)}, commitLinked);
+            });
+            attachFontImport(form.font, importFont);
             const owner = dialog = new Dialog({
                 id: 'studio_render_scene_text', title: label(editing ? 'edit' : 'add'), width: 460,
                 form: (window.LightManagerUI?.prepareForm || (value => value))(form),
@@ -3269,9 +3592,7 @@
                 },
                 onButton(index) {
                     if (index === 1) {
-                        selectLocalFont(font => {
-                            if (dialog === owner) void edit(project, element, {...entryFromForm(owner.getFormResult()), font}, commitLinked);
-                        });
+                        importFont();
                         return false;
                     }
                 },
@@ -3321,11 +3642,10 @@
             form.alignAnchor = action('move_to_anchor', null, 'my_location', forOwner(placeTextAtAnchor), overlay);
             form.nudgeHint = {type: 'info', text: label('nudge_help'),
                 condition: result => canPlace(result) && Toolbox.selected === overlayTool};
-            form.importFont = action('import_font', null, 'font_download', forOwner(owner => {
+            form.importFont = action('import_font', null, 'file_upload', forOwner(owner => {
                 selectLocalFont(font => {
                     if (owner !== selectedText()) return;
-                    commitTextEdit(owner, {font, fontName: localFonts.get(font) || ''});
-                    syncTextPanel(true);
+                    if (owner.scene_text.font !== font) commitTextEdit(owner, {font, fontName: localFonts.get(font) || ''});
                 });
             }), r => r.tab === 'text');
             form.dialog = action('advanced_dialog', 'dialog_short', 'open_in_new', forOwner(owner => void edit(getActiveProject(), owner)), r => r.tab === 'text');
@@ -3333,7 +3653,7 @@
                 type: 'select', label: label('edit_target'), value: element.uuid,
                 options: Object.fromEntries(selection.map((item, index) => [item.uuid, (index + 1) + '. ' + item.name]))
             }} : {};
-            const {tab, text, font, color, align, letterSpacing, lineSpacing, textureFilter, importFont, dialog,
+            const {tab, text, font, unavailable, color, align, letterSpacing, lineSpacing, textureFilter, importFont, dialog,
                 mode, worldPosition, rotation, worldSize, screenAnchor, screenPosition, screenSize, screenSnap, screenMargin,
                 place, alignAnchor, nudgeHint, hint, local, ...effects} = form;
             const styleTab = result => result.tab === 'effects';
@@ -3346,7 +3666,7 @@
                 multi_select: false, options: Object.fromEntries(Object.entries(align.options)
                     .map(([id, name]) => [id, {name, icon: alignIcons[id]}]))
             }) || align;
-            font.searchable = Object.keys(font.options).length > 7;
+            attachFontImport(font, importFont.click);
             Object.assign(letterSpacing, {condition: styleTab, reset_value: 0});
             Object.assign(lineSpacing, {condition: styleTab, reset_value: 100});
             textureFilter.condition = styleTab;
@@ -3354,7 +3674,7 @@
             const positionVector = FormElement.types.custom_vector && design?.vector
                 ? design.vector({...screenPosition, type: 'custom_vector', axis_labels: true})
                 : screenPosition;
-            return {...target, tab, text, font, importFont, color, align: alignment, local, dialog,
+            return {...target, tab, text, font, importFont, unavailable, color, align: alignment, local, dialog,
                 typographyHeader: formatRow('typography'), letterSpacing, lineSpacing, textureFilter,
                 effectsHeader: formatRow('effects'), ...effects,
                 mode, place, nudgeHint, screenAnchor, alignAnchor, screenPosition: positionVector, screenSize, screenSnap, screenMargin,
@@ -3447,7 +3767,7 @@
                 mode_positions: {edit: {slot: 'left_bar', attached_to: 'uv', attached_index: 1, sidebar_index: 1},
                     render: {slot: 'right_bar', height: 325, folded: false, sidebar_index: 2,
                     attached_to: Panels.light_properties ? 'light_properties' : '', attached_index: 5}},
-                insert_after: 'transform', form: {}
+                form: {}
             });
             bindTextWorkspace();
             textPanelListener = textPanel.form.on('change', ({result, changed_keys}) => {
@@ -3531,6 +3851,35 @@
                     #panel_studio_render_text_properties .form_bar_align .horizontal_select_label {
                         display: none;
                     }
+                    #panel_studio_render_text_properties .form_bar_font .lf-dropdown-label { flex: 0 0 auto; }
+                    .contextMenu.lf-scene-font-menu {
+                        width: min(296px, calc(100vw - 24px));
+                        max-width: calc(100vw - 24px);
+                        box-shadow: none !important;
+                    }
+                    .contextMenu.lf-scene-font-menu > .lf-type-row {
+                        display: flex;
+                        align-items: center;
+                        padding-inline: 10px;
+                        gap: 12px;
+                    }
+                    .contextMenu.lf-scene-font-menu > .lf-type-row > i:empty { display: none; }
+                    .contextMenu.lf-scene-font-menu > .lf-type-row > span {
+                        flex: 1 1 auto;
+                        min-width: 0;
+                        overflow: hidden;
+                        text-overflow: ellipsis;
+                        white-space: nowrap;
+                    }
+                    .contextMenu.lf-scene-font-menu .lf-type-example {
+                        flex: 0 0 auto;
+                        font-size: 13px;
+                        color: inherit;
+                        font-weight: 400;
+                        line-height: 1.2;
+                        text-decoration: none;
+                        pointer-events: none;
+                    }
                     #panel_studio_render_text_properties .form_bar_align .light_manager_horizontal_select {
                         max-width: 118px;
                         margin-inline-start: auto;
@@ -3550,10 +3899,10 @@
                         color: var(--color-accent_text, var(--color-back)) !important;
                     }
                     #panel_studio_render_text_properties .form_bar_place button[aria-pressed="true"] > .icon { color: inherit !important; }
-                    #panel_studio_render_text_properties :is(.form_bar_nudgeHint, .form_bar_local) {
+                    #panel_studio_render_text_properties :is(.form_bar_nudgeHint, .form_bar_local, .form_bar_unavailable) {
                         margin: 0 0 4px !important;
                     }
-                    #panel_studio_render_text_properties :is(.form_bar_nudgeHint, .form_bar_local) > * {
+                    #panel_studio_render_text_properties :is(.form_bar_nudgeHint, .form_bar_local, .form_bar_unavailable) > * {
                         font-size: 11px !important;
                         line-height: 1.4 !important;
                         color: var(--color-subtle_text) !important;
@@ -3801,12 +4150,28 @@
                     closeDialog();
                     refreshOverlay();
                 }),
-                Blockbench.on('update_interface studio_render_frame_visibility', refreshOverlay),
+                Blockbench.on('update_interface studio_render_frame_visibility lightflow_cinematic_ui_changed', refreshOverlay),
                 Blockbench.on('finished_edit undo redo', () => {
                     if (overlays.size || linkedTexts.size) scheduleRefresh();
+                    if (failedFonts.size) requestFontNotice();
                 }),
                 window.Codecs?.project?.on?.('parsed', () => activateProject())
             );
+            let lifecycleOwner, lifecycleEntry;
+            const connectLifecycle = () => {
+                const lifecycle = window.LightflowLifecycle;
+                if (!enabled || !lifecycle || lifecycleOwner === lifecycle) return;
+                lifecycleEntry?.delete();
+                lifecycleOwner = lifecycle;
+                lifecycleEntry = lifecycle.registerHydrator('studio_render_scene_text', ({project, model, isCurrent, deferred}) => {
+                    if (deferred || !project || !isCurrent()) return;
+                    const recovered = lifecycle.restoreCustomElements(model, elementType, ElementType, {preserveLive: true, onlyFallbacks: true});
+                    if (recovered.restored) activateProject(project);
+                });
+            };
+            connectLifecycle();
+            window.addEventListener('light_manager_initialized', connectLifecycle);
+            listeners.push({delete() { window.removeEventListener('light_manager_initialized', connectLifecycle); lifecycleEntry?.delete(); }});
             activateProject();
             window.LightflowSceneText = linkedTextBridge;
             Blockbench.dispatchEvent('lightflow_scene_text_bridge_changed');
@@ -3840,10 +4205,13 @@
             overlays.forEach(canvas => canvas.remove());
             overlays.clear();
             for (const project of ModelProject.all) releaseProjectText(project);
+            // Keep authored records for reload, but never leave a disposed constructor in the host.
+            if (OutlinerElement.types[elementType] === ElementType) delete OutlinerElement.types[elementType];
             rasters.clear();
             fonts.forEach(font => document.fonts.delete(font.face));
             fonts.clear();
             localFonts.clear();
+            failedFonts.clear();
             loads.clear();
             database?.then(db => db.close(), () => {});
             database = null;
@@ -3851,7 +4219,12 @@
             window.LightflowRequestPreviewRender?.({cause: 'studio_scene_text_unload'});
         }
 
-        return {register, dispose, refreshOverlay, async prepare(project) {
+        return {register, dispose, refreshOverlay, missingVisibleFonts,
+            restoreMissingFont() {
+                const missing = missingVisibleFonts();
+                if (missing.size) selectLocalFont(requestFontNotice, missing);
+            },
+            async prepare(project,shotOptions=null) {
             if (!enabled) return [];
             const entries = textElements(project);
             const fontIds = new Set(entries.map(element => element.scene_text.font));
@@ -3859,7 +4232,7 @@
                 if (linked.project === project) fontIds.add(linked.entry.font);
             }
             await Promise.all([...fontIds].map(loadFont));
-            return enabled ? overlayLayers(project) : [];
+            return enabled ? overlayLayers(project,shotOptions) : [];
         }, composite(canvas, layers) {
             if (layers.length) drawOverlay(canvas.getContext('2d'), canvas.width, canvas.height, layers);
         }};
@@ -3909,6 +4282,7 @@
             const entries = Array.isArray(parsed) ? parsed : parsed?.presets;
             return {
                 version: CAMERA_PRESET_SCHEMA_VERSION,
+                file_name: typeof parsed?.file_name === 'string' ? parsed.file_name.trim() : '',
                 presets: Array.isArray(entries) ? entries.map(normalizeCameraPreset).filter(Boolean) : [],
                 active_frame: parsed?.active_frame ? normalizeFrameState(parsed.active_frame) : null
             };
@@ -3916,6 +4290,49 @@
             warnStudioRenderOnce('camera-preset-document', '[Studio Render] Camera preset data is invalid; using an empty document.', error);
             return empty;
         }
+    }
+
+    // The viewport may select a shot temporarily. Only its output name, not
+    // the active camera, belongs in the project and survives closing the tab.
+    function getStudioOutputScope(id, project = getActiveProject()) {
+        const doc = getProjectCameraPresetDocument(project);
+        const shot = id ? doc.presets.find(preset => preset.id === id) : null;
+        return {
+            camera_preset_id: shot?.id || '',
+            file_name: shot?.output.file_name || doc.file_name || DEFAULT_SETTINGS.file_name
+        };
+    }
+
+    function selectStudioOutputScope(id) {
+        Object.assign(currentSettings, getStudioOutputScope(id));
+    }
+
+    function saveStudioOutputNames(names, project = getActiveProject()) {
+        if (!project || !names?.size) return true;
+        // Patch the original document, not a normalized re-export. Preserve
+        // legacy camera data and fields introduced by another module/version.
+        const raw = project[PROJECT_CAMERA_PRESETS_PROPERTY];
+        let doc;
+        try {
+            doc = raw ? JSON.parse(raw) : {version: CAMERA_PRESET_SCHEMA_VERSION, presets: []};
+            if (Array.isArray(doc)) doc = {version: CAMERA_PRESET_SCHEMA_VERSION, presets: doc};
+            if (!doc || typeof doc !== 'object' || doc.version > CAMERA_PRESET_SCHEMA_VERSION ||
+                (doc.presets != null && !Array.isArray(doc.presets))) throw Error('Unknown camera library');
+        } catch {
+            Blockbench.showQuickMessage(translate('studio_render.message.name_not_saved'), 4500);
+            return false;
+        }
+        let changed = false;
+        for (const [id, name] of names) {
+            const shot = id ? doc.presets?.find(preset => preset?.id === id) : null;
+            if (id && !shot) continue; // Deleted while the dialog was open.
+            const next = String(name || '').trim() || DEFAULT_SETTINGS.file_name;
+            if ((shot?.output?.file_name || doc.file_name || DEFAULT_SETTINGS.file_name) === next) continue;
+            if (shot) shot.output = {...shot.output, file_name: next};
+            else doc.file_name = next;
+            changed = true;
+        }
+        return !changed || writeCameraPresetDocument(doc, project, {});
     }
 
     function getProjectCameraPresets(project = getActiveProject()) {
@@ -3930,12 +4347,17 @@
 
     function saveProjectCameraPresetDocument(document, project = getActiveProject(), options = {}) {
         if (!project) return false;
-        registerCameraPresetProjectProperty();
-        project[PROJECT_CAMERA_PRESETS_PROPERTY] = JSON.stringify({
+        return writeCameraPresetDocument({
             version: CAMERA_PRESET_SCHEMA_VERSION,
+            ...(document?.file_name ? {file_name: document.file_name} : {}),
             presets: (Array.isArray(document?.presets) ? document.presets : []).map(normalizeCameraPreset).filter(Boolean),
             active_frame: document?.active_frame ? normalizeFrameState(document.active_frame) : null
-        });
+        }, project, options);
+    }
+
+    function writeCameraPresetDocument(doc, project, options) {
+        registerCameraPresetProjectProperty();
+        project[PROJECT_CAMERA_PRESETS_PROPERTY] = JSON.stringify(doc);
         if (typeof project.saved === 'boolean') project.saved = false;
         if (options.warn !== false && !isBBModelProject(project) && !cameraPresetPersistenceWarningShown) {
             cameraPresetPersistenceWarningShown = true;
@@ -4034,6 +4456,7 @@
             },
             frame,
             output: {
+                ...(existing?.output?.file_name ? {file_name: existing.output.file_name} : {}),
                 resolution_preset: normalizedSettings.resolution_preset,
                 resolution: normalizedSettings.resolution.slice(),
                 output_scale: normalizedSettings.output_scale,
@@ -4124,9 +4547,11 @@
             }
         }
 
-        currentSettings.camera_preset_id = '';
-        saveSettings(currentSettings);
-        refreshCameraPresetForms();
+        if (!options.projectChange) {
+            selectStudioOutputScope('');
+            saveSettings(currentSettings);
+            refreshCameraPresetForms();
+        }
         return true;
     }
 
@@ -4141,7 +4566,7 @@
                 studioCameraPresetPreviews.has(preview) ||
                 (!!currentSettings.camera_preset_id && preview === activePreview)
             ) {
-                releaseStudioCameraPreset(preview, { force: true, loadDefault: true });
+                releaseStudioCameraPreset(preview, { force: true, loadDefault: true, projectChange: true });
             }
         });
     }
@@ -4269,6 +4694,7 @@
             currentSettings = normalizeForm({
                 ...currentSettings,
                 ...preset.output,
+                file_name: preset.output.file_name || getStudioOutputScope(preset.id).file_name,
                 resolution: preset.output.resolution.slice(),
                 camera_preset_id: preset.id,
                 angle_preset: 'view',
@@ -4382,6 +4808,7 @@
             ? null
             : toNumber(settings.zoom, DEFAULT_ZOOM);
         settings.file_name = String(settings.file_name || DEFAULT_SETTINGS.file_name).trim() || DEFAULT_SETTINGS.file_name;
+        settings.credit_text = String(settings.credit_text||'').slice(0,1000);
         delete settings.camera_preset_tools;
         delete settings.camera_preset_apply;
         delete settings.camera_preset_manage;
@@ -6243,6 +6670,115 @@
         return { getState, getReplacement };
     }
 
+    function createStudioAuxiliaryPasses(outputSize, selected) {
+        const mask=createCanvas(outputSize.width,outputSize.height),depth=createCanvas(outputSize.width,outputSize.height);
+        const maskContext=mask.getContext('2d'),depthContext=depth.getContext('2d');
+        const owners=new Set(selected.map(element=>element.mesh).filter(Boolean)), resources=new Set();
+        const caches=[new WeakMap(),new WeakMap()];
+        let target,near,far;
+        const subject=object=>{
+            let actor=false,geometry=false;
+            for(let node=object;node;node=node.parent){
+                if(Canvas.gizmos?.includes(node)||node===Canvas.outlines)return;
+                if(owners.has(node))actor=true;
+                if(node===getActiveProject()?.model_3d||node.isElement||node.userData?.bedrockStructurePrebatched||
+                    node.userData?.bedrockWorldPreview||window.OutlinerNode?.uuids?.[node.name])geometry=true;
+            }
+            return geometry?Number(actor):undefined;
+        };
+        const replacement=(source,actor)=>{
+            if(!source)return source;
+            const base=getBloomMaskMaterial(source,false,getMaterialEmissiveState(source));
+            let material=caches[actor].get(source);
+            if(!material){
+                material=new THREE.ShaderMaterial({
+                    name:'StudioRender_Auxiliary',side:base.side,depthTest:true,depthWrite:true,blending:THREE.NoBlending,toneMapped:false,
+                    uniforms:{uAuxActor:{value:actor},uAuxNear:{value:near},uAuxFar:{value:far}},
+                    vertexShader:'varying float vAuxDepth;\n'+base.vertexShader.replace(
+                        'gl_Position = projectionMatrix * modelViewMatrix * localPosition;',
+                        'vec4 auxView = modelViewMatrix * localPosition; vAuxDepth = -auxView.z; gl_Position = projectionMatrix * auxView;'),
+                    fragmentShader:'varying float vAuxDepth;\nuniform float uAuxActor, uAuxNear, uAuxFar;\n'+base.fragmentShader.replace(
+                        'if (base.a <= 0.0 || base.a < uAlphaCutoff) discard;',
+                        `if (base.a <= 0.0 || base.a < uAlphaCutoff) discard;
+                         float auxValue = floor(clamp((vAuxDepth-uAuxNear)/max(0.00001,uAuxFar-uAuxNear),0.0,1.0)*65535.0+0.5);
+                         gl_FragColor = vec4(uAuxActor, floor(auxValue/256.0)/255.0, mod(auxValue,256.0)/255.0, 1.0);
+                         return;`)
+                });
+                window.ShaderEngine?.configureRenderBatchAtlasAuxMaterial?.(material,source);
+                caches[actor].set(source,material);resources.add(material);
+            }
+            Object.assign(material.uniforms,base.uniforms);
+            material.uniforms.uAuxNear.value=near;material.uniforms.uAuxFar.value=far;
+            material.visible=source.visible!==false;
+            return material;
+        };
+        return {
+            get result(){return {mask,depth,near,far};},
+            tile(renderPreview,tile,scale){
+                const {renderer,camera}=renderPreview,scene=Canvas.scene;
+                near=camera.near;far=camera.far;
+                const width=tile.renderWidth||tile.sampleWidth,height=tile.renderHeight||tile.sampleHeight;
+                target ||= new THREE.WebGLRenderTarget(width,height,{minFilter:THREE.NearestFilter,magFilter:THREE.NearestFilter});
+                target.setSize(width,height);
+                const saved={target:renderer.getRenderTarget(),background:scene.background,autoClear:renderer.autoClear,
+                    shadows:renderer.shadowMap.enabled,color:renderer.getClearColor(new THREE.Color()).clone(),alpha:renderer.getClearAlpha()};
+                const changes=[],pixels=new Uint8Array(width*height*4);
+                try{
+                    scene.traverseVisible(object=>{
+                        if(!object.isMesh&&!object.isSprite&&!object.isPoints&&!object.isLine)return;
+                        const actor=object.isMesh?subject(object):undefined;
+                        changes.push([object,object.material,object.visible]);
+                        if(actor===undefined){object.visible=false;return;}
+                        object.material=Array.isArray(object.material)?object.material.map(material=>replacement(material,actor)):replacement(object.material,actor);
+                    });
+                    scene.background=null;renderer.autoClear=true;renderer.shadowMap.enabled=false;
+                    renderer.setRenderTarget(target);renderer.setClearColor(0x000000,0);renderer.clear(true,true,true);
+                    renderer.render(scene,camera);
+                    renderer.readRenderTargetPixels(target,0,0,width,height,pixels);
+                }finally{
+                    for(const [object,material,visible] of changes){object.material=material;object.visible=visible;}
+                    scene.background=saved.background;renderer.autoClear=saved.autoClear;renderer.shadowMap.enabled=saved.shadows;
+                    renderer.setClearColor(saved.color,saved.alpha);renderer.setRenderTarget(saved.target);
+                }
+                const maskImage=maskContext.createImageData(tile.outputWidth,tile.outputHeight);
+                const depthImage=depthContext.createImageData(tile.outputWidth,tile.outputHeight);
+                for(let y=0;y<maskImage.height;y++)for(let x=0;x<maskImage.width;x++){
+                    const sx=Math.min(width-1,Math.floor((x+0.5)*scale+(tile.cropX||0)));
+                    const sy=Math.min(height-1,Math.floor((y+0.5)*scale+(tile.cropY||0)));
+                    const i=(x+y*maskImage.width)*4,j=(sx+(height-1-sy)*width)*4;
+                    maskImage.data[i]=maskImage.data[i+1]=maskImage.data[i+2]=pixels[j];maskImage.data[i+3]=255;
+                    depthImage.data[i]=pixels[j+1];depthImage.data[i+1]=pixels[j+2];depthImage.data[i+3]=pixels[j+3];
+                }
+                maskContext.putImageData(maskImage,tile.outputX,tile.outputY);
+                depthContext.putImageData(depthImage,tile.outputX,tile.outputY);
+            },
+            dispose(lost){
+                if(!lost){target?.dispose();for(const material of resources)material.dispose();}
+                resources.clear();mask.width=mask.height=depth.width=depth.height=1;
+            }
+        };
+    }
+
+    async function exportStudioPasses() {
+        if(typeof JSZip!=='function')throw Error('ZIP export is unavailable.');
+        const actors=Array.from(window.Outliner?.selected||[]).filter(element=>!!element.mesh);
+        if(!actors.length)throw Error('Select at least one actor in the Outliner.');
+        const settings={...currentSettings};
+        const zip=new JSZip();
+        const result=await window.StudioRender.renderFrame(settings,async ({canvas,auxiliary})=>{
+            zip.file('master.png',await canvasToPngBlob(canvas));
+            zip.file('actors.png',await canvasToPngBlob(auxiliary.mask));
+            zip.file('depth.png',await canvasToPngBlob(auxiliary.depth));
+            zip.file('depth.json',JSON.stringify({encoding:'linear-camera-distance-rg16',near:auxiliary.near,far:auxiliary.far,
+                units:'Blockbench scene units',decode:'near + (256 * R + G) / 65535 * (far - near)',background:'alpha=0',
+                sampling:'Single center sample using the beauty crop and tile projection',width:canvas.width,height:canvas.height},null,2));
+        },{preserveSettings:true,cleanMaster:true,auxiliaryActors:actors});
+        if(result?.cancelled)return;
+        if(!result?.ok)throw Error(result?.error||'Pass capture failed.');
+        Blockbench.export({type:'Studio Render passes',extensions:['zip'],name:settings.file_name+'_passes',savetype:'zip',
+            content:await zip.generateAsync({type:'blob'})});
+    }
+
     function refreshBloomMaskManifest(changes, resolver = createBloomMaskMaterialResolver()) {
         changes.forEach(change => {
             const sources = Array.isArray(change.material)
@@ -7352,6 +7888,7 @@
 
     async function waitForStudioGpuFence(renderer, session = null, maxFrames = 180) {
         const fenceStartedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        let polls = 0, lastStatus = 'not_polled';
         const finishFenceTelemetry = outcome => {
             if (!session) return;
             const finishedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -7370,6 +7907,9 @@
             stageStats.totalMs += durationMs;
             stageStats.maxMs = Math.max(stageStats.maxMs, durationMs);
             session.lastGpuFenceOutcome = outcome || 'unknown';
+            session.lastGpuFencePolls = polls;
+            session.lastGpuFenceStatus = lastStatus;
+            session.lastGpuFenceMs = durationMs;
             session.lastGpuFenceStage = session.gpuFenceStage || 'unspecified';
             session.lastGpuFenceTile = session.gpuFenceTile || 0;
             session.lastGpuFenceSample = session.gpuFenceSample || 0;
@@ -7380,6 +7920,9 @@
                 window.LightflowStudioRenderDiagnostics.maxGpuFenceMs = session.maxGpuFenceMs;
                 window.LightflowStudioRenderDiagnostics.gpuFenceStages = fenceStages;
                 window.LightflowStudioRenderDiagnostics.lastGpuFenceOutcome = session.lastGpuFenceOutcome;
+                window.LightflowStudioRenderDiagnostics.lastGpuFenceStatus = lastStatus;
+                window.LightflowStudioRenderDiagnostics.lastGpuFencePolls = polls;
+                window.LightflowStudioRenderDiagnostics.lastGpuFenceMs = durationMs;
                 window.LightflowStudioRenderDiagnostics.lastGpuFencePhase = session.gpuPreparationPending ? 'preparation' : 'sample';
                 window.LightflowStudioRenderDiagnostics.lastGpuFenceStage = session.lastGpuFenceStage;
                 window.LightflowStudioRenderDiagnostics.lastGpuFenceTile = session.lastGpuFenceTile;
@@ -7437,6 +7980,11 @@
                     return false;
                 }
                 const status = gl.clientWaitSync(sync, 0, 0);
+                polls++;
+                lastStatus = status === gl.ALREADY_SIGNALED ? 'ALREADY_SIGNALED'
+                    : status === gl.CONDITION_SATISFIED ? 'CONDITION_SATISFIED'
+                    : status === gl.TIMEOUT_EXPIRED ? 'TIMEOUT_EXPIRED'
+                    : status === gl.WAIT_FAILED ? 'WAIT_FAILED' : String(status);
                 if (status === gl.ALREADY_SIGNALED || status === gl.CONDITION_SATISFIED) {
                     finishFenceTelemetry('signaled');
                     return true;
@@ -7477,7 +8025,8 @@
             const location = session?.lastGpuFenceTile
                 ? ` Tile ${session.lastGpuFenceTile}/${session.tileCount || '?'} sample ${session.lastGpuFenceSample || '?'}/${session.sampleCount || '?'} (${session.lastGpuFenceStage || 'GPU'}).`
                 : '';
-            throw new Error('Studio Render GPU fence failed or timed out; refusing to read or reuse incomplete GPU work.' + location);
+            const detail = session ? ` Outcome ${session.lastGpuFenceOutcome}, last status ${session.lastGpuFenceStatus}, ${session.lastGpuFencePolls} polls in ${Math.round(session.lastGpuFenceMs)} ms.` : '';
+            throw new Error(`Studio Render GPU fence failed or timed out; refusing to read or reuse incomplete GPU work.${location}${detail}`);
         }
         return completed;
     }
@@ -7488,6 +8037,75 @@
         // Capability-driven only. Vendor/renderer strings are diagnostics, not
         // correctness or feature gates.
         return probeStudioHalfFloatFramebuffer(renderer);
+    }
+
+    // A culled Rendercraft surface may first reach the real Studio framebuffer
+    // several tiles after preparation. Track native programs, not material ids,
+    // only during the first sample of each tile. Never query GL for status here.
+    function trackStudioBeautyPrograms(renderer, seen, draw) {
+        const direct = renderer.renderBufferDirect;
+        if (!seen || typeof direct !== 'function' || !renderer.properties?.get) {
+            draw();
+            return 0;
+        }
+        let firstUses = 0;
+        const observed = function(camera, scene, geometry, material) {
+            const result = direct.apply(this, arguments);
+            if (material?.sa_shader_id === 'cinematic_craft') {
+                const program = renderer.properties.get(material)?.currentProgram;
+                if (program && !seen.has(program)) {
+                    seen.add(program);
+                    firstUses++;
+                }
+            }
+            return result;
+        };
+        renderer.renderBufferDirect = observed;
+        try {
+            draw();
+            return firstUses;
+        } finally {
+            if (renderer.renderBufferDirect === observed) renderer.renderBufferDirect = direct;
+        }
+    }
+
+    // At most one scratch allocation per still, never shared across jobs or clips.
+    // Reuse is allowed only after a signalled resolve and a completed copy.
+    // accumulate(0, ...) clears the entire target before the next tile.
+    function createStudioTileScratch(renderer, session) {
+        const properties = renderer.properties;
+        let slot = null;
+        const release = () => {
+            const old = slot;
+            slot = null;
+            if (!old) return;
+            if (session.studioContextLost || renderer.properties !== properties ||
+                isStudioPreviewContextLost({renderer})) old.resource.abandon();
+            else old.resource.dispose();
+        };
+        return {
+            take(width, height, samples, make) {
+                if (session.cancelled || session.studioContextLost || renderer.properties !== properties ||
+                    isStudioPreviewContextLost({renderer})) {
+                    throw new Error('Invalid Studio context before tile accumulation.');
+                }
+                if (slot && (slot.width !== width || slot.height !== height || slot.samples !== samples)) release();
+                if (slot) {
+                    const resource = slot.resource;
+                    slot = null;
+                    return resource;
+                }
+                return make();
+            },
+            keep(resource, width, height, samples) {
+                if (!resource || slot || session.cancelled || session.retireOwnedPreviewOnFinish ||
+                    session.studioContextLost || renderer.properties !== properties ||
+                    session.lastGpuFenceStage !== 'tile_resolve' || session.lastGpuFenceOutcome !== 'signaled') return false;
+                slot = {resource, width, height, samples};
+                return true;
+            },
+            release
+        };
     }
 
     function createStudioGpuAccumulator(renderer, width, height, linearHDR, sampleCount = 1, premultiplied = false) {
@@ -10661,44 +11279,218 @@
         if (!dataUrl || !dataUrl.startsWith('data:image/png')) {
             throw new Error('Studio Render could not prepare a valid PNG for export.');
         }
-        Blockbench.export({
+        return exportStudioPngDataUrl(dataUrl, name, type);
+    }
+    async function exportStudioPngDataUrl(dataUrl, name, type) {
+        // On desktop Save As is synchronous and returns undefined on both
+        // paths. Only the post-write callback confirms a saved PNG.
+        let saved = false;
+        await Blockbench.export({
             resource_id: 'studio_render',
             extensions: ['png'],
             type,
             savetype: 'image',
             name,
             content: dataUrl
-        });
-        return dataUrl;
+        }, () => { saved = true; });
+        return typeof isApp !== 'undefined' && isApp && !saved ? null : dataUrl;
     }
 
-    let finishedImageViewer = null;
-    let lastRenderedImage = null;
-    async function openLastStudioRender(preparedDataUrl) {
-        const result=lastRenderedImage;
-        if(!result)return false;
-        const dataUrl=preparedDataUrl || await blobToDataUrl(result.blob);
-        if(lastRenderedImage!==result)return false;
-        if(window.LightManagerUI?.mediaViewer?.openImage){
-            finishedImageViewer?.dispose();
-            finishedImageViewer=window.LightManagerUI.mediaViewer.openImage({src:dataUrl,name:result.name,
-                save:()=>exportPngBlob(result.blob,result.name,translate('data.image','Image')),
-                copy:()=>copyImageToClipboard(result.blob)});
-        }else if(window.Screencam?.returnScreenshot)Screencam.returnScreenshot(dataUrl);
-        else return false;
+    let finishedImageViewer = null, studioHistoryDatabase, studioHistoryInitialRead;
+    let studioHistoryProjectListener = null, studioHistoryOpenRequest = 0;
+    const studioRenderHistory = [];
+    function openStudioHistoryDatabase() {
+        if (!window.indexedDB) return Promise.resolve(null);
+        return studioHistoryDatabase ||= new Promise((resolve, reject) => {
+            const request = indexedDB.open('lightflow_studio_render_history', 1);
+            request.onupgradeneeded = () => request.result.createObjectStore('renders');
+            request.onerror = () => reject(request.error);
+            request.onsuccess = () => resolve(request.result);
+        }).catch(() => null);
+    }
+
+    function readStudioRenderHistory() {
+        return studioHistoryInitialRead ||= openStudioHistoryDatabase().then(db => {
+            if (!db) return studioRenderHistory;
+            return new Promise(resolve => {
+                const request = db.transaction('renders').objectStore('renders').get('recent');
+                request.onsuccess = () => {
+                    if (Array.isArray(request.result)) studioRenderHistory.splice(0, studioRenderHistory.length, ...request.result);
+                    resolve(studioRenderHistory);
+                };
+                request.onerror = () => resolve(studioRenderHistory);
+            });
+        }).catch(() => studioRenderHistory);
+    }
+
+    function studioHistoryProjectId(entry) {
+        // Legacy rows carried ownership in the key. Unknown owners stay hidden.
+        if (typeof entry?.projectId === 'string' && entry.projectId) return entry.projectId;
+        const key = typeof entry?.key === 'string' ? entry.key : '';
+        const separator = key.indexOf('|');
+        return separator > 0 ? key.slice(0, separator) : '';
+    }
+
+    function projectStudioRenderHistory(project, history = studioRenderHistory) {
+        return project?.uuid ? history.filter(entry => studioHistoryProjectId(entry) === project.uuid && entry.blob) : [];
+    }
+
+    function closeStudioRenderViewer() {
+        studioHistoryOpenRequest++;
+        finishedImageViewer?.dispose();
+        finishedImageViewer = null;
+    }
+
+    async function rememberStudioRender(blob, cleanBlob, name, size, settings, project) {
+        const history = await readStudioRenderHistory();
+        const projectId = project?.uuid || '';
+        const shot = String(settings.camera_preset_id || name);
+        const key = projectId + '|' + shot;
+        const aspect = (a,b) => b ? aspect(b,a%b) : a;
+        const factor = aspect(size.width, size.height);
+        const prefix = name + '_' + size.width/factor + 'x' + size.height/factor + '_v';
+        // Different camera IDs can still share a base name. Avoid suggesting
+        // an existing result; the native Save As dialog remains authoritative.
+        let version = (Number(projectStudioRenderHistory(project, history).find(entry => entry.key === key)?.version) || 0) + 1;
+        const basename = prefix.toLowerCase();
+        for (const entry of history) {
+            const previous = String(entry?.name || '').toLowerCase();
+            if (!previous.startsWith(basename)) continue;
+            const suffix = previous.slice(basename.length);
+            if (/^\d{3,9}$/.test(suffix)) version = Math.max(version, Number(suffix) + 1);
+        }
+        const result = {blob, cleanBlob, projectId, key, shot, version, width:size.width, height:size.height,
+            name: prefix + String(version).padStart(3,'0'),
+            credits: String(settings.credit_text || '').trim()};
+        if (!projectId) return result;
+        let bytes = 0;
+        const recent = [result, ...history].slice(0, 12).filter((entry, index) => {
+            bytes += (entry.blob?.size || 0) + (entry.cleanBlob?.size || 0);
+            return index === 0 || bytes <= 256*1024*1024;
+        });
+        studioRenderHistory.splice(0, studioRenderHistory.length, ...recent);
+        const db = await openStudioHistoryDatabase();
+        if (db) await new Promise(resolve => {
+            const tx = db.transaction('renders', 'readwrite');
+            tx.oncomplete = tx.onabort = tx.onerror = resolve;
+            tx.objectStore('renders').put(recent, 'recent');
+        }).catch(()=>{});
+        return result;
+    }
+
+    async function openLastStudioRender({preparedDataUrl, result: preparedResult, project = getActiveProject()} = {}) {
+        const requestId = ++studioHistoryOpenRequest;
+        const history = projectStudioRenderHistory(project, await readStudioRenderHistory());
+        const result = preparedResult?.projectId === project?.uuid && preparedResult ? preparedResult : history[0];
+        if (!result || project !== getActiveProject() || requestId !== studioHistoryOpenRequest) return false;
+        const dataUrl = preparedDataUrl && result === preparedResult ? preparedDataUrl : await blobToDataUrl(result.blob);
+        if (project !== getActiveProject() || requestId !== studioHistoryOpenRequest) return false;
+        const viewer = window.LightManagerUI?.mediaViewer;
+        if (!viewer?.openImage) {
+            if (!window.Screencam?.returnScreenshot) return false;
+            Screencam.returnScreenshot(dataUrl);
+            return true;
+        }
+        finishedImageViewer?.dispose();
+        const es = String(window.Language?.code || '').startsWith('es'), text = (en, spanish) => es ? spanish : en;
+        const toolbar = document.createElement('div'); toolbar.className = 'lf-studio-revision-tools';
+        let current = result, clean = false, baseline = null, request = 0, view;
+        const live = () => !view?.closed && project === getActiveProject() && view === finishedImageViewer;
+        const activeBlob = () => clean && current.cleanBlob || current.blob;
+        const candidates = () => history.filter(entry => entry !== current &&
+            entry.width === current.width && entry.height === current.height).sort((a,b) =>
+                Number(b.key === current.key) - Number(a.key === current.key));
+        const button = (label, click) => {
+            const node = document.createElement('button'); node.type = 'button'; node.textContent = label;
+            node.addEventListener('click', click); toolbar.append(node); return node;
+        };
+        function revisionButton(label, click) {
+            const node = button('', click); node.className = 'lf-studio-revision';
+            node.setAttribute('aria-haspopup','menu');
+            const caption = document.createElement('span'); node.append(caption, window.LightManagerUI.menus?.caret?.() ?? Blockbench.getIconNode('fas.fa-caret-down'));
+            return {node, set(name){caption.textContent=name;node.title=name;node.setAttribute('aria-label', label + ': ' + name);}};
+        }
+        function revisionMenu(event, id, entries, selected, onSelect) {
+            if (!live()) return;
+            const options = Object.fromEntries(entries.map((entry,index) => [String(index), {name: entry.name}]));
+            openStudioRenderSelectorMenu(event,id,options,String(entries.indexOf(selected)), key => {
+                if (live() && entries[Number(key)]) void onSelect(entries[Number(key)]);
+            });
+        }
+        async function decode(blob) {
+            const src = await blobToDataUrl(blob);
+            const image = new Image(); image.src = src; await image.decode(); return image;
+        }
+        function syncControls() {
+            versions.set(baseline ? 'A  ' + current.name : current.name);
+            versions.node.hidden = history.length <= 1 && !baseline;
+            cleanButton.hidden = !current.cleanBlob;
+            cleanButton.setAttribute('aria-pressed', String(clean));
+            credits.hidden = !current.credits;
+            const alternatives = candidates();
+            compareButton.hidden = history.length <= 1;
+            compareButton.setAttribute('aria-pressed', String(!!baseline));
+            compareButton.title = baseline ? 'A: ' + current.name + '\nB: ' + baseline.name : alternatives.length ?
+                text('Compare matching revisions','Comparar revisiones compatibles') :
+                text('Comparison needs another revision at the same resolution','La comparación requiere otra revisión de la misma resolución');
+            otherVersion.node.hidden = !baseline || alternatives.length <= 1;
+            if (baseline) otherVersion.set('B  ' + baseline.name);
+        }
+        function showLoadError(error) {
+            view?.setStatus?.(error?.message || text('Cannot load render','No se pudo abrir el render'));
+        }
+        async function selectPrimary(entry, useClean = false) {
+            const token = ++request;
+            view.setStatus?.(text('Loading revision…','Cargando revisión…'));
+            try {
+                const image = await decode(useClean && entry.cleanBlob || entry.blob);
+                if (token !== request || !live()) return;
+                current = entry; clean = useClean; baseline = null;
+                view.setImage(image.src, entry.name); syncControls(); view.setStatus?.('');
+            } catch (error) { if (token === request && live()) showLoadError(error); }
+        }
+        async function selectBaseline(entry) {
+            const token = ++request;
+            view.setStatus?.(text('Loading comparison…','Cargando comparación…'));
+            try {
+                const [image] = await Promise.all([decode(clean && entry.cleanBlob || entry.blob), view.imageReady?.()]);
+                if (token !== request || !live()) return;
+                if (!view.setComparison?.(image, {focus: !baseline, label:text('A/B image divider','Divisor de imagen A/B') + ': A ' + current.name + ' / B ' + entry.name}))
+                    throw Error(text('The revisions must have the same decoded dimensions','Las revisiones deben tener las mismas dimensiones'));
+                baseline = entry; syncControls(); view.setStatus?.('');
+            } catch (error) { if (token === request && live()) showLoadError(error); }
+        }
+        const versions = revisionButton(text('Render revision A','Revisión A'), event =>
+            revisionMenu(event,'studio_render_revision_a',history,current,entry=>selectPrimary(entry)));
+        const cleanButton = button(text('Clean master','Máster limpio'), () => void selectPrimary(current,!clean));
+        const compareButton = button('A/B', () => {
+            if (baseline) { ++request; baseline=null; view.clearComparison?.(); view.setStatus?.(''); syncControls(); return; }
+            const alternate = candidates()[0];
+            if (!alternate) { view.setStatus?.(compareButton.title); return; }
+            void selectBaseline(alternate);
+        });
+        const otherVersion = revisionButton(text('Comparison revision B','Revisión B para comparar'), event =>
+            revisionMenu(event,'studio_render_revision_b',candidates(),baseline,selectBaseline));
+        const credits = button(text('Copy credits','Copiar créditos'), () => Blockbench.setClipboardText?.(current.credits));
+        syncControls();
+        view = finishedImageViewer = viewer.openImage({src:dataUrl,name:result.name,toolbar,
+            save:()=>live() && exportPngBlob(activeBlob(),current.name+(clean?'_clean':''),translate('data.image','Image')),
+            copy:()=>live() && copyImageToClipboard(activeBlob())});
         return true;
     }
-    async function deliverRender(imageBlob, size, settings) {
-        const name = settings.file_name.replace(/[\\/:*?"<>|]+/g, '_') || DEFAULT_SETTINGS.file_name;
-        lastRenderedImage={blob:imageBlob,name};
+    async function deliverRender(imageBlob, size, settings, cleanBlob, project) {
+        const shotName = settings.file_name.replace(/[\\/:*?"<>|]+/g, '_') || DEFAULT_SETTINGS.file_name;
+        const result = await rememberStudioRender(imageBlob, cleanBlob, shotName, size, settings, project);
+        const name = result.name;
         if (settings.destination === 'save') {
-            await exportPngBlob(imageBlob, name, translate('data.image', 'Image'));
+            if (await exportPngBlob(imageBlob, name, translate('data.image', 'Image')) === null) return false;
         } else if (settings.destination === 'clipboard') {
             await copyImageToClipboard(imageBlob);
         } else {
             // Blockbench image codecs and screenshot preview reliably consume
             // data URLs, while blob: URLs can be rejected by Electron.
             const dataUrl = await blobToDataUrl(imageBlob);
+            if (project !== getActiveProject()) return;
             if (settings.destination === 'texture' && window.Codecs?.image) {
                 const existingTextures = new Set(Texture.all || []);
                 const loaded = await Codecs.image.load(dataUrl, '', [size.width, size.height]);
@@ -10707,20 +11499,13 @@
                 // rename Texture.all[0], which might be an author's existing asset.
                 const imported = newTextures.includes(loaded) ? loaded
                     : newTextures.length === 1 ? newTextures[0] : null;
-                if (imported) imported.name = name;
+                if (imported) imported.name = shotName;
             } else if (window.LightManagerUI?.mediaViewer?.openImage) {
-                await openLastStudioRender(dataUrl);
+                await openLastStudioRender({preparedDataUrl:dataUrl, result, project});
             } else if (window.Screencam?.returnScreenshot) {
                 Screencam.returnScreenshot(dataUrl);
             } else {
-                Blockbench.export({
-                    resource_id: 'studio_render',
-                    extensions: ['png'],
-                    type: 'PNG Image',
-                    savetype: 'image',
-                    name,
-                    content: dataUrl
-                });
+                if (await exportStudioPngDataUrl(dataUrl, name, 'PNG Image') === null) return false;
             }
         }
         Blockbench.showQuickMessage(translate('studio_render.message.rendered'));
@@ -11024,7 +11809,8 @@
                     delivered:false, consumed:false };
             }
             recoveryCheckpoint = await checkpointStudioRenderProject(checkpointProject, options);
-            textLayers = await sceneText.prepare(checkpointProject);
+            textLayers = await sceneText.prepare(checkpointProject,options.cinemaLayerOptions);
+            if(Array.isArray(options.textLayerIds))textLayers=textLayers.filter(layer=>layer.cinemaSubtitle||options.textLayerIds.includes(layer.entry.id));
             if (preflight.cancelled || checkpointProject !== getActiveProject()) {
                 journalStudioRenderAttempt('cancelled', { active: false });
                 return { ok: false, cancelled: true, cancelReason: preflight.cancelReason || 'project_changed',
@@ -11071,6 +11857,7 @@
         const gpuProfile = getGpuProfile(renderPreview.renderer);
         const renderSession = {
             sourcePreview,
+            lightVisibility:options.lightVisibility || null,
             startedAt: typeof performance !== 'undefined' ? performance.now() : Date.now(),
             cinematicOffline: options.cinematicOffline === true,
             yieldForProgress: options.yieldForProgress,
@@ -11156,6 +11943,7 @@
         };
         let canvas = null;
         let ctx = null;
+        let auxiliaryPasses = null;
         let bloomMaskCanvas = null;
         let bloomMaskContext = null;
         let studioBloomPipeline = null;
@@ -11164,6 +11952,7 @@
         const studioBloomProfile = getBloomVisualProfile(null, STUDIO_BLOOM_PROFILE, sourcePreview, frameRect);
         window.LightflowStudioRenderDiagnostics = {
             active: true,
+            projectId: getActiveProject()?.uuid,
             recoveryCheckpoint,
             postQualityContract: STUDIO_POST_QUALITY_CONTRACT.version,
             ambientOcclusion: null,
@@ -11258,6 +12047,7 @@
             } else await waitForFrame();
             if (renderSession.cancelled) return cancelledRenderResult();
             ({ canvas, ctx } = prepareFinalCanvas(outputSize, normalized));
+            if(options.auxiliaryActors?.length)auxiliaryPasses=createStudioAuxiliaryPasses(outputSize,options.auxiliaryActors);
 
             const studioGl = getRendererContext(renderPreview.renderer);
             if (!studioGl) {
@@ -11379,15 +12169,22 @@
             );
             Blockbench.setProgress(0);
 
-            if (typeof window.ShaderArchitectBeginStudioRenderBake === 'function') {
+            // A resident clip frame has no shader-link dialog to paint. Older Shader
+            // Architect versions and standalone stills keep the original preflight.
+            const deferBake = clipOwnsPreview && renderSession.cinematicOffline &&
+                window.ShaderArchitectPrepareStudioRenderer?.supportsDeferredBake === true;
+            const beginColdBake = async () => {
+                if (typeof window.ShaderArchitectBeginStudioRenderBake !== 'function') return;
                 renderSession.shaderBakeVisible =
                     window.ShaderArchitectBeginStudioRenderBake(renderPreview) === true;
                 if (renderSession.shaderBakeVisible) {
-                    // Paint the panel before the exact offscreen renderer links.
                     await waitForFrame();
                     await waitForFrame();
-                    if (renderSession.cancelled) return cancelledRenderResult();
                 }
+            };
+            if (!deferBake) {
+                await beginColdBake();
+                if (renderSession.cancelled) return cancelledRenderResult();
             }
 
             // Studio owns a different WebGLRenderer/context, so viewport programs are
@@ -11429,6 +12226,11 @@
                         {
                             targetRenderMode: window.ShaderEngine?.globalRenderMode || '',
                             isTaskValid: () => !renderSession.cancelled && !renderSession.studioContextLost,
+                            // The clip already owns a bounded progress clock. A cached frame
+                            // should not also pay a separate display tick per warm-up stage.
+                            beginColdBake: deferBake ? beginColdBake : undefined,
+                            yieldCachedStage: clipOwnsPreview && options.cinematicOffline === true
+                                ? options.yieldForProgress : undefined,
                             afterProgramStage: () => requireStudioGpuFence(renderPreview.renderer, renderSession),
                             afterResourceStage: () => requireStudioGpuFence(renderPreview.renderer, renderSession)
                         }
@@ -11485,6 +12287,9 @@
             renderSession.preserveSurfaceDetail = sceneUsesStudioSurfaceDetail();
             renderSession.restoreNativeParticles = freezeStudioNativeParticles();
 
+            const beautyPrograms = tiles.length > 1 ? new WeakSet() : null;
+            const stillScratch = tiles.length > 1 && !clipOwnsPreview && !temporalEnabled && sampleCount > 1
+                ? createStudioTileScratch(renderPreview.renderer, renderSession) : null;
             const renderTiles = async () => {
                 for (let index = 0; index < tiles.length; index++) {
                     if (renderSession.cancelled) return;
@@ -11539,7 +12344,10 @@
                     };
                     const retainedAccumulator = useGpuAccumulator && clipOwnsPreview
                         ? clipSession.acquireAccumulator(index, accumulationWidth, accumulationHeight, sampleCount, makeAccumulator) : null;
-                    const sampleResources = retainedAccumulator || (useGpuAccumulator ? makeAccumulator() : null);
+                    const sampleResources = retainedAccumulator || (useGpuAccumulator
+                        ? (stillScratch ? stillScratch.take(accumulationWidth, accumulationHeight, sampleCount, makeAccumulator)
+                            : makeAccumulator()) : null);
+                    let returnedScratch = false;
                     const gpuAccumulator = sampleResources?.accumulator || null;
                     const gpuSampleTexture = sampleResources?.texture || null;
                     const linearAccumulator = sampleCount > 1 && !gpuAccumulator && !temporalTile
@@ -11590,18 +12398,21 @@
                             }
 
                             beginStudioWebGLErrorScope(renderPreview.renderer);
-                            withStudioShadowSample(tile, sampleIndex, () => renderPreviewWithExactCameraPose(renderPreview, studioBloomGpuEnabled || temporalTile ? {
-                                requiredResources: studioBloomGpuEnabled ? ['sceneColor', 'sceneDepth', 'sceneEmission'] : ['sceneColor', 'sceneDepth'],
-                                onFrameResources: resources => {
-                                    if (sampleIndex === 0 && temporalTile) temporalTile.captureDepth(resources.depthTexture, sampleJitters[0]);
-                                    if (studioBloomGpuEnabled) studioBloomSession.captureSample(
-                                        resources,
-                                        tile,
-                                        sampleIndex,
-                                        sampleCount
-                                    );
-                                }
-                            } : {}));
+                            const firstUses = trackStudioBeautyPrograms(
+                                renderPreview.renderer, sampleIndex === 0 ? beautyPrograms : null,
+                                () => withStudioShadowSample(tile, sampleIndex, () => renderPreviewWithExactCameraPose(renderPreview, studioBloomGpuEnabled || temporalTile ? {
+                                    requiredResources: studioBloomGpuEnabled ? ['sceneColor', 'sceneDepth', 'sceneEmission'] : ['sceneColor', 'sceneDepth'],
+                                    onFrameResources: resources => {
+                                        if (sampleIndex === 0 && temporalTile) temporalTile.captureDepth(resources.depthTexture, sampleJitters[0]);
+                                        if (studioBloomGpuEnabled) studioBloomSession.captureSample(
+                                            resources,
+                                            tile,
+                                            sampleIndex,
+                                            sampleCount
+                                        );
+                                    }
+                                } : {}))
+                            );
                             const beautySubmittedAt = performance.now();
                             freezeStudioShadowMapAfterFirstTile(renderPreview, renderSession);
                             if (index === 0 && sampleIndex === 0) {
@@ -11609,6 +12420,18 @@
                                 // shadow atlases. Drain it before post-effects can
                                 // trigger synchronous driver program introspection.
                                 await requireStudioGpuFence(renderPreview.renderer, renderSession);
+                                if (renderSession.cancelled) return;
+                            }
+                            if (index > 0 && firstUses > 0) {
+                                // Drain only the first real use, before post or readback.
+                                // Reuse the bounded, cancellable preparation policy.
+                                renderSession.gpuFenceStage = 'beauty_first_use';
+                                renderSession.gpuPreparationPending = true;
+                                try {
+                                    await requireStudioGpuFence(renderPreview.renderer, renderSession);
+                                } finally {
+                                    renderSession.gpuPreparationPending = false;
+                                }
                                 if (renderSession.cancelled) return;
                             }
                             renderSession.gpuFenceStage = 'sample_post_effects';
@@ -11728,13 +12551,20 @@
                             false,
                             resolvedTileCanvas
                         );
+                        if(auxiliaryPasses){
+                            configureTileCamera(renderPreview,cameraSourcePreview,normalized,tile,null);
+                            auxiliaryPasses.tile(renderPreview,tile,rasterScale);
+                        }
+                        if (stillScratch && sampleResources && index + 1 < tiles.length) {
+                            returnedScratch = stillScratch.keep(sampleResources, accumulationWidth, accumulationHeight, sampleCount);
+                        }
                     } finally {
                         // A lost context has already invalidated every GPU object.
                         // Calling Three .dispose() after ANGLE restored a replacement
                         // context emits "object does not belong to this context" and
                         // can contaminate the next diagnostic render. Abandon those
                         // handles; the lost context owns their destruction.
-                        if (!retainedAccumulator) {
+                        if (!retainedAccumulator && !returnedScratch) {
                             if (renderSession.studioContextLost) sampleResources?.abandon();
                             else sampleResources?.dispose();
                         }
@@ -11757,13 +12587,17 @@
             };
 
             const tileRenderStartedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
-            await withoutStudioRenderArtKeyMarkers(() => withoutStudioRenderHighlights(async () => {
-                if (normalized.show_gizmos) {
-                    await renderTiles();
-                } else {
-                    await withoutStudioRenderGizmos(renderTiles);
-                }
-            }));
+            try {
+                await withoutStudioRenderArtKeyMarkers(() => withoutStudioRenderHighlights(async () => {
+                    if (normalized.show_gizmos) {
+                        await renderTiles();
+                    } else {
+                        await withoutStudioRenderGizmos(renderTiles);
+                    }
+                }));
+            } finally {
+                stillScratch?.release();
+            }
             const tileRenderFinishedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
             if (window.LightflowStudioRenderDiagnostics) {
                 window.LightflowStudioRenderDiagnostics.tileRenderMs =
@@ -11831,7 +12665,10 @@
             if (!renderSession.colorGradeApplied) await applyFinalColorGradeCooperatively(canvas, normalized, renderSession);
             window.LightflowStudioRenderDiagnostics.colorGradeMode = renderSession.colorGradeApplied ? 'gpu_fused' : 'cpu';
             if (renderSession.cancelled) return cancelledRenderResult();
-            sceneText.composite(canvas, textLayers);
+            const cleanMaster = options.deliver !== false && !options.consumeFrame && textLayers.length
+                ? await canvasToPngBlob(canvas) : null;
+            if (renderSession.cancelled) return cancelledRenderResult();
+            if (options.cleanMaster !== true) sceneText.composite(canvas, textLayers);
             const compositeFinishedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
             if (window.LightflowStudioRenderDiagnostics) {
                 window.LightflowStudioRenderDiagnostics.finalCompositeMs =
@@ -11846,6 +12683,7 @@
                 frameConsumerStarted = true;
                 await options.consumeFrame({
                     canvas,
+                    auxiliary:auxiliaryPasses?.result,
                     width: outputSize.width,
                     height: outputSize.height,
                     settings: Object.assign({}, normalized, {
@@ -11876,9 +12714,10 @@
                 const encodeStartedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
                 const imageBlob = await canvasToPngBlob(canvas);
                 if (renderSession.cancelled) return cancelledRenderResult();
+                let saveCancelled = false;
                 if (options.deliver !== false) {
                     journalStudioRenderAttempt('deliver');
-                    await deliverRender(imageBlob, outputSize, normalized);
+                    saveCancelled = await deliverRender(imageBlob, outputSize, normalized, cleanMaster, checkpointProject) === false;
                     if (renderSession.cancelled) return cancelledRenderResult();
                 }
                 const encodeFinishedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -11887,8 +12726,11 @@
                         Math.max(0, encodeFinishedAt - encodeStartedAt);
                 }
                 renderResult = {
-                    ok: true,
-                    delivered: options.deliver !== false,
+                    ok: !saveCancelled,
+                    // The completed image remains in history. Declining Save As
+                    // isn't a GPU abort and must not quarantine the renderer.
+                    ...(saveCancelled ? {cancelled: true, cancelReason: 'save_cancelled'} : {}),
+                    delivered: options.deliver !== false && !saveCancelled,
                     consumed: false,
                     width: outputSize.width,
                     height: outputSize.height,
@@ -11928,6 +12770,7 @@
             };
             try {
                 cleanupStage('output canvases', () => {
+                    auxiliaryPasses?.dispose(renderSession.studioContextLost);
                     if (canvas) canvas.width = canvas.height = 1;
                     if (bloomMaskCanvas) bloomMaskCanvas.width = bloomMaskCanvas.height = 1;
                     ctx = null;
@@ -11962,7 +12805,7 @@
                 cleanupStage('tile progress', () => StudioRenderFrame.clearTileProgress());
                 cleanupStage('bloom session', () => studioBloomSession?.dispose?.({
                     contextLost: !!renderSession.studioContextLost,
-                    failed: !renderResult?.ok
+                    failed: !renderResult?.ok && renderResult?.cancelReason !== 'save_cancelled'
                 }));
                 studioBloomSession = null;
 
@@ -12050,7 +12893,7 @@
                 }
             }
             journalStudioRenderAttempt('finished', { active: false, ok: renderResult?.ok === true,
-                cancelled: !!renderSession.cancelled, error: renderResult?.error || '' });
+                cancelled: !!(renderSession.cancelled || renderResult?.cancelled), error: renderResult?.error || '' });
         }
         return renderResult;
     }
@@ -12414,6 +13257,7 @@
             });
             this.resizeObserver.observe(preview.node);
             this.updateNode();
+            updateStudioFontNotice();
             syncFrameAction();
         },
 
@@ -12663,7 +13507,7 @@
             }));
             if (!referenceItems.length) referenceItems.push({name: 'studio_render.workflow.reference_empty', icon: 'image', disabled: true});
             this.menu = new Menu('studio_frame_tools', [
-                {name:workflow?.reopen?.name || 'studio_render.action.reopen_last',icon:'history',condition:()=>workflow?.reopen?workflow.reopen.condition():!!lastRenderedImage,click:()=>workflow?.reopen?workflow.reopen.click():openLastStudioRender()},
+                {name:workflow?.reopen?.name || 'studio_render.action.reopen_last',icon:'history',condition:()=>workflow?.reopen?workflow.reopen.condition():projectStudioRenderHistory(getActiveProject()).length>0,click:()=>workflow?.reopen?workflow.reopen.click():openLastStudioRender()},
                 {name: 'studio_render.workflow.preview', icon: 'preview', condition:()=>!workflow, click: () => this.renderDraft()},
                 '_',
                 {name: 'studio_render.workflow.guides', icon: currentSettings.frame_guides ? 'check_box' : 'check_box_outline_blank', click: () => {
@@ -13163,7 +14007,7 @@
         const presets = getProjectCameraPresets();
         presets.push(preset);
         if (!saveProjectCameraPresets(presets)) return null;
-        currentSettings.camera_preset_id = preset.id;
+        selectStudioOutputScope(preset.id);
         saveSettings(currentSettings);
         refreshCameraPresetForms();
         Blockbench.showQuickMessage(translate('studio_render.message.preset_created') + ': ' + preset.name);
@@ -13189,7 +14033,7 @@
         if (!updated) return false;
         presets[index] = updated;
         saveProjectCameraPresets(presets);
-        currentSettings.camera_preset_id = updated.id;
+        selectStudioOutputScope(updated.id);
         saveSettings(currentSettings);
         refreshCameraPresetForms();
         Blockbench.showQuickMessage(translate('studio_render.message.preset_updated') + ': ' + updated.name);
@@ -13203,7 +14047,7 @@
         preset.name = name;
         preset.updated_at = Date.now();
         saveProjectCameraPresets(presets);
-        currentSettings.camera_preset_id = preset.id;
+        selectStudioOutputScope(preset.id);
         saveSettings(currentSettings);
         refreshCameraPresetForms();
         Blockbench.showQuickMessage(translate('studio_render.message.preset_updated') + ': ' + preset.name);
@@ -13225,7 +14069,7 @@
         }, result => {
             if (result !== 0 && result !== 'studio_render.button.delete_preset') return;
             saveProjectCameraPresets(presets.filter(entry => entry.id !== id));
-            if (currentSettings.camera_preset_id === id) currentSettings.camera_preset_id = '';
+            if (currentSettings.camera_preset_id === id) selectStudioOutputScope('');
             saveSettings(currentSettings);
             refreshCameraPresetForms();
             Blockbench.showQuickMessage(translate('studio_render.message.preset_deleted') + ': ' + preset.name);
@@ -13340,7 +14184,7 @@
             presets[index] = edited;
         }
         if (!saveProjectCameraPresets(presets)) return false;
-        currentSettings.camera_preset_id = edited.id;
+        selectStudioOutputScope(edited.id);
         saveSettings(currentSettings);
         refreshCameraPresetForms();
         Blockbench.showQuickMessage(translate(
@@ -13771,8 +14615,9 @@
             };
         });
         if (!items.length) return;
-        new Menu(id, items, { class: 'studio_render_quick_selector_menu' })
-            .open(anchor?.currentTarget || anchor?.target || anchor);
+        const menu = new Menu(id, items, { class: 'studio_render_quick_selector_menu' });
+        menu.open(anchor?.currentTarget || anchor?.target || anchor);
+        window.LightManagerUI?.prepareScrollableMenu?.(menu);
     }
 
     function requireSelectedCameraPreset(settings) {
@@ -13819,6 +14664,11 @@
         _effects: { label: 'studio_render.group.effects', icon: 'auto_awesome' },
         _export: { label: 'studio_render.group.export', icon: 'save_alt' }
     };
+
+    const STUDIO_RENDER_EFFECT_HEADERS = [
+        ['_studio_bloom', 'bloom_enabled'],
+        ['_studio_grading', 'color_grading_enabled']
+    ];
 
     const STUDIO_RENDER_SELECT_ICONS = {
         camera_preset_id: { '': 'center_focus_weak' },
@@ -13988,18 +14838,89 @@
         return enhanced;
     }
 
+    function updateStudioFontNotice() {
+        const frame = StudioRenderFrame;
+        const summary = activeDialog?.form?.form_data?._studio_summary?.bar;
+        if (!summary && !frame.toolbar) return;
+        const missing = sceneText.missingVisibleFonts();
+        const names = [...missing.values()];
+        const heading = translate('studio_render.text.font_export_fallback');
+        const title = heading + ' ' + names.join(', ');
+        const text = translate('studio_render.text.import_font');
+
+        // This is a recovery action, not another persistent output setting.
+        // Keep all draft values and focus intact when a face is restored.
+        if (summary) {
+            const summaryRow = summary.closest('.studio_workflow_review_row') || summary;
+            let note = summaryRow.parentNode?.querySelector('.studio_render_font_notice');
+            if (!missing.size) {
+                if (note?.contains(document.activeElement)) {
+                    const focus = activeDialog.object?.querySelector('.form_bar__studio_workflow_tab button.selected')
+                        || activeDialog.object?.querySelector('button.cancel_btn');
+                    focus?.focus({preventScroll: true});
+                }
+                note?.remove();
+            } else {
+                if (!note) {
+                    note = Interface.createElement('div', {class: 'studio_render_font_notice', role: 'status'});
+                    const restore = Interface.createElement('button', {type: 'button', class: 'studio_render_font_restore'});
+                    restore.append(Blockbench.getIconNode('file_upload'), document.createTextNode(text));
+                    restore.addEventListener('click', () => sceneText.restoreMissingFont());
+                    note.append(document.createElement('span'), restore);
+                    summaryRow.before(note);
+                }
+                const message = note.querySelector('span');
+                message.title = title;
+                message.textContent = heading + ' ' + names.slice(0, 2).join(', ') + (names.length > 2 ? ' +' + (names.length - 2) : '');
+            }
+        }
+        if (frame.toolbar) {
+            const previous = frame.toolbar.querySelector('.studio_render_missing_font');
+            if (missing.size && !frameWorkflows.get(frame.stateOwner)) {
+                const button = previous || frame.createButton('studio_render_missing_font', 'font_download',
+                    'studio_render.text.import_font', text, () => frame.openSettings());
+                button.title = title + ' · ' + text;
+                button.setAttribute('aria-label', button.title);
+                if (!previous) {
+                    frame.toolbar.querySelector('.studio_render_settings_button')?.after(button);
+                    frame.updateToolbarLayout();
+                }
+            } else if (previous) {
+                previous.remove();
+                frame.updateToolbarLayout();
+            }
+        }
+    }
+
     function applyStudioRenderFormLayout(dialog, manager = false) {
         const api = getStudioRenderFormUI();
-        if (!api || !dialog?.form) return;
+        if (!api || !dialog?.form) {
+            if (!manager) updateStudioFontNotice();
+            return;
+        }
         const groups = manager
             ? [{
                 elements: ['camera_preset_apply', 'camera_preset_create', 'camera_preset_edit', 'camera_preset_update', 'camera_preset_delete'],
                 gap: '6px'
             }]
             : [
-                { elements: ['frame_edit', 'frame_reset'], gap: '6px' }
+                { elements: ['frame_edit', 'frame_reset'], gap: '6px' },
+                { elements: ['_studio_summary', '_studio_doctor'], gap: '8px', class_name: 'studio_workflow_review_row',
+                    flex: {_studio_summary: '1 1 200px', _studio_doctor: '0 1 auto'} }
             ];
+        const design = api.formDesign;
+        if (!manager && design?.effectHeading) {
+            for (const [folder, toggle] of STUDIO_RENDER_EFFECT_HEADERS) {
+                // Deliberately omit a disclosure lock: a switch changes only
+                // the effect, never the folder's expansion or its chevron.
+                groups.push(design.effectHeading(folder, toggle, 'studio_workflow_effect_heading'));
+            }
+        }
         api.applyFormGroups(dialog.form, groups);
+        if (!manager) {
+            api.installDisclosureCards?.(dialog.form, '_studio_');
+            updateStudioFontNotice();
+        }
     }
 
     function openCameraPresetManagerDialog() {
@@ -14079,7 +15000,7 @@
             }, onCancel: () => openCameraPresetManagerDialog()});
         }));
         const select = id => {
-            currentSettings.camera_preset_id = id;
+            selectStudioOutputScope(id);
             saveSettings(currentSettings);
             dialog.refreshLibrary(true);
         };
@@ -14556,9 +15477,10 @@
             },
             file_name: {
                 type: 'text',
-                label: 'studio_render.field.file_name',
+                label: settings.camera_preset_id ? 'studio_render.field.preset_file_name' : 'studio_render.field.project_file_name',
                 value: settings.file_name
-            }
+            },
+            credit_text: {type: 'text', label: 'studio_render.workflow.credits', value: settings.credit_text}
         });
     }
 
@@ -14876,16 +15798,19 @@
     }
 
     const SCENE_COMPOSER_PANEL_GROUP_PREFIX = '_composer_group_';
+    const SCENE_COMPOSER_HEADER_TOGGLES = Object.freeze({
+        preview: 'viewport_bloom_enabled', bloom: 'bloom_enabled', grading: 'color_grading_enabled'
+    });
     const SCENE_COMPOSER_PANEL_GROUPS = [
         {
-            id: 'preview', label: 'studio_render.composer.group.preview', icon: 'visibility', color: '#75D7FF',
+            id: 'preview', label: 'studio_render.composer.group.preview', icon: 'visibility',
             entries: [
                 { subsection: 'studio_render.composer.section.playback', icon: 'speed' },
                 'viewport_bloom_enabled', 'viewport_bloom_quality', 'viewport_bloom_fps'
             ]
         },
         {
-            id: 'bloom', label: 'studio_render.composer.group.bloom', icon: 'flare', color: '#F58BC4',
+            id: 'bloom', label: 'studio_render.composer.group.bloom', icon: 'flare',
             entries: [
                 'bloom_enabled',
                 { subsection: 'studio_render.composer.section.threshold', icon: 'filter_alt' },
@@ -14899,11 +15824,11 @@
             ]
         },
         {
-            id: 'rim_halo', label: 'studio_render.composer.group.rim_halo', icon: 'radio_button_unchecked', color: '#F58BC4',
+            id: 'rim_halo', label: 'studio_render.composer.group.rim_halo', icon: 'radio_button_unchecked',
             entries: ['rendercraft_halo_radius', 'rendercraft_halo_softness']
         },
         {
-            id: 'grading', label: 'studio_render.composer.group.grading', icon: 'palette', color: '#C5A6E8',
+            id: 'grading', label: 'studio_render.composer.group.grading', icon: 'palette',
             entries: [
                 'color_grading_enabled',
                 { subsection: 'studio_render.composer.section.image', icon: 'tonality' },
@@ -15093,33 +16018,31 @@
                 color: bloomStatusKey === 'studio_render.workflow.no_contribution'
                     ? 'var(--color-warning)' : 'var(--color-subtle_text)', font_size: '12px'
             },
-            _composer_mode: design.tabs({
-                value: sceneComposerPanelMode,
-                description: 'studio_render.workflow.technical',
-                options: {
-                    essentials: { name: translate('studio_render.workflow.essentials') },
-                    advanced: { name: translate('studio_render.workflow.advanced') }
-                }
-            }),
             _composer_search: design.search({
-                placeholder: 'Find setting', active_label: 'Active only',
-                collapse_label: 'Collapse all'
+                placeholder: translate('generic.search', 'Search'), compact_toolbar: true, hide_collapse: true
+            }),
+            _composer_mode: design.advancedSearchToggle({
+                label: translate('studio_render.workflow.advanced'),
+                value: sceneComposerPanelMode === 'advanced',
+                description: translate('studio_render.workflow.advanced_controls')
             })
         };
 
         SCENE_COMPOSER_PANEL_GROUPS.forEach(group => {
             const groupKey = SCENE_COMPOSER_PANEL_GROUP_PREFIX + group.id;
+            const master = SCENE_COMPOSER_HEADER_TOGGLES[group.id];
             const groupOpen = sceneComposerPanelGroupsOpen[group.id] !== false;
             const groupState = getSceneComposerGroupState(group, settings);
             form[groupKey] = design.group({
                 condition: group.id === 'preview' ? result => !!result.bloom_enabled : undefined,
                 label: group.label,
                 label_icon: group.icon,
-                label_icon_color: group.color,
+                label_icon_color: 'var(--color-subtle_text)',
+                disclosure_toggle: master,
                 value: groupOpen,
                 icon_size: '20px',
-                icon_color_on: group.color,
-                icon_color_off: `color-mix(in srgb, ${group.color} 55%, var(--color-subtle_text))`,
+                icon_color_on: 'var(--color-text)',
+                icon_color_off: 'var(--color-subtle_text)',
                 description: group.label,
                 summary: groupState.summary,
                 modified: form => group.entries.filter(entry => typeof entry === 'string').some(key => (
@@ -15130,23 +16053,26 @@
                     )
                 )),
                 modified_label: 'Contains modified settings',
-                modified_color: group.color,
+                modified_color: 'var(--color-accent)',
                 active: groupState.active
             });
+            if (master && source[master]) {
+                const control = createSceneComposerPanelControl(master, source[master], null, true, 'var(--color-accent)');
+                // The switch controls the effect, not disclosure. Match the
+                // heading's applicability without requiring the folder open.
+                if (group.id === 'preview') control.condition = result => !!result.bloom_enabled;
+                control.panel_category_visible = true;
+                form[master] = control;
+            }
             let subsectionIndex = 0;
             group.entries.forEach(entry => {
+                if (entry === master) return;
                 if (entry && typeof entry === 'object' && entry.subsection) {
                     const subsectionKey = `_composer_subsection_${group.id}_${subsectionIndex++}`;
                     form[subsectionKey] = design.subsection({
                         panel_category_visible: sceneComposerPanelMode !== 'essentials',
                         value: translate(entry.subsection, entry.subsection),
                         icon: entry.icon,
-                        icon_color: group.color,
-                        separator_color: `color-mix(in srgb, ${group.color} 58%, var(--color-border))`,
-                        border_left: `1px solid color-mix(in srgb, ${group.color} 72%, var(--color-border))`,
-                        background: `color-mix(in srgb, ${group.color} 4%, transparent)`,
-                        margin_left: '4px',
-                        margin_right: '4px',
                         // Subheadings are presentation, not editable settings.
                         // Do not leave orphaned headings when their effect is
                         // switched off (verified in native Blockbench 5.2.2).
@@ -15157,7 +16083,7 @@
                     return;
                 }
                 if (source[entry]) {
-                    form[entry] = createSceneComposerPanelControl(entry, source[entry], groupKey, groupOpen, group.color);
+                    form[entry] = createSceneComposerPanelControl(entry, source[entry], groupKey, groupOpen, 'var(--color-accent)');
                     if (group.id === 'preview') {
                         const condition = form[entry].condition;
                         form[entry].condition = result => !!result.bloom_enabled && (!condition || Condition(condition, result));
@@ -15174,11 +16100,13 @@
         syncingSceneComposerPanel = true;
         const scrollContainer = sceneComposerPanel.node?.querySelector?.('.form');
         const scrollTop = scrollContainer?.scrollTop || 0;
+        const formView = window.LightManagerUI?.captureFormView?.(sceneComposerPanel.form);
         sceneComposerPanel.form.form_config = (window.LightManagerUI?.prepareForm || (form => form))(createSceneComposerPanelForm(currentSettings));
         sceneComposerPanel.form.buildForm();
         refreshSceneComposerGroupMetadata();
         const nextScrollContainer = sceneComposerPanel.node?.querySelector?.('.form');
         if (nextScrollContainer) nextScrollContainer.scrollTop = scrollTop;
+        window.LightManagerUI?.restoreFormView?.(sceneComposerPanel.form, formView);
         syncingSceneComposerPanel = false;
     }
 
@@ -15301,79 +16229,200 @@
         const size = computeOutputSize(normalized, rect);
         return `${size.width} × ${size.height} px · ${translate('studio_render.option.background.' + settings.background_mode, settings.background_mode)} · ${translate('studio_render.option.samples.' + (settings.samples || 1), settings.samples || 1)}`;
     }
+    function inspectStudioOutput(input, preview = getPreview()) {
+        const settings = normalizeFrameForm(input);
+        const size = resolveOutputSizeForSettings(settings, {preview});
+        const legalSize = validateOutputSize(size);
+        const renderer = getOffscreenPreview()?.renderer || preview?.renderer;
+        const viewportGL = getRendererContext(preview?.renderer);
+        const gl = getRendererContext(renderer);
+        const gpu = getGpuProfile(renderer);
+        const contextReady = !!viewportGL && !viewportGL.isContextLost?.()
+            && !!gl && !gl.isContextLost?.();
+        const hasClipboard = typeof navigator.clipboard?.write === 'function' && typeof ClipboardItem !== 'undefined';
+        const hub = window.LightflowHub?.getOutputDiagnostics?.();
+        const issues = [];
+        const add = (code, level = 'warning') => issues.push({code, level});
+        if (!preview) add('viewport', 'blocker');
+        else if (!contextReady) add('context', 'blocker');
+        if (!legalSize) add('size', 'blocker');
+        if (settings.destination === 'clipboard' && !hasClipboard) add('clipboard', 'blocker');
+        if (settings.destination === 'texture' && !getActiveProject()) add('texture', 'blocker');
+        if (activeRenderSession || studioRecoveryPreflight || studioTexturePauseTime !== null || window.LightManagerStudioRenderSession) add('busy', 'blocker');
+        if (contextReady && gpu.classification === 'software') add('software');
+        if (hub?.modules.some(module => !module.compatible)) add('module');
+        const enabled = hub?.modules.filter(module => !module.disabled) || [];
+        if (enabled.some(module => module.differentSource) &&
+            enabled.some(module => !module.differentSource || module.source === 'github')) add('source');
+        if (['rate_limit','not_found','timeout','offline','unavailable'].includes(hub?.catalog)) add(hub.catalog);
+        const samples = clamp(parseInt(settings.samples, 10) || 1, 1, 8);
+        const tile = contextReady && legalSize ? resolveTileSize(settings, renderer, 1, samples) : null;
+        const version = value => typeof value === 'string' && /^\d+(?:\.\d+){0,3}(?:[-+][a-z0-9.-]{1,24})?$/i.test(value) ? value : '-';
+        return {issues, size, legalSize, samples, tile, rgbaBytes: size.width * size.height * 4,
+            context: contextReady ? 'ready' : 'unavailable', gpu: gpu.classification, destination: settings.destination,
+            blockbench: version(Blockbench.version),
+            hub: hub ? {
+                channel: ['stable','main','experimental','local'].includes(hub.channel) ? hub.channel : '-',
+                catalog: ['ready','local','unchecked','rate_limit','not_found','timeout','offline','unavailable'].includes(hub.catalog) ? hub.catalog : '-',
+                modules: hub.modules.filter(module => ['light_manager','shader_architect','lightflow_environment','lightflow_atmosphere','studio_render'].includes(module.id))
+                    .map(module => ({id: module.id, version: version(module.version),
+                        compatible: !!module.compatible, differentSource: !!module.differentSource, disabled: !!module.disabled}))
+            } : null};
+    }
+
+    function openStudioRenderDoctor(event) {
+        event?.stopPropagation?.();
+        if (event?.repeat || !activeDialog) return;
+        const info = inspectStudioOutput({...currentSettings, ...activeDialog.getFormResult()});
+        const t = key => translate('studio_render.doctor.' + key);
+        const summary = info.issues.length ? t(info.issues[0].code) : t('ready');
+        const size = info.size.width + ' × ' + info.size.height + ' px';
+        const details = [size, info.tile ? t('tile') + ': ' + info.tile + ' px' : null,
+            t('rgba') + ': ' + (info.rgbaBytes / (1024 * 1024)).toFixed(1) + ' MiB'].filter(Boolean).join('  \n');
+        const notes = info.destination === 'save' ? [t('disk')] : [];
+        const report = JSON.stringify({schema: 1, ...info}, null, 2);
+        return Blockbench.showMessageBox({
+            title: t('title'), message: [summary, details, ...notes].join('\n\n'),
+            icon: info.issues.some(issue => issue.level === 'blocker') ? 'warning' : 'info',
+            buttons: [t('copy'), translate('dialog.close')], confirmIndex: 1, cancelIndex: 1
+        }, result => {
+            if (result !== 0) return;
+            Promise.resolve().then(() => navigator.clipboard.writeText(report))
+                .then(() => Blockbench.showQuickMessage(t('copied')), () => Blockbench.showQuickMessage(t('copy_failed')));
+        });
+    }
+
+    function updateStudioOutputSummary(form, settings) {
+        const field = form?.form_data?._studio_summary;
+        if (!field) return;
+        const text = studioOutputSummary(settings);
+        // prepareForm turns native info into bar_display. Its content (and its
+        // value) must follow the draft, not just the legacy .small_text span.
+        if (field.content_node && typeof field.setValue === 'function') {
+            if (field.getValue?.() !== text) field.setValue(text, false);
+        } else {
+            const label = field.bar?.querySelector('.small_text');
+            if (label && label.textContent !== text) label.textContent = text;
+        }
+    }
+
     function createStudioWorkflowForm(settings) {
         const source = createDialogForm(settings);
+        const design = window.LightManagerUI?.formDesign;
+        const tabsType = FormElement.types.tab_select ? 'tab_select' : FormElement.types.horizontal_select ? 'horizontal_select' : 'select';
         // Reuse the capture bindings; disclosure belongs to each task, not a
         // global switch that reveals unrelated technical settings at once.
         const form = {
             _studio_workflow_tab: {
-                type: FormElement.types.tab_select ? 'tab_select' : FormElement.types.horizontal_select ? 'horizontal_select' : 'select',
-                presentation:'flat',
+                ...(tabsType === 'tab_select' ? design?.tabs?.({presentation: 'connected'}) : {}),
+                type: tabsType, presentation: 'connected',
                 label: false, value: studioWorkflowTab,
                 options: FormElement.types.horizontal_select
                     ? {camera: {name: 'studio_render.workflow.camera', icon: 'lightflow:renderframe'}, output: {name: 'studio_render.workflow.output', icon: 'photo_size_select_large'}, image: {name: 'studio_render.workflow.image', icon: 'auto_fix_high'}}
                     : {camera: 'studio_render.workflow.camera', output: 'studio_render.workflow.output', image: 'studio_render.workflow.image'}
-            },
-            _studio_summary: {type: 'info', text: studioOutputSummary(settings)}
+            }
         };
         const inTab = (result, tab) => (result._studio_workflow_tab || studioWorkflowTab) === tab;
-        const add = (tab, keys, detail, extraCondition) => keys.forEach(key => {
+        const folderOpen = (id, result) => !id || (result[id] ?? form[id]?.value) === true;
+        const add = (tab, keys, {folder, condition, ends_group = false} = {}) => keys.forEach((key, index) => {
             const original = source[key];
             if (!original) return;
-            form[key] = {...original, condition: result => inTab(result, tab) && (!extraCondition || extraCondition(result)) &&
-                (!original.condition || Condition(original.condition, {...result, show_advanced: detail ? !!result[detail] : true}))};
-            if (key === 'camera_preset_apply') form[key].condition = result => inTab(result, tab) && !!getCameraPresetById(result.camera_preset_id);
-            if (key === 'file_name') form[key].condition = result => inTab(result, tab) && result.destination !== 'clipboard';
+            form[key] = {...original,
+                ends_group: ends_group && index === 0,
+                condition: result => inTab(result, tab) && folderOpen(folder, result) &&
+                    (!condition || condition(result)) &&
+                    (key !== 'file_name' || result.destination !== 'clipboard') &&
+                    // show_advanced only gates availability in the source form.
+                    // Each modal folder now owns disclosure of its own controls.
+                    (!original.condition || Condition(original.condition, {...result, show_advanced: true}))};
         });
-        const section = (tab, id, title, icon, condition) => {
-            form['_studio_' + id] = {type: 'bar_display', value: translate(title, title), icon, expand: true,
+        const folder = (tab, id, title, icon, {condition, open = true} = {}) => {
+            const key = '_studio_' + id;
+            const config = {label: title, label_icon: icon, value: open, quiet_disclosure: true,
                 condition: result => inTab(result, tab) && (!condition || condition(result))};
+            form[key] = design?.group ? design.group(config) : {type: 'checkbox', ...config};
+            return key;
         };
-        const detail = (tab, id, title, condition) => {
-            form[id] = {...source.show_advanced, label: title, value: !!settings.show_advanced,
-                condition: result => inTab(result, tab) && (!condition || condition(result))};
-        };
-        section('output', 'size', 'studio_render.group.output', 'photo_size_select_large');
         add('output', ['resolution_preset', 'resolution', 'samples']);
         form.samples.label = 'studio_render.workflow.quality';
         for (const [value, title] of [['1','draft'], ['4','standard'], ['8','high']]) {
             const name = 'studio_render.workflow.' + title;
-            form.samples.options[value] = {name: translate(name, title), icon: value === '1' ? 'speed' : value === '4' ? 'photo' : 'high_quality'};
+            form.samples.options[value] = form.samples.type === 'select' ? name :
+                {name: translate(name, title), icon: value === '1' ? 'speed' : value === '4' ? 'photo' : 'high_quality'};
         }
         form._studio_size_hint = {type: 'info', text: translate('studio_render.workflow.size_hint'), condition: result => inTab(result, 'output') && result.capture_area === 'frame' && result.match_frame_ratio};
-        section('output', 'background', 'studio_render.field.background_mode', 'wallpaper');
-        add('output', ['background_mode', 'background_color']);
-        section('output', 'destination', 'studio_render.group.export', 'output');
-        add('output', ['destination', 'file_name']);
-        detail('output', '_studio_output_detail', 'studio_render.workflow.more_output');
-        section('output', 'technical', 'studio_render.workflow.technical', 'tune', result => result._studio_output_detail);
-        add('output', ['output_scale', 'tile_size', 'gpu_status', 'show_gizmos', 'show_tile_grid'], '_studio_output_detail');
+        const background = folder('output', 'background', 'studio_render.field.background_mode', 'wallpaper');
+        add('output', ['background_mode', 'background_color'], {folder: background});
+        const destination = folder('output', 'destination', 'studio_render.group.export', 'output');
+        add('output', ['destination', 'file_name'], {folder: destination});
+        if (previousOutputName) {
+            const title = translate('studio_render.field.restore_name') + ': ' + previousOutputName;
+            const restore = () => {
+                const field = activeDialog?.form?.form_data?.file_name;
+                if (!field) return;
+                field.setValue(previousOutputName);
+                const input = field.bar?.querySelector('input');
+                input?.dispatchEvent(new Event('input', {bubbles:true}));
+                input?.focus();
+            };
+            const text = title.length > 52 ? title.slice(0, 51) + '…' : title;
+            form._studio_previous_file_name = getStudioRenderFormUI()
+                ? makeStudioRenderAction(text, 'restore', restore, {title, semantic_button:true})
+                : {type:'buttons', buttons:[text], click:restore};
+            form._studio_previous_file_name.condition = result => inTab(result, 'output') && folderOpen(destination, result) &&
+                result.destination !== 'clipboard' && result.file_name === DEFAULT_SETTINGS.file_name;
+        }
+        const fileDetails = folder('output', 'file_detail', 'studio_render.workflow.file_details', 'description',
+            {open: !!settings.credit_text});
+        add('output', ['credit_text'], {folder: fileDetails});
+        const technical = folder('output', 'output_detail', 'studio_render.workflow.more_output', 'tune',
+            {open: !!settings.show_advanced});
+        add('output', ['output_scale', 'tile_size', 'gpu_status', 'show_gizmos', 'show_tile_grid'], {folder: technical});
 
-        section('camera', 'camera', 'studio_render.group.camera', 'videocam');
-        add('camera', ['angle_preset', 'zoom']);
-        section('camera', 'frame', 'studio_render.group.frame', 'lightflow:renderframe');
-        add('camera', ['capture_area']);
-        add('camera', ['frame_edit', 'frame_reset'], null, result => result.capture_area === 'frame');
-        form._studio_frame_hint = {type: 'info', text: translate('studio_render.workflow.frame_hint'), condition: result => inTab(result, 'camera') && result.capture_area === 'frame'};
-        section('camera', 'presets', 'studio_render.group.camera_presets', 'bookmark_border');
-        add('camera', ['camera_preset_id', 'camera_preset_manage']);
+        add('camera', ['angle_preset', 'zoom'], {ends_group: true});
+        const frame = folder('camera', 'frame', 'studio_render.group.frame', 'lightflow:renderframe');
+        add('camera', ['capture_area'], {folder: frame});
+        add('camera', ['frame_edit', 'frame_reset', 'frame_tools'], {folder: frame, condition: result => result.capture_area === 'frame'});
+        form._studio_frame_hint = {type: 'info', text: translate('studio_render.workflow.frame_hint'),
+            condition: result => inTab(result, 'camera') && folderOpen(frame, result) && result.capture_area === 'frame'};
+        const presets = folder('camera', 'presets', 'studio_render.group.camera_presets', 'bookmark_border');
+        add('camera', ['camera_preset_id', 'camera_preset_manage', 'camera_preset_tools'], {folder: presets});
 
-        add('image', ['shading']);
-        add('image', ['bloom_enabled', 'bloom_strength', 'bloom_emissive_strength']);
-        detail('image', '_studio_bloom_detail', 'studio_render.workflow.more_bloom', result => result.bloom_enabled);
-        add('image', ['bloom_threshold', 'bloom_soft_knee', 'bloom_core_strength', 'bloom_core_radius', 'bloom_halo_strength', 'bloom_radius', 'bloom_hdr_strength', 'bloom_occlusion'], '_studio_bloom_detail');
-        section('image', 'rim_halo', 'studio_render.composer.group.rim_halo', 'radio_button_unchecked');
-        add('image', ['rendercraft_halo_radius', 'rendercraft_halo_softness']);
-        add('image', ['color_grading_enabled', 'exposure', 'contrast', 'saturation', 'vignette']);
-        form.color_grading_enabled.label = 'studio_render.workflow.grading';
-        detail('image', '_studio_color_detail', 'studio_render.workflow.more_color', result => result.color_grading_enabled);
-        add('image', ['temperature', 'tint'], '_studio_color_detail');
-        section('image', 'preview', 'studio_render.workflow.preview_group', 'visibility', result => result.bloom_enabled);
-        add('image', ['viewport_bloom_enabled']);
-        form._studio_bloom_status = {type: 'info', text: translate('studio_render.workflow.preview_off'), condition: result => inTab(result, 'image') && result.bloom_enabled && !result.viewport_bloom_enabled};
-        detail('image', '_studio_preview_detail', 'studio_render.workflow.technical', result => result.bloom_enabled && result.viewport_bloom_enabled);
-        add('image', ['viewport_bloom_fps', 'viewport_bloom_quality'], '_studio_preview_detail');
+        add('image', ['shading'], {ends_group: true});
+        const effectFolder = (id, title, icon, enabledKey, label, offText, fields) => {
+            const key = folder('image', id, title, icon, {open: !!(settings[enabledKey] || settings.show_advanced)});
+            // Header switch stays operable even when the settings are folded.
+            add('image', [enabledKey]);
+            form[enabledKey].label = label;
+            if (design?.checkbox) form[enabledKey] = design.checkbox({...form[enabledKey], separator: false});
+            form[key + '_off'] = {type: 'info', text: translate(offText),
+                condition: result => inTab(result, 'image') && folderOpen(key, result) && !result[enabledKey]};
+            add('image', fields, {folder: key, condition: result => !!result[enabledKey]});
+        };
+        effectFolder('bloom', 'studio_render.workflow.bloom', 'auto_awesome', 'bloom_enabled', 'studio_render.field.bloom_enabled', 'studio_render.workflow.bloom_off', [
+            'bloom_strength', 'bloom_emissive_strength', 'bloom_threshold', 'bloom_soft_knee', 'bloom_core_strength',
+            'bloom_core_radius', 'bloom_halo_strength', 'bloom_radius', 'bloom_hdr_strength', 'bloom_occlusion'
+        ]);
+        const rim = folder('image', 'rim_halo', 'studio_render.composer.group.rim_halo', 'radio_button_unchecked');
+        add('image', ['rendercraft_halo_radius', 'rendercraft_halo_softness'], {folder: rim});
+        effectFolder('grading', 'studio_render.workflow.grading', 'palette', 'color_grading_enabled', 'studio_render.field.color_grading_enabled', 'studio_render.composer.status.grading_off', [
+            'exposure', 'contrast', 'saturation', 'temperature', 'tint', 'vignette'
+        ]);
+        const preview = folder('image', 'preview', 'studio_render.workflow.preview_group', 'visibility',
+            {condition: result => result.bloom_enabled});
+        add('image', ['viewport_bloom_enabled'], {folder: preview});
+        form._studio_bloom_status = {type: 'info', text: translate('studio_render.workflow.preview_off'),
+            condition: result => inTab(result, 'image') && folderOpen(preview, result) && result.bloom_enabled && !result.viewport_bloom_enabled};
+        add('image', ['viewport_bloom_fps', 'viewport_bloom_quality'], {folder: preview});
         if (form.exposure.type === 'combo_slider') form.exposure.marks = [{value: .5, label: '½'}, {value: 1, icon: 'brightness_6', title: '1×'}, {value: 2, label: '2×'}];
+        // Always review the *actual draft*, from whichever tab the artist renders.
+        // These are native form elements: validation observes exactly the same draft
+        // as Render/Apply and never creates a second copy of the settings.
+        form._studio_summary = {type: 'info', text: studioOutputSummary(settings), ends_group: true};
+        const checkOutput = translate('studio_render.doctor.action');
+        form._studio_doctor = getStudioRenderFormUI()
+            ? makeStudioRenderAction(checkOutput, 'fact_check', openStudioRenderDoctor, {semantic_button: true})
+            : {type: 'buttons', buttons: [checkOutput], click: openStudioRenderDoctor};
         return form;
     }
 
@@ -15383,6 +16432,18 @@
         activeDialog?.hide?.();
         currentSettings = loadSettings();
         const initialFrame = StudioRenderFrame.state ? {...StudioRenderFrame.state} : null;
+        const owner = getActiveProject();
+        const drafts = new Map();
+        const rememberName = form => {
+            if (typeof form.file_name === 'string' && form.file_name !== currentSettings.file_name) {
+                drafts.set(currentSettings.camera_preset_id || '', form.file_name);
+            }
+        };
+        const commitNames = form => {
+            if (owner !== getActiveProject()) return false;
+            rememberName(form);
+            return saveStudioOutputNames(drafts, owner);
+        };
         activeDialog = new Dialog({
             id: 'studio_render',
             title: 'studio_render.dialog.title',
@@ -15391,9 +16452,27 @@
             buttons: ['studio_render.button.render', 'studio_render.workflow.save', 'dialog.cancel'],
             confirmIndex: 0, cancelIndex: 2,
             onFormChange(form) {
-                if (['camera', 'output', 'image'].includes(form._studio_workflow_tab)) studioWorkflowTab = form._studio_workflow_tab;
-                if (form.camera_preset_id && form.camera_preset_id !== currentSettings.camera_preset_id) {
-                    applyCameraPreset(form.camera_preset_id);
+                if (form._studio_workflow_tab !== studioWorkflowTab && ['camera', 'output', 'image'].includes(form._studio_workflow_tab)) {
+                    studioWorkflowTab = form._studio_workflow_tab;
+                    // A long Image tab must not leave the next tab scrolled past its first control.
+                    const content = this.object?.querySelector('.dialog_content');
+                    if (content) content.scrollTop = 0;
+                }
+                if (owner !== getActiveProject()) return;
+                rememberName(form);
+                if (typeof form.camera_preset_id === 'string' && form.camera_preset_id !== currentSettings.camera_preset_id) {
+                    if (form.camera_preset_id) applyCameraPreset(form.camera_preset_id);
+                    else selectStudioOutputScope('');
+                    if (drafts.has(form.camera_preset_id)) currentSettings.file_name = drafts.get(form.camera_preset_id);
+                    const field = this.form.form_data.file_name?.bar;
+                    const label = field?.querySelector('.light_manager_control_label > span,label');
+                    const scope = translate(currentSettings.camera_preset_id ? 'studio_render.field.preset_file_name' : 'studio_render.field.project_file_name');
+                    if (label) {
+                        label.textContent = scope;
+                        const wrapper = label.closest('.light_manager_control_label');
+                        if (wrapper) wrapper.title = scope;
+                    }
+                    if (field) { field.title = scope; field.setAttribute('aria-label',scope); }
                     for (const [key,value] of Object.entries(currentSettings)) this.form.form_data[key]?.setValue?.(value, false);
                     this.form.setToggles?.({zoom:false}, false);
                     this.form.form_data.zoom?.syncInlineToggle?.();
@@ -15402,12 +16481,12 @@
                 const next = normalizeFrameForm({...currentSettings, ...form});
                 this.form.form_data.resolution?.setValue(next.resolution, false);
                 currentSettings = next;
-                const summary = this.form?.form_data?._studio_summary?.bar?.querySelector('.small_text');
-                if (summary) summary.textContent = studioOutputSummary(next);
+                updateStudioOutputSummary(this.form, next);
                 StudioRenderFrame.updateNode();
                 refreshSceneComposerPreviews();
             },
             onConfirm(form) {
+                if (!commitNames(form)) return false;
                 const settings = normalizeFrameForm({...currentSettings, ...form});
                 saveSettings(settings);
                 if (StudioRenderFrame.node) StudioRenderFrame.saveState(true);
@@ -15417,7 +16496,9 @@
             },
             onButton(index) {
                 if (index !== 1) return;
-                saveSettings(normalizeFrameForm({...currentSettings, ...this.getFormResult()}));
+                const form = this.getFormResult();
+                if (!commitNames(form)) return false;
+                saveSettings(normalizeFrameForm({...currentSettings, ...form}));
                 if (StudioRenderFrame.node) StudioRenderFrame.saveState(true);
                 StudioRenderFrame.updateNode(); refreshSceneComposerPreviews();
                 activeDialog = null;
@@ -15509,43 +16590,82 @@
             .lightflow_render_progress button { min-height: 28px; flex-shrink: 0; border-radius: max(0px, calc(var(--lf-progress-radius) - var(--lf-progress-padding) - var(--lf-progress-border))); }
             #studio_render .form_bar__studio_workflow_tab { position: sticky; top: 0; z-index: 2; background: var(--color-ui); }
             #studio_render .dialog_content {
-                scrollbar-gutter: stable;
-                height: min(460px, calc(100vh - 190px));
+                height: auto;
+                max-height: min(70vh, calc(100vh - 155px));
                 overflow-y: auto;
+                overscroll-behavior: contain;
             }
             #studio_render { max-width: calc(100vw - 32px); container-type:inline-size; container-name:lightflow-studio; }
-            #studio_render .form { --max_label_width: 138px !important; }
-            #studio_render .form_bar[form_type] > .name_space_left { width: 130px; flex: 0 0 130px; overflow-wrap: anywhere; }
+            #studio_render .form { --studio-label: clamp(94px, 26cqi, 146px); --max_label_width: var(--studio-label) !important; }
+            #studio_render .form_bar[form_type] > .name_space_left { width: var(--studio-label); flex: 0 0 var(--studio-label); overflow-wrap: anywhere; }
             #studio_render .form_bar[form_type] > .half { width: auto; flex: 1 1 0; min-width: 0; }
             #studio_render .form_bar[form_type] { padding-inline: 4px; }
-            #studio_render .form_bar:has(.compact_dropdown_select) > div > span { flex: 0 0 130px; white-space: normal !important; line-height: 1.25; }
+            #studio_render .form_bar:has(.compact_dropdown_select) > div > span { flex: 0 0 var(--studio-label); white-space: normal !important; line-height: 1.25; }
             #studio_render [class*="form_bar__studio_"][class*="hint"] .small_text { font-size: 12px; line-height: 1.4; color: var(--color-subtle_text); }
-            #studio_render .form_bar_bloom_enabled,
-            #studio_render .form_bar_color_grading_enabled { margin: 10px 0 3px; border-bottom: 1px solid var(--color-border); }
-            #studio_render .form_bar_bloom_enabled .custom_checkbox span,
-            #studio_render .form_bar_color_grading_enabled .custom_checkbox span { font-weight: 600; color: var(--color-text); }
-            #studio_render [class*="form_bar__studio_"] .bar_display {
-                padding: 0; min-height: 30px; justify-content: flex-start;
-                color: var(--color-text); font-weight: 600; gap: 8px;
+            /* The shared tabs dock real form fields inside their tabpanel, so
+               the shared folder card's normal direct-child form CSS cannot
+               reach those wrappers. Keep their docked geometry scoped here. */
+            #studio_render .lf-tab-content > .lf-disclosure-card {
+                display: flex; flex-direction: column; min-width: 0;
+                margin: 5px 0; padding: 2px 4px;
+                border: 1px solid var(--color-border); border-radius: var(--lf-radius-control, 8px);
+                background: color-mix(in srgb,var(--color-back) 52%,var(--color-ui));
             }
-            #studio_render [class*="form_bar__studio_"]:has(.bar_display) {
-                margin: 10px 0 3px; padding: 0 !important;
-                border-bottom: 1px solid var(--color-border);
+            #studio_render .lf-tab-content > .lf-disclosure-card:has(.lf-disclosure-card-heading .custom_checkbox[aria-expanded="true"]) {
+                background: var(--color-back); padding-bottom: 5px;
             }
-            #studio_render .form_bar__studio_summary .small_text { color: var(--color-text); font-variant-numeric: tabular-nums; }
-            #studio_render .form_bar__studio_summary { padding: 8px 0 6px; }
-            #studio_render .form_bar__studio_output_detail,
-            #studio_render .form_bar__studio_bloom_detail,
-            #studio_render .form_bar__studio_color_detail,
-            #studio_render .form_bar__studio_preview_detail {
-                margin-top: 6px; border-top: 1px solid var(--color-border);
+            #studio_render .lf-tab-content > .lf-disclosure-card:not(:has(> .lf-disclosure-card-heading:not([hidden],[style*="display: none"]))) {
+                display: none;
             }
-            #studio_render .form_bar__studio_workflow_tab .horizontal_select_button { min-height: 30px; }
+            #studio_render .lf-tab-content > .lf-disclosure-card > .lf-disclosure-card-heading {
+                border-bottom: 0 !important; background: transparent !important;
+            }
+            :is(#studio_render, .dialog[id^="studio_render_"]),
+            :is(#studio_render, .dialog[id^="studio_render_"]) :is(.dialog_handle, .button_bar button) {
+                box-shadow: none !important;
+            }
+            #studio_render .studio_render_font_notice {
+                display: flex; align-items: center; flex-wrap: wrap;
+                gap: 6px 12px; padding-block: 4px 8px;
+            }
+            #studio_render .studio_render_font_notice > span {
+                min-width: 0; flex: 1 1 200px; overflow-wrap: anywhere;
+                font-size: var(--font-size-small, .9em); color: var(--color-text);
+            }
+            #studio_render .studio_render_font_restore {
+                display: inline-flex; gap: 5px; align-items: center;
+                padding: 0 8px; height: 28px; margin: 0; box-shadow: none;
+            }
+            #studio_render .studio_render_font_restore > i { font-size: 18px; }
+            #studio_render_frame .studio_render_missing_font { color: var(--color-warning, var(--color-accent)); }
+            #studio_render .studio_workflow_review_row {
+                /* Shared form groups use flex and full-width bars. Use grid here
+                   so the two controls fit side by side without fighting their
+                   native widths, while preserving each original FormElement. */
+                display: grid !important;
+                grid-template-columns: minmax(0, 1fr) max-content;
+                align-items: center;
+                margin: 8px 0 0; padding: 8px 4px 0 !important;
+                border-top: 1px solid var(--color-border);
+            }
+            #studio_render .studio_workflow_review_row > .dialog_bar {
+                width: auto !important; min-width: 0 !important; max-width: 100%;
+            }
+            #studio_render .form_bar__studio_summary :is(.small_text, .bar_display_content) {
+                color: var(--color-subtle_text); font-variant-numeric: tabular-nums;
+                font-size: var(--font-size-small, .9em); line-height: 1.35; overflow-wrap: anywhere;
+            }
+            #studio_render .form_bar__studio_doctor button {white-space: normal;}
+            #studio_render [class*="form_bar__studio_"][class*="_detail"] {margin-block: 3px;}
+            #studio_render .form_bar__studio_workflow_tab .horizontal_select_btn {min-height: 30px;}
+            #studio_render :is(input:not([type=checkbox]),button,[tabindex]):focus-visible {
+                outline: 2px solid var(--color-accent); outline-offset: -2px;
+            }
             #studio_render .light_manager_combo_slider { min-width: 0; }
             #studio_render .button_bar .confirm_btn { background: var(--color-accent); color: var(--color-accent_text); }
             #studio_render .button_bar button { min-height: 30px; }
-            @container lightflow-studio (max-width: 650px) {
-                #studio_render .form { --max_label_width: 100px !important; }
+            @container lightflow-studio (max-width: 460px) {
+                #studio_render .studio_workflow_review_row { grid-template-columns: minmax(0, 1fr); }
                 #studio_render .button_bar { gap: 4px; }
                 #studio_render .button_bar button { min-width: 0; padding-inline: 8px; }
             }
@@ -15579,7 +16699,7 @@
                 justify-content: flex-start !important;
                 letter-spacing: 0.02em;
             }
-            #studio_render .compact_dropdown_select,
+            #studio_render .compact_dropdown_select { min-width: 0; }
             #studio_render_camera_presets .compact_dropdown_select {
                 min-width: 148px;
             }
@@ -15874,7 +16994,10 @@
             studioRecoveryPreflight.cancelled = true;
             studioRecoveryPreflight.cancelReason = 'plugin_unload';
         }
-        finishedImageViewer?.dispose(); finishedImageViewer = null;lastRenderedImage=null;
+        closeStudioRenderViewer();
+        studioHistoryProjectListener?.delete?.(); studioHistoryProjectListener = null;
+        studioRenderHistory.length = 0;
+        studioHistoryDatabase?.then(db=>db?.close()); studioHistoryDatabase = studioHistoryInitialRead = null;
         cinematicTemporalSessions.forEach(session => session.dispose());
         if (!activeRenderSession) cinematicRenderSessions.forEach(session => session.dispose());
         if (activeRenderSession) {
@@ -15924,6 +17047,7 @@
         if (exportAction) exportAction.delete();
         if (quickRenderAction) quickRenderAction.delete();
         reopenRenderAction?.delete();
+        exportPassesAction?.delete();
         if (cancelRenderAction) cancelRenderAction.delete();
         if (frameAction) frameAction.delete();
         if (resetFrameAction) resetFrameAction.delete();
@@ -15965,6 +17089,7 @@
         restoreWindowBindings();
         exportAction = null;
         quickRenderAction = null;reopenRenderAction=null;
+        exportPassesAction = null;
         cancelRenderAction = null;
         frameAction = null;
         resetFrameAction = null;
@@ -15990,11 +17115,11 @@
 
     Plugin.register(PLUGIN_ID, {
         title: 'Studio Render',
-        icon: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABYAAAAWCAYAAADEtGw7AAABZ0lEQVR4AbyQP0vDUBTFD53UQdGKiFLaIO6C4KSbWdXBQdwURFDcBPEbSEdRlyA4uAgNiItQ8B8OKjgLarRB6VgHwUWQmhO4IVeaEmhiyHnnvnvv+3Hfy+TzhXoayiClLwC7bgVJSOYMwEwUbaAVkSFSYEkm4f8P7u4EohTnRk0nXjJr+Ks4UPY0BbMByHqWxfDynK9iyYRVNnH8sqDkNak/Blj1x94ocPhNe7w3jk3xGnnWs+BX4CCrghqcLQOnhoPntS9snD9g+szBolX2u8T9TWhR4N3XflBS3y7NwL7jG0tGu0DFw1UFHjpoA8WGj0+gvesa1fcJXIxWcLn/janVHEt4GhzD7cgs6ntVnAyM+7FfCC0KLHlOTVkrfTjcfAR9Z/0Hb/NXEL+fPPJvx5zEcp7eEMypqVxvB0Tci3hQ4rAzL2oIlmKUExZVk7wC2zcuWpFA6QrMRFJKH1woGEhCcuPUJv4FAAD//23Xvc0AAAAGSURBVAMAreruK8FX2OIAAAAASUVORK5CYII=',
+        icon: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABYAAAAWCAYAAADEtGw7AAABXElEQVR4AbyQzytEURTHv6ywIEYSzWKSvVJW7LwtFhayo6TITsl/oFkKm5eysFHzSjZqyq8sUNYKz49olmOhbJTG+9460z2aN92a99zu937vPefcT+feZqQ00gdXEhryAarjfAA0IoHSFZiBpPT/4M52IE4ur6rb8YJXxl+5QFlTF8wCIBNZBoOLM0b5gge/6OHwaU4pKlLTAazqnQ8KbP9pV/THzpSokHcjq04FrkbVpoxwI4fjXIjHlS+snd5h8iTEvF80VeLmYC0KvP3cC0rym4UpBDf8Y4loF6i4nVXggb0WUCz4+ARaOy5Reh/D2fALzne/MbGcZQoP/SO4HppGZaeEo75RszcJa1FgibNryl/qwf76Pehbqz94m72A+O34gXkdY7KX+/SaYHZNZbvbIOJZxIuyt51xUU2wJOOcsLicxBU4uHpFIxIoXYEZSErpg5sSGvLi1Dr+BQAA///mF2jpAAAABklEQVQDAHDJ4i1qtKsmAAAAAElFTkSuQmCC',
         author: 'MidFord327',
         description: 'Export polished Blockbench studio renders with tiled supersampling, 4K/8K-safe output, transparency, GPU guidance, and an adjustable frame. Complements Light Manager and Shader Architect in the Lightflow suite.',
         tags: ['Lightflow', 'Rendering', 'Export'],
-        version: '1.10.0',
+        version: '3.4.0',
         min_version: '4.9.0',
         variant: 'both',
         onload() {
@@ -16059,10 +17184,19 @@
                 click: quickStudioRender
             });
 
+            studioHistoryProjectListener = Blockbench.on('select_project unselect_project close_project', closeStudioRenderViewer);
+            void readStudioRenderHistory();
             reopenRenderAction = new Action('studio_render_reopen_last', {
                 name:'studio_render.action.reopen_last',icon:'history',category:'view',
-                condition:()=>!!lastRenderedImage,click:()=>openLastStudioRender().catch(error=>Blockbench.showQuickMessage(error.message))
+                click:()=>openLastStudioRender().then(open=>{if(!open)Blockbench.showQuickMessage(translate('studio_render.action.reopen_last'));})
+                    .catch(error=>Blockbench.showQuickMessage(error.message))
             });
+            exportPassesAction=new Action('studio_render_export_passes',{
+                name:String(window.Language?.code||'').startsWith('es')?'Exportar pasadas PNG…':'Export PNG Passes…',
+                icon:'layers',category:'file',condition:()=>!!getPreview()&&!activeRenderSession,
+                click:()=>exportStudioPasses().catch(error=>Blockbench.showMessageBox({title:'Studio Render',message:error.message,icon:'error_outline'}))
+            });
+            MenuBar.addAction(exportPassesAction,'file.export');
 
             cancelRenderAction = new Action('studio_render_cancel', {
                 name: 'studio_render.action.cancel', icon: 'stop', category: 'file', keybind: new Keybind({}),
@@ -16146,15 +17280,21 @@
                 form: (window.LightManagerUI?.prepareForm || (form => form))(createSceneComposerPanelForm(currentSettings))
             });
 
+            window.LightManagerUI?.applyFormGroups?.(sceneComposerPanel.form, [{
+                elements: ['_composer_search', '_composer_mode'], gap: '5px', class_name: 'lf-advanced-search',
+                flex: {_composer_search: '1 1 0', _composer_mode: '0 0 32px'}
+            }, ...Object.entries(SCENE_COMPOSER_HEADER_TOGGLES).map(([group, toggle]) =>
+                window.LightManagerUI.formDesign.effectHeading(SCENE_COMPOSER_PANEL_GROUP_PREFIX + group, toggle))]);
             sceneComposerFormListener = sceneComposerPanel.form.on('change', ({ result, changed_keys }) => {
                 if (syncingSceneComposerPanel) return;
                 const changedKeys = Array.isArray(changed_keys) && changed_keys.length
                     ? changed_keys
                     : Object.keys(result || {});
                 changedKeys.forEach(key => {
-                    if (key === '_composer_mode' && (result?.[key] === 'essentials' || result?.[key] === 'advanced')) {
-                        if (sceneComposerPanelMode !== result[key]) {
-                            sceneComposerPanelMode = result[key];
+                    if (key === '_composer_mode' && typeof result?.[key] === 'boolean') {
+                        const mode = result[key] ? 'advanced' : 'essentials';
+                        if (sceneComposerPanelMode !== mode) {
+                            sceneComposerPanelMode = mode;
                             setTimeout(syncSceneComposerPanel, 0);
                         }
                         return;
@@ -16294,7 +17434,7 @@
                 },
                 quickRender: quickStudioRender,
                 reopenLastRender: openLastStudioRender,
-                get hasLastRender(){return !!lastRenderedImage;},
+                get hasLastRender(){return projectStudioRenderHistory(getActiveProject()).length > 0;},
                 renderDraft,
                 captureCurrentView,
                 openComposer: openSceneComposerDialog,
@@ -16366,7 +17506,9 @@
                     StudioRenderFrame.applyWorkflow();StudioRenderFrame.updateLabel();return true;
                 },
                 setComposerSettings(next) {
+                    if (typeof next?.camera_preset_id === 'string') selectStudioOutputScope(next.camera_preset_id);
                     currentSettings = normalizeFrameForm(Object.assign({}, currentSettings, next || {}));
+                    if (typeof next?.file_name === 'string') saveStudioOutputNames(new Map([[currentSettings.camera_preset_id, currentSettings.file_name]]));
                     saveSettings(currentSettings);
                     syncSceneComposerPanel();
                     refreshSceneComposerPreviews();

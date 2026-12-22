@@ -7,13 +7,13 @@
     "enableShadows": false,
     "supportsScreenSpaceReflections": false,
     "screenAccess": "none",
-    "vertex": "varying vec2 vUvPaint;\nvarying vec3 vPosPaint;\nvarying vec3 vNormalPaint;\nvarying vec3 vViewPaint;\nvoid main() {\n    vUvPaint = uv;\n    vPosPaint = position;\n    vNormalPaint = normalize(normal);\n    vViewPaint = normalize(normalMatrix * normal);\n    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);\n}\n",
-    "fragment": "varying vec2 vUvPaint;\nvarying vec3 vPosPaint;\nvarying vec3 vNormalPaint;\nvarying vec3 vViewPaint;\n\nfloat tileSeed(vec2 tile) {\n    return fract(52.9829189 * fract(dot(tile, vec2(.06711056, .00583715))));\n}\nfloat pixelThreshold(vec2 pixel) {\n    vec2 p = mod(pixel, 4.0);\n    vec2 low = mod(p, 2.0);\n    vec2 top = floor(p * .5);\n    float a = mod(low.x + low.y, 2.0) * 2.0 + low.y;\n    float b = mod(top.x + top.y, 2.0) * 2.0 + top.y;\n    return (4.0 * a + b + .5) * .0625;\n}\nvec2 surfacePlane(vec3 modelPos, vec3 modelNormal) {\n    vec3 n = abs(modelNormal);\n    if (n.y > max(n.x, n.z)) return modelPos.xz;\n    if (n.x > n.z) return modelPos.zy;\n    return modelPos.xy;\n}\n// Two values and a limited edge treatment. No outline or texture dependency by default.\nuniform vec3 uPaper, uInk;\nuniform float uSpread, uGrain, uBrush;\nuniform bool uLayer;\nuniform sampler2D map;\nvoid main() {\n    vec3 n = normalize(vNormalPaint);\n    vec2 face = surfacePlane(vPosPaint,n);\n    float lit = clamp(.5+.55*dot(n,normalize(vec3(-.49,.80,.58))),0.,1.);\n    if (uLayer) {\n        vec4 albedo = texture2D(map, vUvPaint);\n        if(albedo.a < .08) discard;\n        lit = mix(lit, dot(albedo.rgb,vec3(.21,.72,.07)),.76);\n    }\n    vec2 cell = floor(face * vec2(1.6,.53));\n    float tooth = (tileSeed(cell)-.5)*uBrush*.23;\n    float detail = 1.0-smoothstep(.66,2.5,length(fwidth(face*1.6)));\n    float edge = clamp(fwidth(lit+tooth)*.52,.005,.13);\n    float mask = 1.0-smoothstep(uSpread-edge,uSpread+edge,lit+tooth*detail);\n    float fiber = step(.88,tileSeed(floor(face*vec2(.63,2.12))));\n    float pinhole = step(.978,tileSeed(floor(face*1.7)+9.0));\n    vec3 paper = uPaper - vec3(.13,.10,.078)*fiber*uGrain*detail;\n    float edgeFade = smoothstep(.48,.94,lit)*uBrush;\n    vec3 ink = mix(uInk,paper,pinhole*detail*(uGrain*.22+edgeFade));\n    gl_FragColor = vec4(clamp(mix(paper,ink,mask),0.,1.),1.);\n}\n",
+    "vertex": "varying vec2 vUvPaint;\nvarying vec3 vPlanePaint, vModelNormal, vWorldNormal;\nvoid main() {\n    vUvPaint=uv;\n    vPlanePaint=position;\n    vModelNormal=normal;\n    vWorldNormal=normalize(mat3(modelMatrix)*normal);\n    gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);\n}",
+    "fragment": "varying vec2 vUvPaint;\r\nvarying vec3 vPlanePaint, vModelNormal, vWorldNormal;\r\nuniform vec3 uPaper, uInk, uSpot;\r\nuniform float uSpread, uGrain, uBrush, uHue;\r\nuniform bool uLayer;\r\nuniform sampler2D map;\r\n\r\nfloat seed(vec2 p) { return fract(52.9829189 * fract(dot(p,vec2(.06711056,.00583715)))); }\r\nvec2 plateCoords(vec3 p,vec3 n) {\r\n    vec3 a=abs(n);\r\n    return a.y>max(a.x,a.z)?p.xz:(a.x>a.z?p.zy:p.xy);\r\n}\r\n// Continuous antialiasing at normal size. Subpixel strokes approach the\r\n// mean area coverage rather than resolving into flickering black/white noise.\r\nfloat cutLine(float x,float coverage) {\r\n    float c=clamp(coverage,0.,1.);\r\n    float w=max(fwidth(x),.008);\r\n    float d=abs(fract(x+.5)-.5)*2.;\r\n    float band=1.-smoothstep(c-w,c+w,d);\r\n    return mix(band,c,smoothstep(.20,.72,w));\r\n}\r\nvoid main() {\r\n    vec4 tex=texture2D(map,vUvPaint);\r\n    if(tex.a<=.001) discard;\r\n    vec3 n=normalize(vWorldNormal);\r\n    vec2 p=plateCoords(vPlanePaint,vModelNormal);\r\n    float key=dot(n,normalize(vec3(-.53,.72,-.62)));\r\n    float plane=clamp(.51+.45*key,0.,1.);\r\n    float lightness=dot(tex.rgb, vec3(.27,.58,.15));\r\n    // Lift information out of both the dark hair and the light shirt. Never\r\n    // discard the midtone range by forcing it across a binary threshold.\r\n    float raw = uLayer ? lightness : plane;\r\n    // Stretch the two narrow value families found in painted skin atlases:\r\n    // neutral black cloth and high-key skin. Keep midtones continuous.\r\n    float cover = mix(.965, .76, smoothstep(.025,.12,raw));\r\n    cover=mix(cover,.32,smoothstep(.12,.61,raw));\r\n    cover=mix(cover,.03,smoothstep(.62,.94,raw));\r\n    cover=clamp(cover+(uSpread-.43)*.95+(0.64-plane)*.37,.0,1.);\r\n    float redDiff=tex.r-tex.g;\r\n    float redPrint=uLayer?smoothstep(.028,.24,redDiff)*uHue:0.;\r\n    float blonde=uLayer?smoothstep(.10,.24,tex.g-tex.b)*(1.-smoothstep(.065,.18,redDiff)):0.;\r\n    float coolPigment=uLayer?smoothstep(.075,.23,tex.g-tex.r):0.;\r\n    cover=clamp(cover+coolPigment*.20,0.,.965);\r\n    float fade=1.-smoothstep(.16,.75,max(fwidth(p.x),fwidth(p.y)));\r\n    float fibers=(seed(floor(p*vec2(4.,6.)))-.5)*uGrain*.11*fade;\r\n    vec3 stock=clamp(uPaper+fibers,0.,1.);\r\n    vec3 ochre=mix(uSpot,stock,.51);\r\n    vec3 base=mix(stock,ochre,blonde*.56);\r\n    base=mix(base,uSpot,redPrint*.86);\r\n    base=mix(base,mix(uInk,stock,.29),coolPigment*.67);\r\n    float body=pow(smoothstep(.04,.95,cover),1.18);\r\n    float planeOffset=dot(normalize(vModelNormal),vec3(.18,.35,.12));\r\n    float jitter=(seed(floor(p*vec2(.40,1.7)))-.5)*.080*uBrush;\r\n    float phase=dot(p,vec2(2.9,1.27))+planeOffset+jitter;\r\n    // Placed chiefly in midtones, these tapered cuts leave the light skin\r\n    // quiet. In solid shadows the pale incisions largely disappear again.\r\n    float carvable=smoothstep(.10,.38,cover)*(1.-smoothstep(.71,.95,cover));\r\n    float widths=clamp(.07+.53*cover+fibers*.7,.005,.8);\r\n    float marks=cutLine(phase,widths);\r\n    float hatch=carvable*(.12+uBrush*.48)*(1.-coolPigment*.96);\r\n    float printMix=clamp(body+(marks-widths)*hatch,0.,1.);\r\n    vec3 color=mix(base,uInk,printMix);\r\n    gl_FragColor=vec4(color,tex.a);\r\n}",
     "uniforms": {
         "uPaper": {
             "type": "vec3",
             "expose": true,
-            "hexValue": "#f2ead5",
+            "hexValue": "#f9ebcc",
             "is_color": true,
             "translations": {
                 "en": "Paper"
@@ -22,15 +22,15 @@
             "group": "Palette",
             "advanced": false,
             "value": {
-                "x": 0.9490196078431372,
-                "y": 0.9176470588235294,
-                "z": 0.8352941176470589
+                "x": 0.9764705882352941,
+                "y": 0.9215686274509803,
+                "z": 0.8
             }
         },
         "uInk": {
             "type": "vec3",
             "expose": true,
-            "hexValue": "#292f42",
+            "hexValue": "#233441",
             "is_color": true,
             "translations": {
                 "en": "Ink"
@@ -39,9 +39,9 @@
             "group": "Palette",
             "advanced": false,
             "value": {
-                "x": 0.1607843137254902,
-                "y": 0.1843137254901961,
-                "z": 0.25882352941176473
+                "x": 0.13725490196078433,
+                "y": 0.20392156862745098,
+                "z": 0.2549019607843137
             }
         },
         "uSpread": {
@@ -58,7 +58,7 @@
             "description": "Controls how far black ink reaches into the lit faces.",
             "group": "Finish",
             "advanced": false,
-            "value": 0.52
+            "value": 0.43
         },
         "uGrain": {
             "type": "float",
@@ -74,7 +74,7 @@
             "description": "Sparse, stationary paper flecks.",
             "group": "Finish",
             "advanced": false,
-            "value": 0.22
+            "value": 0.24
         },
         "uBrush": {
             "type": "float",
@@ -87,10 +87,10 @@
             "translations": {
                 "en": "Dry edge"
             },
-            "description": "Breaks the boundary into short dry brush marks.",
+            "description": "Vary the strength and spacing of the carved strokes within each surface.",
             "group": "Finish",
             "advanced": false,
-            "value": 0.33
+            "value": 0.42
         },
         "uLayer": {
             "type": "bool",
@@ -98,10 +98,10 @@
             "translations": {
                 "en": "Use texture"
             },
-            "description": "Preserve the object texture’s cutout and use its painted values.",
+            "description": "Use the painted values and warm accents. Painted cutouts are respected in both modes.",
             "group": "Finish",
             "advanced": false,
-            "value": false
+            "value": true
         },
         "map": {
             "type": "sampler2D",
@@ -143,6 +143,39 @@
             "allow_lower": false,
             "advanced": false,
             "value": 1
+        },
+        "uSpot": {
+            "type": "vec3",
+            "expose": true,
+            "hexValue": "#bb5844",
+            "is_color": true,
+            "translations": {
+                "en": "Warm plate"
+            },
+            "description": "The translucent second ink used for warm texture accents.",
+            "group": "Palette",
+            "advanced": false,
+            "value": {
+                "x": 0.7333333333333333,
+                "y": 0.34509803921568627,
+                "z": 0.26666666666666666
+            }
+        },
+        "uHue": {
+            "type": "float",
+            "expose": true,
+            "min": 0,
+            "max": 1,
+            "step": 0.04,
+            "allow_higher": false,
+            "allow_lower": false,
+            "translations": {
+                "en": "Warm impression"
+            },
+            "description": "How much the warm plate picks up from the painted colors. Set to zero for a single-ink print.",
+            "group": "Palette",
+            "advanced": false,
+            "value": 0.76
         }
     }
 }

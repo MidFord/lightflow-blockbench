@@ -2,7 +2,19 @@
 
 [Manual](README.md) · [Install](INSTALLATION.md) · [What's new](releases/WHATS_NEW_0.2.0.md)
 
-These are the Reframed modules. The version column is the minimum **Blockbench** version. Desktop and Web are declared targets unless marked Desktop only. The first five after Hub are the essentials. Hub handles dependencies when you choose **Install**.
+These are the Reframed modules. [Compare versions](MODULE_CATALOG.md). The version column is the minimum **Blockbench** version. Desktop and Web are declared targets unless marked Desktop only. The first five after Hub are the essentials. Hub handles dependencies when you choose **Install**.
+
+## Find a control
+
+| To… | Go to… |
+| --- | --- |
+| Place a light or link a saved model | **Edit → Create in scene**. [Light controls](WORKFLOWS.md#lights-and-shadows) · [Scene Links](SCENE_LINKS.md) |
+| Change a finish, or make one | **Render → Material** to assign; **More modes → Material** to build. [Material panel](MATERIALS.md) · [Material Studio](MATERIAL_STUDIO.md) |
+| See the sky or check a crop | **Environment** in the viewport, or **Render Frame** on the viewport toolbar. [Sky and fog](WORKFLOWS.md#sky-and-fog) · [Frame and export](WORKFLOWS.md#frame-and-export) |
+| Open a Minecraft structure | **File → Import → Open terrain file…**. [Terrain guide](TERRAIN.md) |
+| Save a still or work on a cut | **File → Export → Studio Render** for a still; **Animation → Cinematic** for moving shots. [Motion](MOTION.md) |
+
+## What each module needs
 
 | Tool and entry point | Minimum | Needs | Status |
 | --- | --- | --- | --- |
@@ -31,17 +43,17 @@ Open a project first. Use **Render** to light the shot and adjust a selected sur
 
 ## Viewport shortcuts
 
-<img src="../assets/readme/0.2.0/interface/left-viewport-tools.png" width="38" align="left" alt="Render tools on the left edge">
-
 In **Render**, the left edge has **Shading**, **Ambient Occlusion**, **Ground Plane**, **Clean Preview** and **Environment**. Right-click Ambient Occlusion for settings. Toggle Clean Preview to check a silhouette without the grid. A ground guide won't catch a shadow like the floor in the [first render](FIRST_RENDER.md).
-
-<br clear="left">
-
-<img src="../assets/readme/0.2.0/interface/right-viewport-tools.png" width="38" align="right" alt="Brightness, Field of View and Render Frame on the right edge">
 
 On the right, drag or scroll on **Brightness** or **Field of View**. Hold **Shift** for finer steps. Right-click to reset. **Render Frame** shows what survives the crop. The tools change with workspace and selection.
 
-<br clear="right">
+### See what the viewport is drawing
+
+Open **Preview Options** and turn on **Viewport statistics**. The same switch is in **Settings → Lightflow**. Hide an object with its Outliner eye and watch the counts in the upper-left corner: **Triangles** counts the triangles drawn; **Draw calls** counts the requests to draw them. One object can take more than one call.
+
+![Viewport statistics switched on in Preview Options, with 52 triangles and 16 draw calls visible above the lantern.](../assets/readme/0.2.0/release-media/performance/viewport-statistics-menu.webp)
+
+Terrain faces and scene batches appear when those counts are available. The overlay stays out of Studio renders. If the view stutters even with a small model, [inspect a frame](TROUBLESHOOTING.md#read-a-frame) before simplifying the mesh.
 
 ## Menus worth knowing
 

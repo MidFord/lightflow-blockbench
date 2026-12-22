@@ -6,11 +6,20 @@ I wanted the Vanilla sky to use Minecraft's original textures. Lightflow reads t
 
 ## Set up the Vanilla sky
 
-1. Enable **Environment** and choose the **Vanilla** sky style. Lightflow looks for the textures on this device, including a Terrain pack you've already given it permission to read.
-2. If it can't find them locally, Lightflow can download the four PNGs from [Mojang's official Bedrock samples](https://github.com/Mojang/bedrock-samples/tree/46ba6ea985fb5a92d79a9419198f10dda14c199d). The first download needs an internet connection and may prompt you to accept the [Minecraft EULA](https://www.minecraft.net/en-us/eula). Lightflow checks each file before using it and caches it for next time.
-3. Working offline? Open **Tools → Resources → Vanilla resources** and select a local `.zip`, `.mcpack` or Java client `.jar` you can use. You can also retry the download or clear the cache there.
+*Open Environment on the left. The viewport shows the imported sky; you do not need to change a model's texture to use it.*
+
+Enable **Environment** and choose the **Vanilla** sky style. Lightflow first looks for the textures on this device, including a Terrain pack you've already given it permission to read.
+
+If the textures aren't available locally, choose a source:
+
+| Source | What to do |
+| --- | --- |
+| **Download** | Let Lightflow fetch four PNGs from [Mojang's official Bedrock samples](https://github.com/Mojang/bedrock-samples/tree/46ba6ea985fb5a92d79a9419198f10dda14c199d). The first download needs internet access and may prompt for the [Minecraft EULA](https://www.minecraft.net/en-us/eula). Lightflow checks and caches the files. |
+| **Local file** | Open **Tools → Resources → Vanilla resources** and select a local **.zip**, **.mcpack** or Java client **.jar** you can use. The same menu lets you retry the download or clear the cache. |
 
 Bring one complete resource set with `sun.png`, `moon_phases.png`, `clouds.png` and `end_sky.png` under `textures/environment/`. The importer recognizes Bedrock pack folders and Java's `assets/minecraft/` prefix. For now it needs the classic **4 × 2 moon atlas** with square frames.
+
+![The English Environment panel and a square sun over the Vanilla clouds in Blockbench.](../assets/readme/0.2.0/release-media/environment/environment-sky-composer.webp)
 
 ## A few things to know
 

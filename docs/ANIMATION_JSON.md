@@ -1,8 +1,14 @@
-# Move an animation to a matching rig
+# <img src="../assets/readme/0.2.0/brand/icons/cinematic.png" width="26" alt=""> Move an animation to a matching rig
 
 [Manual](README.md) · [Cameras and recording](MOTION.md) · [Linked characters](SCENE_LINKS.md#animate-one-copy)
 
-**Light Manager · project with Animate**. This makes a file of animation tracks, not a movie or a Minecraft resource. If someone needs the picture, [render the clip](MOTION.md). If they need the rig and textures too, send the matching project and any linked files.
+**Requires Light Manager and a project with Animate.** This exports tracks for a matching rig, not a model or a Minecraft resource pack.
+
+| If they need… | Send… |
+| --- | --- |
+| The finished picture | A [rendered clip](MOTION.md) |
+| Motion for a rig they already have | A `.lightflow.animation.json` file |
+| The editable set, rigs and textures | The project and [its linked files](SCENE_LINKS.md#move-the-scene) |
 
 1. Save a spare `.bbmodel` of the destination rig. Make sure the corresponding bones, lights, cameras and links already exist. Give siblings distinct names before exporting. A head called **Head** on one rig won't find a bone called **Skull** on another.
 2. In the original, choose **File → Export → Export animations (Lightflow JSON)**. Select the clips you want. The command needs at least one animation.

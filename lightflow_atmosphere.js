@@ -2,7 +2,8 @@
     'use strict';
 
     const PLUGIN_ID = 'lightflow_atmosphere';
-    const PLUGIN_VERSION = '2.1.0';
+    if (globalThis.LightflowLifecycle?.reuseStartupFile?.(PLUGIN_ID)) return;
+    const PLUGIN_VERSION = '3.4.0';
     const MAX_VOLUMES = 4;
     const MAX_LIGHTS = 4;
     const MAX_SHADOWS = 2;
@@ -115,6 +116,12 @@
             height_falloff: 0.25, height_offset: 0.05, ambient: 0.015,
             receive_shadows: true, bloom_contribution: 1.25,
             scattering_color: [255, 226, 184], absorption_color: [255, 240, 216]
+        },
+        mine_dust: {
+            composite_mode:'shafts',density_mode:'cloud',density:0.018,scattering_strength:1.05,
+            absorption:0.012,anisotropy:0.66,edge_feather:0.38,shadow_fill:0,ambient:0,
+            noise_scale:7,noise_detail:2,coverage:0.26,erosion:0.45,
+            receive_shadows:true,max_opacity:0.55,scattering_color:[246,224,189]
         }
     };
 
@@ -151,6 +158,7 @@
         ground_fog: 'lightflow_atmosphere.preset.ground_fog',
         stage_haze: 'lightflow_atmosphere.preset.stage_haze',
         godrays: 'lightflow_atmosphere.preset.godrays',
+        mine_dust: 'lightflow_atmosphere.preset.mine_dust',
         clouds: 'lightflow_atmosphere.preset.clouds',
         smoke: 'lightflow_atmosphere.preset.smoke',
         dream_fog: 'lightflow_atmosphere.preset.dream_fog'
@@ -1991,13 +1999,30 @@
         const height = stride * 4;
         const data = new Uint8Array(width * height * 4);
         const cells = 4;
-        const wrap = index => (index + cells) % cells;
         const hash = (x, y, z, seed) => {
-            let bits = Math.imul(wrap(x), 374761393) ^ Math.imul(wrap(y), 668265263) ^
-                Math.imul(wrap(z), 2246822519) ^ Math.imul(seed, 3266489917);
+            let bits = Math.imul(x, 374761393) ^ Math.imul(y, 668265263) ^
+                Math.imul(z, 2246822519) ^ Math.imul(seed, 3266489917);
             bits = Math.imul(bits ^ (bits >>> 13), 1274126177);
             return ((bits ^ (bits >>> 16)) >>> 0) / 4294967295;
         };
+        // The four seed channels repeat over the same 4x4x4 lattice.
+        // Cache exact doubles before sampling so the noise atlas remains byte-identical.
+        const count = cells ** 3;
+        const smoothHashes = new Float64Array(count);
+        const jitterX = new Float64Array(count), jitterY = new Float64Array(count), jitterZ = new Float64Array(count);
+        const cellMask = cells - 1;
+        const latticeIndex = (x, y, z) => ((z & cellMask) * cells + (y & cellMask)) * cells + (x & cellMask);
+        for (let z = 0; z < cells; z++) {
+            for (let y = 0; y < cells; y++) {
+                for (let x = 0; x < cells; x++) {
+                    const i = latticeIndex(x, y, z);
+                    smoothHashes[i] = hash(x, y, z, 17);
+                    jitterX[i] = hash(x, y, z, 31);
+                    jitterY[i] = hash(x, y, z, 37);
+                    jitterZ[i] = hash(x, y, z, 41);
+                }
+            }
+        }
         const lerp = (a, b, t) => a + (b - a) * t;
         const smooth = t => t * t * (3 - 2 * t);
         const volume = new Uint8Array(size ** 3);
@@ -2010,17 +2035,18 @@
                     const ix = Math.floor(gx), iy = Math.floor(gy), iz = Math.floor(gz);
                     const fx = smooth(gx - ix), fy = smooth(gy - iy), fz = smooth(gz - iz);
                     const slab = sz => lerp(
-                        lerp(hash(ix, iy, sz, 17), hash(ix + 1, iy, sz, 17), fx),
-                        lerp(hash(ix, iy + 1, sz, 17), hash(ix + 1, iy + 1, sz, 17), fx), fy
+                        lerp(smoothHashes[latticeIndex(ix, iy, sz)], smoothHashes[latticeIndex(ix + 1, iy, sz)], fx),
+                        lerp(smoothHashes[latticeIndex(ix, iy + 1, sz)], smoothHashes[latticeIndex(ix + 1, iy + 1, sz)], fx), fy
                     );
                     const smoothNoise = lerp(slab(iz), slab(iz + 1), fz);
                     let closest = 4;
                     for (let cz = iz - 1; cz <= iz + 1; cz++) {
                         for (let cy = iy - 1; cy <= iy + 1; cy++) {
                             for (let cx = ix - 1; cx <= ix + 1; cx++) {
-                                const dx = cx + hash(cx, cy, cz, 31) - gx;
-                                const dy = cy + hash(cx, cy, cz, 37) - gy;
-                                const dz = cz + hash(cx, cy, cz, 41) - gz;
+                                const i = latticeIndex(cx, cy, cz);
+                                const dx = cx + jitterX[i] - gx;
+                                const dy = cy + jitterY[i] - gy;
+                                const dz = cz + jitterZ[i] - gz;
                                 closest = Math.min(closest, dx * dx + dy * dy + dz * dz);
                             }
                         }
@@ -5470,6 +5496,26 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
         particle_size:['open_in_full','space'], particle_bloom:['flare','light'], size_x:['swap_horiz','space'], size_y:['height','space'],
         preview_scale:['preview','finish'], render_scale:['photo_size_select_large','finish']
     };
+    function atmosphereResponseCurve(key) {
+        const profiles = {
+            ray_gradient: [0.05, 8, 'ray_gradient_response'],
+            falloff: [0.05, 8, 'ray_fade_response'],
+            gradient_curve: [0.1, 8, 'volume_height_response'],
+            density_curve: [0.1, 4, 'volume_noise_response'],
+            art_ramp_curve: [0.05, 8, 'fog_ramp_response']
+        };
+        const profile = profiles[key];
+        if (!profile) return {};
+        const [min, max, caption] = profile;
+        // Renderers apply these power curves to an already normalized input.
+        // Fog, color mixing, and the ray's geometric fade remain separate.
+        return {
+            full_track: true,
+            curve_caption: uiText(caption),
+            curve_label: uiText(caption),
+            curve_sample: (input, value) => Math.pow(clamp(input, 0, 1), clamp(finite(value, 1), min, max))
+        };
+    }
     function identifyEffectControls(form) {
         for (const [key, control] of Object.entries(form)) {
             const identity = effectControlIdentity[key.replace(/^quality_/, '')];
@@ -5481,6 +5527,19 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
         return form;
     }
     const effectAction = (text, icon, click, extra = {}) => ({type: 'action_button', semantic_button: true, text, icon, background:'var(--color-button)', click, ...extra});
+    function legacyEffectVisibilityAction(elements, refresh) {
+        const disabled = elements.filter(element => element.enabled === false);
+        if (!disabled.length) return;
+        return effectAction(uiText('use_outliner_visibility'), 'visibility', () => {
+            const targets = disabled.filter(element => Project?.elements?.includes(element) && element.enabled === false);
+            if (!targets.length) return;
+            Undo.initEdit({elements: targets});
+            for (const element of targets) element.enabled = true;
+            Undo.finishEdit(uiText('use_outliner_visibility'));
+            refresh(targets);
+            requestPreviewRender();
+        }, {description:uiText('use_outliner_visibility_help')});
+    }
     function emptyEffectForm(ElementType, action, label) {
         return {
             _empty: {type:'bar_display', paragraph:true, expand:true, icon:ElementType?.prototype?.icon || 'touch_app', value:uiText('select_effect'), color:'var(--color-subtle_text)'},
@@ -5522,9 +5581,11 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             _ray_tab: design.tabs({ value: godRayTab, options: { look: { name: uiText('look') }, shape: { name: uiText('shape') }, light: { name: uiText('light') } } }),
             _ray_search: design.search()
         };
-        if (dialog) {delete form._ray_tab; delete form._ray_search;form.name={type:'text',label:'generic.name',value:element.name};form.enabled={type:'checkbox',label:'lightflow_atmosphere.field.enabled',value:element.enabled};}
-        else form.enabled=design.checkbox({label:'lightflow_atmosphere.field.enabled',value:element.enabled!==false,
-            onBefore:beginGodRayUndo,onAfter:finishGodRayUndo});
+        if (dialog) {delete form._ray_tab; delete form._ray_search;form.name={type:'text',label:'generic.name',value:element.name};}
+        else {
+            const recovery = legacyEffectVisibilityAction(GodRayElement.selected, syncGodRayPanel);
+            if (recovery) form._legacy_visibility = recovery;
+        }
         const tabs = {
             look: ['intensity', 'opacity', 'color', 'end_color', 'gradient_curve', 'blend', 'bloom'],
             shape: ['length', 'width', 'end_width', 'taper', 'orientation', 'roll', 'edge_softness', 'fade_start', 'fade_end', 'falloff'],
@@ -5551,10 +5612,15 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
                     }
                     if (element.light_uuid && !options[element.light_uuid]) options[element.light_uuid] = uiText('ray_missing_light');
                 }
-                form[key] = design.enum({ ...base, options:getAtmosphereSelectOptions(key,options) });
+                form[key] = design.enum({ ...base, inline_label: !dialog, options:getAtmosphereSelectOptions(key,options) });
             } else {
+                if (key === 'bloom' && !dialog) {
+                    base.description = base.label;
+                    base.label = 'Bloom';
+                }
                 const spatialMax = {length:128,width:32,end_width:64,near_fade:64,far_start:128,far_end:256}[key];
                 form[key] = { ...base, type:'combo_slider', full_track:true, min:field.min, max:spatialMax || field.max,
+                    ...atmosphereResponseCurve(key === 'gradient_curve' ? 'ray_gradient' : key),
                     allow_higher:!!spatialMax, step:field.step || 0.1, resettable:true, reset_value:field.default };
                 if (key==='roll') form[key].marks = [-180,0,180].map(value=>({value,label:value+'°',short_label:value+'°'}));
             }
@@ -5585,7 +5651,7 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
                 ]
             };
             const ordered = {_ray_tab:enhanced._ray_tab,_ray_search:enhanced._ray_search};
-            ordered.enabled = enhanced.enabled;
+            if (enhanced._legacy_visibility) ordered._legacy_visibility = enhanced._legacy_visibility;
             for (const [category, groups] of Object.entries(sections)) {
                 for (const spec of groups) {
                     if (spec.length===4 && Array.isArray(spec[3])) {
@@ -5792,7 +5858,8 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
         });
         deletables.push(addAction, editAction);
         godRayPanel = new Panel('lightflow_god_ray_properties', { name: 'lightflow_atmosphere.ui.ray', icon: 'lightflow:godray', growable: true, resizable: true,
-            condition: { modes: ['render'], project: true },
+            condition: { project: true, method: () => Modes.render ||
+                window.LightManagerUI?.workspace?.isEditInspector?.('lightflow_god_ray_properties') },
             default_position: { slot: 'right_bar', height: 480, folded: false, attached_to: 'light_properties', attached_index: 2 },
             form: (window.LightManagerUI?.prepareForm || (form => form))(godRayForm(null)) });
         const change = godRayPanel.form.on('change', ({ result, changed_keys }) => {
@@ -6097,6 +6164,126 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
         return particleEffectScene;
     }
 
+    // Bedrock's particle_appearance_lighting is opt-in. Wintersky assumes fullbright;
+    // keep its UV/alpha/colour and batching paths intact, modulating only beauty RGB.
+    // Do not use Three's visible light list: Light Manager suppresses native lights
+    // when Shader Architect already owns their contribution.
+    function enableParticleLighting(emitter, json) {
+        const flags = json?.particle_effect?.components;
+        if (!flags?.['minecraft:particle_appearance_lighting']) return;
+        const material = emitter.material;
+        const entry = /\bvoid\s+main\s*\(\s*(?:void\s*)?\)\s*\{/;
+        if (!material?.isShaderMaterial || material.isRawShaderMaterial ||
+            !entry.test(material.vertexShader) || !entry.test(material.fragmentShader) ||
+            !material.fragmentShader.includes('gl_FragColor')) return;
+        const packet = () => ({value: Array.from({length: 16}, () => new THREE.Vector4())});
+        const u = emitter.lightflowParticleLights = {
+            uPLCount:{value:-1}, uPLAmbient:{value:new THREE.Vector3()},
+            uPLPosition:packet(), uPLColor:packet(), uPLCone:packet(), uPLShape:packet(),
+            uPLMap0:{value:null}, uPLMap1:{value:null},
+            uPLMatrix0:{value:new THREE.Matrix4()}, uPLMatrix1:{value:new THREE.Matrix4()},
+            uPLDepth0:{value:new THREE.Vector4()}, uPLDepth1:{value:new THREE.Vector4()}
+        };
+        Object.assign(material.uniforms, u);
+        const native = 'void lfParticleNative() {';
+        material.vertexShader = material.vertexShader.replace(entry, native) + `
+    varying vec3 vPLWorld;
+    void main() {
+        lfParticleNative();
+        vPLWorld = (modelMatrix * vec4(position,1.0)).xyz;
+    }`;
+        material.fragmentShader = material.fragmentShader.replace(entry, native) + `
+    #include <packing>
+    ${POINT_SHADOW_ATLAS_GLSL}
+    varying vec3 vPLWorld;
+    uniform int uPLCount;
+    uniform vec3 uPLAmbient;
+    uniform vec4 uPLPosition[16], uPLColor[16], uPLCone[16], uPLShape[16];
+    uniform sampler2D uPLMap0, uPLMap1;
+    uniform mat4 uPLMatrix0, uPLMatrix1;
+    uniform vec4 uPLDepth0, uPLDepth1;
+    float lfChipShadow(sampler2D atlas, mat4 matrix, vec4 params) {
+        vec4 projected = matrix * vec4(vPLWorld, 1.0);
+        vec3 p = projected.xyz;
+        if (params.x > 0.0) {
+            float d = length(p);
+            if (d <= params.y || d >= params.z) return 1.0;
+            p = vec3(rayCubeToUV(p / d, params.x), (d - params.y) / (params.z - params.y));
+        } else {
+            if (projected.w <= 0.0) return 1.0;
+            p /= projected.w;
+            if (any(lessThanEqual(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(1.0)))) return 1.0;
+        }
+        vec4 value = texture2D(atlas, p.xy);
+        float depth = params.x < 0.0 ? unpackRGBATo2Half(value).x : unpackRGBAToDepth(value);
+        return step(p.z + params.w, depth);
+    }
+    void main() {
+        lfParticleNative();
+        if (uPLCount < 0) return;
+        vec3 light = uPLAmbient;
+        for (int i=0; i<16; ++i) {
+            if (i >= uPLCount) break;
+            vec4 source = uPLPosition[i], shape = uPLShape[i];
+            vec3 ray = vPLWorld-source.xyz;
+            float d = length(ray);
+            float power = uPLColor[i].a;
+            if (source.w > 0.0) {
+                float weight = max(0.0, 1.0-d/source.w);
+                power *= weight * weight;
+            }
+            if (shape.x > 1.5) {
+                float cone = dot(ray/max(d, 0.0001), uPLCone[i].xyz);
+                power *= smoothstep(shape.y, max(shape.y+0.00001, shape.z), cone);
+            }
+            if (power <= 0.0) continue;
+            if (shape.w == 0.0) power *= lfChipShadow(uPLMap0,uPLMatrix0,uPLDepth0);
+            if (shape.w == 1.0) power *= lfChipShadow(uPLMap1,uPLMatrix1,uPLDepth1);
+            light += uPLColor[i].rgb * power;
+        }
+        // No camera-facing Lambert term on billboard normals. Apply bounded
+        // irradiance to display-space native sprites without adding alpha/bloom.
+        gl_FragColor.rgb *= sqrt(light / (vec3(1.0) + light));
+    }`;
+        material.needsUpdate = true;
+    }
+
+    function syncParticleLighting(emitter) {
+        const u = emitter.lightflowParticleLights;
+        const engine = window.ShaderEngine, s = engine?.lightUniformScratch;
+        if (!s?.posArray || engine.getActiveViewMode?.() !== 'lightflow') {
+            u.uPLCount.value = -1;
+            u.uPLMap0.value = u.uPLMap1.value = null;
+            return;
+        }
+        const env = engine.sharedLightUniforms;
+        const ambient = env?.uSAEnvironmentAmbient?.value;
+        if (ambient && env.uSAEnvironmentEnabled?.value) {
+            u.uPLAmbient.value.copy(ambient).multiplyScalar(Math.max(0, env.uSAEnvironmentStrength?.value || 0));
+        } else u.uPLAmbient.value.setScalar(0.08);
+        const count = u.uPLCount.value = Math.min(16, s.effectiveLightCount ?? s.activeLightCount ?? 0);
+        let shadows = 0;
+        u.uPLMap0.value = u.uPLMap1.value = null;
+        for (let i=0; i<count; i++) {
+            const pos=s.posArray[i], dir=s.dirArray[i], color=s.linearColorArray[i], type=s.lightTypeArray[i];
+            u.uPLPosition.value[i].set(pos.x, pos.y, pos.z, type === 1 ? 0 : s.distanceArray[i]);
+            u.uPLColor.value[i].set(color.x, color.y, color.z, Math.max(0, s.intArray[i]));
+            u.uPLCone.value[i].set(dir.x, dir.y, dir.z, 0);
+            let slot = -1;
+            const owner = s.ownedShadowSlots?.[i];
+            const l = owner && window.three_lights?.[owner.authorUuid], sh = l?.shadow;
+            if (shadows < 2 && l?.castShadow && l.uuid === owner.uuid && sh?.map?.texture && sh.matrix) {
+                slot = shadows++;
+                (slot ? u.uPLMap1 : u.uPLMap0).value = sh.map.texture;
+                (slot ? u.uPLMatrix1 : u.uPLMatrix0).value.copy(sh.matrix);
+                const vsm = Preview.selected?.renderer?.shadowMap?.type === THREE.VSMShadowMap;
+                (slot ? u.uPLDepth1 : u.uPLDepth0).value.set(type === 0 ? 1 / Math.max(1, sh.map.height) : vsm ? -1 : 0,
+                    sh.camera.near, sh.camera.far, sh.bias || 0);
+            }
+            u.uPLShape.value[i].set(type, s.outerCosArray[i], s.innerCosArray[i], slot);
+        }
+    }
+
     function prepareParticleDraw(emitter, camera) {
         const particles = emitter.particles, first = particles[0]?.mesh;
         // Event emitters that were created before Lightflow observed them still
@@ -6113,6 +6300,7 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
         const parent = first.parent;
         if (!parent?.visible) return;
         parent.updateWorldMatrix(true, false);
+        if (emitter.lightflowParticleLights) syncParticleLighting(emitter);
         // Keep small effects on the native path. Once allocated, retain the batch
         // through the tail of a burst so it can be reused for the next burst.
         const batchable = (state.batched || particles.length >= 8) && emitter.material.uniforms.materialType.value >= 0 &&
@@ -6462,6 +6650,7 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
                     rotation: new THREE.Quaternion(), scale: new THREE.Vector3(),
                     previewTime: null, previewAge: null, valid:!!json?.particle_effect?.components };
                 observeParticleEmitter(emitter, record);
+                enableParticleLighting(emitter, json);
                 ensureParticleBloomMaterial(emitter);
                 particleEffectRecords.set(element.uuid, record);
                 invalidParticleSources.delete(element);
@@ -7043,112 +7232,99 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
         const changed = particlePanelUndo.changed;
         particlePanelUndo = null;
         if (changed) Undo.finishEdit(uiText('edit_particle')); else Undo.cancelEdit(false);
-        if (changed && particlePanelTab === 'playback') {
-            const frame = requestAnimationFrame(()=>{inspectorFrames.delete(frame);syncParticlePanel();});
-            inspectorFrames.add(frame);
-        }
     }
     deletables.push({delete() {if(particlePanelUndo){particlePanelUndo=null;Undo.cancelEdit(false);}}});
     function particlePanelForm(element) {
         if (!element) return emptyEffectForm(ParticleEffectElement,'lightflow_particle_create',tr('lightflow_atmosphere.action.add_particle','Add Particle'));
         const design = window.LightManagerUI.formDesign;
+        const copy = key => uiText('particle_panel_' + key);
         const tabs = design.tabs({ value: particlePanelTab,
-            options: { emission: { name: uiText('emission') }, look: { name: uiText('look') }, playback: { name: uiText('preview') } } });
+            options: { emission: { name: uiText('emission') }, look: { name: uiText('look') } } });
         const form = { _particle_tab: tabs, _particle_search:design.search(),
-            _setup:effectAction('','auto_awesome',event=>particlePresetMenu(element,event),{semantic_button:false,aria_label:uiText('particle_setup'),description:uiText('particle_setup')}) };
-        form.enabled=design.checkbox({label:'lightflow_atmosphere.field.enabled',value:element.enabled!==false,
-            onBefore:beginParticlePanelUndo,onAfter() {
-                finishParticlePanelUndo();
-                // The disabled-state message is derived when the form is built.
-                // Rebuild after the checkbox has committed its Undo transaction.
-                setTimeout(syncParticlePanel, 0);
-            }});
+            _setup:effectAction('','auto_awesome',event=>particlePresetMenu(element,event),{aria_label:copy('presets'),description:copy('presets')}) };
+        const recovery = legacyEffectVisibilityAction([element], targets => {
+            targets.forEach(syncParticleEffect);
+            syncParticlePanel();
+            window.dispatchEvent(new Event('lightflow_particle_transport_changed'));
+        });
+        if (recovery) form._legacy_visibility = recovery;
         const { json, values } = particleJSONControls(element);
-        const slider = (key, label, min, max, step, value, allow_higher=false) => ({type:'combo_slider', full_track:true, label, min,max,step,value,allow_higher, onBefore:beginParticlePanelUndo,onAfter:finishParticlePanelUndo});
+        const slider = (key, label, min, max, step, value, allow_higher=false) => ({type:'combo_slider', full_track:true, collapse_empty_reset:true, label, min,max,step,value,allow_higher, onBefore:beginParticlePanelUndo,onAfter:finishParticlePanelUndo});
         if (!json?.particle_effect?.components) form._invalid = {type:'bar_display',paragraph:true,expand:true,icon:'warning',color:'var(--color-warning)',value:uiText('invalid_json')};
-        else if (element.enabled===false || element.visibility===false) form._disabled = {type:'bar_display',paragraph:true,expand:true,color:'var(--color-warning)',value:uiText('particle_inactive')};
         {
-            form._play = effectAction(uiText(element.particle_playing?'pause':'play'),element.particle_playing?'pause':'play_arrow',()=>{
-                const playing = !element.particle_playing;
-                const record = particleEffectRecords.get(element.uuid);
-                const time = !playing ? Math.max(0, finite(record?.emitter?.view_age, element.particle_time)) : element.particle_time;
-                Undo.initEdit({ elements: [element] });
-                element.extend({ enabled: true, particle_playing: playing, particle_time: time });
-                Undo.finishEdit(uiText(playing?'play':'pause'));
-                syncParticleEffect(element); syncParticlePanel(); requestPreviewRender();
-            });
-            form._restart = effectAction(uiText('restart'),'replay',()=>{restartParticleEffect(element);syncParticlePanel();});
-            form.particle_time = slider('particle_time',uiText('frame'),0,Math.max(10,(values.active_time||1)+(values.lifetime||1)),.05,element.particle_time,true);
-            form.particle_loop = design.checkbox({label:uiText('repeat'),value:element.particle_loop,condition:()=>!!json?.particle_effect?.components?.['minecraft:emitter_lifetime_once']});
-            form._playback_help = {type:'bar_display',paragraph:true,expand:true,font_size:'12px',color:'var(--color-subtle_text)',value:uiText('scrub_help')};
-        }
-        {
-            const specs = { spawn_rate: [uiText('spawn_rate'), 0, 100, 1],
-                lifetime: [uiText('lifetime'), 0.01, 10, 0.1],
-                speed: [uiText('speed'), 0, 20, 0.1] };
+            const specs = { spawn_rate: [copy('rate'), 0, 100, 1],
+                lifetime: [copy('life'), 0.01, 10, 0.1],
+                speed: [copy('speed'), 0, 20, 0.1] };
             for (const [key, [label, min, max, step]] of Object.entries(specs)) {
-                if (Object.prototype.hasOwnProperty.call(values, key)) form[key] = slider(key,label,min,max,step,values[key],true);
+                if (Object.prototype.hasOwnProperty.call(values, key)) form[key] = {...slider(key,label,min,max,step,values[key],true),description:uiText(key)};
             }
-            form._emission_help = {type:'bar_display',paragraph:true,expand:true,font_size:'12px',color:'var(--color-subtle_text)',value:uiText('numeric_help'),condition:()=>!['spawn_rate','lifetime','speed'].every(key=>values[key]!==undefined)};
+            form._emission_help = {type:'bar_display',paragraph:true,expand:true,font_size:'12px',color:'var(--color-subtle_text)',value:copy('numeric'),condition:()=>!!json?.particle_effect?.components&&!['spawn_rate','lifetime','speed'].every(key=>values[key]!==undefined)};
             // Shape belongs to the first emission workflow, not inside a
             // separate drawer that must be opened before every adjustment.
             const shapeOptions={point:uiText('emitter_point'),box:uiText('emitter_box'),sphere:uiText('emitter_sphere')};
             if(!shapeOptions[values.emitter_shape])shapeOptions[values.emitter_shape]=values.emitter_shape;
-            form.emitter_shape=design.enum({label:uiText('emitter_shape'),value:values.emitter_shape,options:shapeOptions});
-            if(values.emitter_dimensions)form.emitter_dimensions=design.vector({label:uiText('emitter_size'),value:values.emitter_dimensions,dimensions:3,min:.001,step:.1,onBefore:beginParticlePanelUndo,onAfter:finishParticlePanelUndo,condition:result=>result.emitter_shape!=='point'});
-            if(values.emitter_radius!==undefined)form.emitter_radius={...slider('emitter_radius',uiText('emitter_radius'),.01,20,.1,values.emitter_radius,true),condition:result=>result.emitter_shape==='sphere'};
-            form._behaviour=design.group({label:uiText('behaviour'),label_icon:'repeat',value:particleBehaviourOpen,condition:()=>!!json?.particle_effect?.components});
+            form.emitter_shape=design.enum({inline_label:true,label:uiText('emitter_shape'),value:values.emitter_shape,options:shapeOptions});
+            if(values.emitter_dimensions)form.emitter_dimensions=design.vector({label:copy('size'),description:uiText('emitter_size'),value:values.emitter_dimensions,dimensions:3,min:.001,step:.1,onBefore:beginParticlePanelUndo,onAfter:finishParticlePanelUndo,condition:result=>result.emitter_shape!=='point'});
+            if(values.emitter_radius!==undefined)form.emitter_radius={...slider('emitter_radius',copy('radius'),.01,20,.1,values.emitter_radius,true),description:uiText('emitter_radius'),condition:result=>result.emitter_shape==='sphere'};
+            form._behaviour=design.group({label:copy('cycle_limits'),label_icon:'repeat',value:particleBehaviourOpen,condition:()=>!!json?.particle_effect?.components});
             const behaviourVisible=result=>!!json?.particle_effect?.components&&result._behaviour===true;
-            if(values.max_particles!==undefined)form.max_particles={...slider('max_particles',uiText('particle_limit'),1,500,1,values.max_particles,true),condition:behaviourVisible};
-            form.emitter_cycle=design.enum({label:uiText('cycle'),value:values.emitter_cycle,options:{once:uiText('cycle_once'),looping:uiText('cycle_loop'),expression:uiText('cycle_expression')},condition:behaviourVisible});
-            for(const[key,label,min]of[['active_time','duration',.01],['sleep_time','sleep_time',0]])if(values[key]!==undefined)form[key]={...slider(key,uiText(label),min,10,.1,values[key],true),condition:behaviourVisible};
-            form._variables=effectAction(uiText('variables'),'functions',()=>editParticleExpressions(element),{condition:behaviourVisible});
-            form._define_variable = effectAction(uiText('particle_define_variable'), 'add', () => editParticleVariable(element), {condition: behaviourVisible});
-            form._motion=design.group({label:uiText('particle_motion'),label_icon:'air',value:particleMotionOpen});
+            if(values.max_particles!==undefined)form.max_particles={...slider('max_particles',copy('limit'),1,500,1,values.max_particles,true),description:uiText('particle_limit'),condition:behaviourVisible};
+            form.emitter_cycle=design.enum({inline_label:true,label:copy('mode'),value:values.emitter_cycle,options:{once:uiText('cycle_once'),looping:uiText('cycle_loop'),expression:uiText('cycle_expression')},condition:behaviourVisible});
+            for(const[key,label,min]of[['active_time','duration',.01],['sleep_time','sleep_time',0]])if(values[key]!==undefined)form[key]={...slider(key,copy(label),min,10,.1,values[key],true),description:uiText(label),condition:behaviourVisible};
+            form._variables=effectAction(copy('expressions'),'functions',()=>editParticleExpressions(element),{description:uiText('variables'),condition:behaviourVisible});
+            form._define_variable = effectAction(copy('defaults'), 'add', () => editParticleVariable(element), {description:uiText('particle_define_variable'),condition:behaviourVisible});
+            if (values.acceleration || values.drag !== undefined) form._motion=design.group({label:uiText('particle_motion'),label_icon:'air',value:particleMotionOpen});
             if(values.acceleration)form.acceleration=design.vector({label:uiText('acceleration'),value:values.acceleration,dimensions:3,step:.1,onBefore:beginParticlePanelUndo,onAfter:finishParticlePanelUndo,condition:result=>result._motion===true});
-            if(values.drag!==undefined)form.drag={...slider('drag',uiText('drag'),0,5,.1,values.drag,true),condition:result=>result._motion===true};
+            if(values.drag!==undefined)form.drag={...slider('drag',copy('drag'),0,5,.1,values.drag,true),description:uiText('drag'),condition:result=>result._motion===true};
         }
         {
-            form.particle_texture = design.texture({label:uiText('particle_texture'),value:element.particle_texture,
+            form.particle_texture = design.texture({label:copy('texture'),description:uiText('particle_texture'),value:element.particle_texture,
                 preview_source:()=>particleEffectRecords.get(element.uuid)?.config?.texture?.image?.src || '',
                 onBefore:beginParticlePanelUndo,onAfter:finishParticlePanelUndo});
-            form.particle_size = slider('particle_size',uiText('scene_scale'),.01,4,.05,element.particle_size,true);
-            for (const [key, label] of [['size_x',uiText('width')], ['size_y',uiText('height')]]) {
-                if (Object.prototype.hasOwnProperty.call(values, key)) form[key] = slider(key,label,.001,2,.01,values[key],true);
+            form.particle_size = {...slider('particle_size',copy('scale'),.01,4,.05,element.particle_size,true),description:uiText('scene_scale')};
+            for (const [key, label] of [['size_x','width'], ['size_y','height']]) {
+                if (Object.prototype.hasOwnProperty.call(values, key)) form[key] = {...slider(key,copy(label),.001,2,.01,values[key],true),description:uiText(label)};
             }
             if (values.color) form.color = design.color({label:uiText('tint'),value:values.color,onBefore:beginParticlePanelUndo,onAfter:finishParticlePanelUndo});
-            form.particle_bloom = slider('particle_bloom',uiText('bloom'),0,8,.1,element.particle_bloom);
+            form.particle_bloom = {...slider('particle_bloom',copy('bloom'),0,8,.1,element.particle_bloom),description:uiText('bloom')};
         }
         const categories = {
-            playback:['_play','_restart','particle_time','particle_loop','_playback_help'],
-            emission:['spawn_rate','lifetime','speed','emitter_shape','emitter_dimensions','emitter_radius',
+            emission:['emitter_shape','emitter_dimensions','emitter_radius','spawn_rate','lifetime','speed',
                 '_emission_help','_behaviour','max_particles','emitter_cycle','active_time','sleep_time',
                 '_variables','_define_variable','_motion','acceleration','drag'],
-            look:['particle_texture','particle_size','size_x','size_y','color','particle_bloom']
+            look:['particle_texture','color','particle_size','size_x','size_y','particle_bloom']
         };
         Object.entries(categories).forEach(([category,keys])=>keys.forEach(key=>{if(form[key])form[key].panel_category_visible=category===particlePanelTab;}));
         form._particle_source = design.group({label:uiText('source'),label_icon:'code',value:particleSourceOpen,panel_category_visible:particlePanelTab==='emission'});
         const sourceVisible = result=>result._particle_source===true;
-        form._source_info = {type:'bar_display',paragraph:true,expand:true,font_size:'12px',color:'var(--color-subtle_text)',value:json?.particle_effect?.description?.identifier || uiText('invalid_json'),condition:sourceVisible};
-        form._json = effectAction(uiText('edit_json'),'code',()=>editParticleJSON(element),{condition:sourceVisible});
-        form._snowstorm=effectAction(uiText('snowstorm'),'open_in_new',()=>openParticleSnowstorm(element),{condition:sourceVisible});
-        form._export=effectAction(uiText('export_effect'),'download',()=>exportParticleJSON(element),{condition:sourceVisible});
-        form._roundtrip_help={type:'bar_display',paragraph:true,expand:true,font_size:'12px',value:uiText('snowstorm_help'),condition:sourceVisible,color:'var(--color-subtle_text)'};
-        form._replace = effectAction(uiText('replace'),'upload_file',()=>importParticleJSON(element),{condition:sourceVisible});
+        const identifier = json?.particle_effect?.description?.identifier;
+        if (identifier) form._source_info = {type:'bar_display',expand:true,font_size:'12px',value:identifier,condition:sourceVisible};
+        const sourceAction = (text, icon, action, description) => effectAction(copy(text),icon,action,{description,condition:sourceVisible,text_single_line:true});
+        form._json = sourceAction('json','code',()=>editParticleJSON(element),uiText('edit_json'));
+        form._snowstorm = sourceAction('snowstorm','open_in_new',()=>openParticleSnowstorm(element),uiText('snowstorm_help'));
+        form._export = sourceAction('export','download',()=>exportParticleJSON(element),uiText('export_effect'));
+        form._replace = sourceAction('replace','upload_file',()=>importParticleJSON(element),uiText('replace'));
+        const children = [];
         for (const [index, identifier] of particleChildIdentifiers(json).entries()) {
             const child = particleEffectRecordForIdentifier(identifier)?.element;
-            form['_child_'+index] = effectAction((child?uiText('select_child'):uiText('import_child'))+': '+identifier,'account_tree',()=>child?child.select():importParticleJSON(),{condition:sourceVisible});
+            const action = uiText(child?'select_child':'import_child');
+            const key = '_child_'+index;
+            form[key] = effectAction(copy(child?'select_child':'import_child') + ': ' + identifier,'account_tree',()=>child?child.select():importParticleJSON(),
+                {description:action+': '+identifier,aria_label:action+': '+identifier,condition:sourceVisible,text_single_line:true});
+            children.push(key);
         }
-        // Source operations are reachable from Emission; they do not repeat
-        // beneath Appearance and Preview when the user switches tasks.
-        for (const key of Object.keys(form)) {
-            if (key === '_particle_source' || key === '_source_info' || key === '_json' ||
-                key === '_snowstorm' || key === '_export' || key === '_roundtrip_help' ||
-                key === '_replace' || key.startsWith('_child_')) {
-                form[key].panel_category_visible = particlePanelTab === 'emission';
+        const sourceKeys = ['_particle_source','_source_info','_json','_snowstorm','_export','_replace',...children];
+        for (const key of sourceKeys) if(form[key]) form[key].panel_category_visible = particlePanelTab === 'emission';
+        const order = ['_particle_tab','_setup','_particle_search','_legacy_visibility','_invalid',
+            ...categories.emission,...sourceKeys,...categories.look];
+        const ordered = Object.fromEntries(order.filter(key=>form[key]).map(key=>[key,form[key]]));
+        for (const [key, control] of Object.entries(ordered)) {
+            if (control.type === 'combo_slider' && effectControlIdentity[key]) {
+                control.icon = effectControlIdentity[key][0];
+                control.slider_fill = true;
             }
         }
-        return identifyEffectControls(form);
+        return ordered;
     }
 
     function syncParticlePanel() {
@@ -7160,7 +7336,8 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             particleEffectPanel.form.buildForm();
             window.LightManagerUI.applyFormGroups?.(particleEffectPanel.form,[
                 {elements:['_particle_tab','_setup'],gap:'4px',class_name:'lf-particle-tabs-row',flex:{_particle_tab:'1 1 0',_setup:'0 0 30px'}},
-                {elements:['_play','_restart'],gap:'6px',flex:{_play:'1 1 0',_restart:'1 1 0'}}
+                {elements:['_json','_snowstorm'],gap:'6px',flex:{_json:'1 1 0',_snowstorm:'1 1 0'}},
+                {elements:['_export','_replace'],gap:'6px',flex:{_export:'1 1 0',_replace:'1 1 0'}}
             ]);
             particleEffectPanel.update();
             restore();
@@ -7179,7 +7356,12 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             extend(data) {
                 for (const prop of Object.values(LightflowParticleEffectElement.properties)) prop.merge(this, data);
                 this.sanitizeName();
-                if (OutlinerNode.uuids[this.uuid] === this) syncParticleEffect(this);
+                if (OutlinerNode.uuids[this.uuid] === this) {
+                    // A pasted position must move the preview before sampling its world matrix.
+                    if ((data.position || data.rotation) && this.mesh && this.preview_controller?.updateTransform) {
+                        this.preview_controller.updateTransform(this);
+                    } else syncParticleEffect(this);
+                }
                 return this;
             }
             getUndoCopy() { const copy = new LightflowParticleEffectElement(this, this.uuid); delete copy.parent; return copy; }
@@ -7219,7 +7401,11 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
         publishWindowBinding('LightflowParticleEffectElement', ParticleEffectElement);
         let transportElement=null;
         const transportChanged=()=>window.dispatchEvent(new Event('lightflow_particle_transport_changed'));
-        const transportSelected=()=>ParticleEffectElement.selected.length===1?ParticleEffectElement.selected[0]:null;
+        const transportSelected = () => {
+            const selection = Outliner.selected;
+            const element = ParticleEffectElement.selected[0];
+            return selection.length === 1 && selection[0] === element ? element : null;
+        };
         const transportCommit=(element,values)=>{
             if(!element||!ParticleEffectElement.all.includes(element))return;
             const changed=Object.keys(values).some(key=>element[key]!==values[key]);if(!changed)return;
@@ -7239,7 +7425,7 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             toggle(){
                 const element=transportSelected();if(!element)return;
                 const playing=!element.particle_playing,record=particleEffectRecords.get(element.uuid);
-                transportCommit(element,{enabled:true,particle_playing:playing,particle_time:playing?element.particle_time:Math.max(0,finite(record?.emitter?.view_age,element.particle_time))});
+                transportCommit(element,{particle_playing:playing,particle_time:playing?element.particle_time:Math.max(0,finite(record?.emitter?.view_age,element.particle_time))});
             },
             restart(){const element=transportSelected();if(!element)return;transportCommit(element,{particle_time:0});restartParticleEffect(element);syncParticlePanel();transportChanged();},
             loop(){const element=transportSelected();if(!element)return;const loop=!this.state().loop;transportCommit(element,{particle_loop:loop,particle_preview_mode:loop?'looping':'once'});},
@@ -7363,14 +7549,9 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             click() {
                 const element = ParticleEffectElement.selected[0];
                 new Dialog('lightflow_particle_settings_dialog', { title: 'Particle Effect', form: (window.LightManagerUI?.prepareForm || (form => form))({
-                    enabled: { label: 'Enabled', type: 'checkbox', value: element.enabled },
-                    particle_playing: { label: 'Play animation', type: 'checkbox', value: element.particle_playing },
-                    particle_loop: { label: 'Repeat one-shot effect', type: 'checkbox', value: element.particle_loop },
-                    particle_time: { label: 'Preview time (s)', type: 'number', value: element.particle_time, min: 0, max: 3600, step: 0.1 },
                     particle_size: { label: 'Size', type: 'number', value: element.particle_size, min: 0.01, max: 100, step: 0.1 },
                     particle_bloom: { label: 'Bloom', type: 'number', value: element.particle_bloom, min: 0, max: 8, step: 0.1 }
                 }), onConfirm(result) {
-                    if(result.particle_loop!==element.particle_loop)result.particle_preview_mode='auto';
                     Undo.initEdit({ elements: [element] });
                     element.extend(result);
                     Undo.finishEdit('Edit particle effect');
@@ -7394,7 +7575,8 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
         deletables.push(addAction, replaceAction, textureAction, settingsAction, jsonAction,createAction,snowstormAction);
         particleEffectPanel = new Panel('lightflow_particle_properties', { name: 'lightflow_atmosphere.ui.particles', icon: 'ac_unit',
             growable: true, resizable: true,
-            condition: { modes: ['render'], project: true },
+            condition: { project: true, method: () => Modes.render ||
+                window.LightManagerUI?.workspace?.isEditInspector?.('lightflow_particle_properties') },
             default_position: { slot: 'right_bar', height: 460, folded: false, attached_to: 'light_properties', attached_index: 3 },
             form: (window.LightManagerUI?.prepareForm || (form => form))(particlePanelForm(null)) });
         const panelChange = particleEffectPanel.form.on('change', ({ result, changed_keys }) => {
@@ -7406,7 +7588,7 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             if(keys.includes('_behaviour'))particleBehaviourOpen=result._behaviour===true;
             const element = ParticleEffectElement.selected[0];
             if (!element) return;
-            const propKeys = ['name', 'enabled', 'particle_playing', 'particle_loop', 'particle_time', 'particle_size', 'particle_bloom','particle_texture'];
+            const propKeys = ['particle_size', 'particle_bloom','particle_texture'];
             const sourceKeys = ['spawn_rate', 'max_particles', 'active_time', 'sleep_time','emitter_cycle','lifetime', 'speed', 'size_x', 'size_y', 'color','emitter_shape','emitter_dimensions','emitter_radius','acceleration','drag'];
             const changed = keys.some(key => (propKeys.includes(key) && result[key] !== element[key]) ||
                 (sourceKeys.includes(key) && particleJSONControls(element).values[key] !== result[key]));
@@ -7414,15 +7596,7 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             const directUndo = !particlePanelUndo && beginParticlePanelUndo();
             const props = {};
             for (const key of keys) if (propKeys.includes(key)) props[key] = result[key];
-            // Scrubbing is a still-frame operation; pause automatically instead
-            // of letting the running emitter ignore the entered time.
-            if (keys.includes('particle_time')) props.particle_playing = false;
-            if(keys.includes('particle_loop'))props.particle_preview_mode='auto';
             if(keys.includes('emitter_cycle')){props.particle_loop=false;props.particle_preview_mode='auto';}
-            if (keys.includes('particle_playing') && result.particle_playing === false && element.particle_playing) {
-                props.particle_time = Math.max(0, finite(particleEffectRecords.get(element.uuid)?.emitter?.view_age,
-                    element.particle_time));
-            }
             if (Object.keys(props).length) element.extend(props);
             for (const key of keys) if (sourceKeys.includes(key)) applyParticleJSONControl(element, key, result[key]);
             if (particlePanelUndo) particlePanelUndo.changed = true;
@@ -7786,21 +7960,35 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
         return candidate;
     }
 
-    function createVolume(presetKey) {
+    function createVolume(presetKey, sourceLight = null) {
         try {
             if (!localStorage.getItem('lightflow_creation_guide_v1_volume')) {
                 localStorage.setItem('lightflow_creation_guide_v1_volume', 'pending');
             }
         } catch (_) { /* Keep volume creation usable when storage is unavailable. */ }
         Undo.initEdit({ outliner: true, elements: [], selection: true });
-        const volume = new VolumeElement({ name: nextLocalizedVolumeName() }).addTo().init();
+        const volume = new VolumeElement({ name: sourceLight ? sourceLight.name+' Dust' : nextLocalizedVolumeName() }).addTo().init();
         const preset = VOLUME_PRESETS[presetKey] || VOLUME_PRESETS.soft_mist;
         applyVolumeConfig(volume, volumePresetConfig(preset));
         // Capture the model selection before selecting the new domain. Reuse
         // the existing fit operation inside this creation's single Undo entry.
-        const fitted = fitVolumeToSelection(volume, 2);
+        const fitted = !sourceLight && fitVolumeToSelection(volume, 2);
         const bounds = !fitted && findSceneBounds();
-        if (bounds) {
+        if (sourceLight?.mesh && volume.mesh?.parent) {
+            const native=window.three_lights?.[sourceLight.uuid];
+            const point=(native||sourceLight.mesh).getWorldPosition(new THREE.Vector3());
+            const forward=native?.target ? native.target.getWorldPosition(new THREE.Vector3()).sub(point).normalize()
+                : new THREE.Vector3(0,0,-1).applyQuaternion(sourceLight.mesh.getWorldQuaternion(new THREE.Quaternion()));
+            const length=clamp(native?.distance||48,4,192);
+            const radius=clamp(length*Math.tan(native?.angle||Math.PI/8),1,length);
+            const parent=volume.mesh.parent;
+            const center=parent.worldToLocal(point.clone().addScaledVector(forward,length/2));
+            const localDirection=parent.worldToLocal(point.clone().add(forward)).sub(parent.worldToLocal(point.clone())).normalize();
+            const quaternion=new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0,0,-1),localDirection);
+            const angles=new THREE.Euler().setFromQuaternion(quaternion,volume.mesh.rotation.order);
+            applyVolumeConfig(volume,{position:center.toArray(),rotation:[angles.x,angles.y,angles.z].map(THREE.MathUtils.radToDeg),
+                size:[radius*2,radius*2,length],light_uuid:sourceLight.uuid});
+        } else if (bounds) {
             const center = bounds.getCenter(new THREE.Vector3());
             volume.position = [center.x, center.y, center.z];
             VolumeElement.preview_controller?.updateTransform(volume);
@@ -7911,6 +8099,7 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
                 enhanced[key] = {
                     ...original,
                     type: 'combo_slider',
+                    ...atmosphereResponseCurve(key),
                     resettable: Number.isFinite(resetValue),
                     reset_value: Number.isFinite(resetValue) ? resetValue : original.value
                 };
@@ -7990,7 +8179,6 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
                 options: VOLUME_PRESET_OPTIONS
             },
             name: { type: 'text', label: 'generic.name', value: volume.name },
-            enabled: { type: 'checkbox', label: 'lightflow_atmosphere.field.enabled', value: volume.enabled !== false },
             shape: {
                 type: 'select', label: 'lightflow_atmosphere.field.shape', value: volume.shape,
                 options: { box: 'lightflow_atmosphere.option.box', sphere: 'lightflow_atmosphere.option.sphere' }
@@ -8167,7 +8355,7 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
         },
         {
             id: 'quality', inline: true, quality: true,
-            entries: ['quality_enabled', 'quality_preview_quality', 'quality_render_quality', 'quality_volumetric_shadow_mode']
+            entries: ['quality_preview_quality', 'quality_render_quality', 'quality_volumetric_shadow_mode']
         },
         {
             id: 'quality_advanced', label: 'lightflow_atmosphere.panel.quality_advanced', icon: 'tune', color: '#67D7E8',
@@ -8337,6 +8525,7 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
         const defaultValue = VOLUME_DEFAULTS[key];
         if (base.type === 'select') {
             return withVolumePanelUndo(design.enum(Object.assign(designedOptions, {
+                inline_label: true,
                 options: getAtmosphereSelectOptions(key, base.options),
                 default: base.default ?? defaultValue,
                 resettable: key !== 'preset'
@@ -8360,6 +8549,7 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             return withVolumePanelUndo(Object.assign(base, {
                 type: 'combo_slider',
                 full_track: true,
+                ...atmosphereResponseCurve(key),
                 max: key === 'density' ? Math.max(0.2, Math.min(4, finite(base.value, 0.2))) : base.max,
                 resettable: Number.isFinite(defaultValue),
                 reset_value: Number.isFinite(defaultValue) ? defaultValue : base.value,
@@ -8397,11 +8587,9 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             ...createVolumeCreativeForm(volume),
             size: {type:'vector', dimensions:3, label:'lightflow_atmosphere.field.size', value:volume.size.slice(), min:0.01},
             preset: {
-                type: 'select', label: 'lightflow_atmosphere.field.preset', value: 'custom', default: 'custom',
+                type: 'select', label: 'lightflow_atmosphere.field.volume_preset', description: 'lightflow_atmosphere.help.volume_preset', value: 'custom', default: 'custom',
                 options: VOLUME_PRESET_OPTIONS
             },
-            enabled: { type: 'checkbox', label: 'lightflow_atmosphere.field.volume_enabled', description: 'lightflow_atmosphere.help.volume_enabled', value: volume.enabled !== false },
-            visibility: { type: 'checkbox', label: 'lightflow_atmosphere.field.visibility', description: 'lightflow_atmosphere.help.visibility', value: volume.visibility !== false },
             shape: {
                 type: 'select', label: 'lightflow_atmosphere.field.shape', value: volume.shape,
                 options: { box: 'lightflow_atmosphere.option.box', sphere: 'lightflow_atmosphere.option.sphere' }
@@ -8467,7 +8655,6 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
     function createVolumeQualityPanelSource() {
         const settings = AtmosphereManager.settings;
         return {
-            quality_enabled: { type: 'checkbox', label: 'lightflow_atmosphere.settings.enabled', value: settings.enabled !== false },
             quality_preview_quality: {
                 type: 'select', label: 'lightflow_atmosphere.settings.preview_quality', value: settings.preview_quality,
                 options: QUALITY_OPTIONS
@@ -8507,6 +8694,7 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
         delete designedOptions.type;
         if (base.type === 'select') {
             return design.enum(Object.assign(designedOptions, {
+                inline_label: true,
                 options: getAtmosphereSelectOptions(key.replace(VOLUME_PANEL_SETTING_PREFIX, ''), base.options),
                 default: DEFAULT_SETTINGS[key.replace(VOLUME_PANEL_SETTING_PREFIX, '')],
                 resettable: true
@@ -8554,27 +8742,8 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
 
         const source = volume ? createVolumePanelSource(volume) : {};
         const qualitySource = createVolumeQualityPanelSource();
-        if (volume) {
-            // The overview's Enabled/Visible controls must be real form fields.
-            // They edit the selected element(s) through the same Undo pipeline.
-            for (const key of ['enabled', 'visibility']) {
-                const control = createVolumePanelControl(key, source[key], '', true);
-                const after = control.onAfter;
-                control.onAfter = event => {
-                    after?.(event);
-                    // The status hint must reflect the new renderable state.
-                    setTimeout(syncAtmospherePanel, 0);
-                };
-                form[key] = control;
-            }
-            const inactive = volume.enabled === false || volume.visibility === false || AtmosphereManager.settings.enabled === false;
-            form._volume_effective_state = {
-                type: 'bar_display', search_ignore: true, paragraph: true, expand: true, font_size: '12px',
-                condition: () => inactive,
-                value: tr('lightflow_atmosphere.panel.inactive_reason', 'Not rendered: check Enabled, Visible and global Atmosphere.'),
-                color: 'var(--color-warning)'
-            };
-        }
+        const recovery = legacyEffectVisibilityAction(selected, syncAtmospherePanel);
+        if (recovery) form._legacy_visibility = recovery;
         form._volume_mode = design.tabs({
             value: volumePanelMode,
             description: tr('lightflow_atmosphere.panel.title', 'Volume'),
@@ -8641,12 +8810,6 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             window.LightManagerUI?.applyFormGroups?.(atmospherePanel.form, [{
                 elements: ['_lightflow_creation_guide', '_lightflow_creation_guide_dismiss'], gap: '4px',
                 flex: { _lightflow_creation_guide: '1 1 0', _lightflow_creation_guide_dismiss: '0 0 26px' }
-            }, {
-                elements: ['summary', '#', 'enabled', 'visibility'],
-                gap: '2px',
-                class_name: 'lightflow_volume_overview_row',
-                aria_label: tr('lightflow_atmosphere.panel.summary_hint', 'Selected Volume Domain'),
-                flex: { summary: '1 1 100%', enabled: '1 1 0', visibility: '1 1 0' }
             }]);
         } finally {
             syncingPanel = false;
@@ -8661,7 +8824,8 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             icon: 'blur_on',
             growable: true,
             resizable: true,
-            condition: { modes: ['render'], project: true },
+            condition: { project: true, method: () => Modes.render ||
+                window.LightManagerUI?.workspace?.isEditInspector?.('lightflow_atmosphere_properties') },
             default_position: {
                 slot: 'right_bar', float_position: [0, 0], float_size: [340, 600], height: 520,
                 folded: false, fixed_height: false,
@@ -8676,12 +8840,6 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
         window.LightManagerUI?.applyFormGroups?.(atmospherePanel.form, [{
             elements: ['_lightflow_creation_guide', '_lightflow_creation_guide_dismiss'], gap: '4px',
             flex: { _lightflow_creation_guide: '1 1 0', _lightflow_creation_guide_dismiss: '0 0 26px' }
-        }, {
-            elements: ['summary', '#', 'enabled', 'visibility'],
-            gap: '2px',
-            class_name: 'lightflow_volume_overview_row',
-            aria_label: tr('lightflow_atmosphere.panel.summary_hint', 'Selected Volume Domain'),
-            flex: { summary: '1 1 100%', enabled: '1 1 0', visibility: '1 1 0' }
         }]);
         const atmospherePanelListener = atmospherePanel.form.on('change', ({ result, changed_keys }) => {
             if (syncingPanel) return;
@@ -8757,21 +8915,6 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
                 z-index: 2;
                 padding-top: 2px !important;
                 background: var(--color-ui);
-            }
-            #panel_lightflow_atmosphere_properties .lightflow_volume_overview_row .custom_checkbox {
-                height: 28px !important;
-                padding: 1px 4px !important;
-            }
-            #panel_lightflow_atmosphere_properties .lightflow_volume_overview_row .custom_checkbox span {
-                font-size: 13px !important;
-            }
-            #panel_lightflow_atmosphere_properties .lightflow_volume_overview_row > .form_bar_enabled,
-            #panel_lightflow_atmosphere_properties .lightflow_volume_overview_row > .form_bar_visibility {
-                width: auto !important;
-                min-width: 0;
-            }
-            #panel_lightflow_atmosphere_properties .lightflow_volume_overview_row .light_manager_control_separator {
-                display: none !important;
             }
         `);
         // Each inspector scrolls inside its native host. Never fold or resize the
@@ -8920,6 +9063,13 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
                 requestPreviewRender();
             }
         });
+        const mineDustAction=new Action('lightflow_mine_dust_from_light',{
+            name:'lightflow_atmosphere.action.mine_dust',icon:'blur_on',category:'edit',
+            condition:()=>!!(Modes.edit||Modes.render)&&!!window.LightElement?.selected?.some(light=>light.light_type==='spot'),
+            click:()=>createVolume('mine_dust',window.LightElement.selected.find(light=>light.light_type==='spot'))
+        });
+        deletables.push(mineDustAction);
+        MenuBar.addAction(mineDustAction,'tools');
         settingsAction = new Action('lightflow_atmosphere_settings', {
             name: 'lightflow_atmosphere.action.settings', icon: 'tune', category: 'view',
             click() { openSettingsDialog(); }
@@ -9003,6 +9153,34 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             'lightflow_atmosphere.ui.volume_recipe':'Presets & blending',
             'lightflow_atmosphere.ui.height_distribution':'Height distribution',
             'lightflow_atmosphere.ui.ray_attachment_help':'Moving the ray changes its offset from the light. Detach it to keep its current position and direction.',
+            'lightflow_atmosphere.ui.particle_panel_presets': "Particle presets",
+            'lightflow_atmosphere.ui.particle_panel_rate': "Particles / s",
+            'lightflow_atmosphere.ui.particle_panel_life': "Lifetime (s)",
+            'lightflow_atmosphere.ui.particle_panel_speed': "Initial speed",
+            'lightflow_atmosphere.ui.particle_panel_numeric': "Expression values are editable in JSON / Molang.",
+            'lightflow_atmosphere.ui.particle_panel_size': "Size",
+            'lightflow_atmosphere.ui.particle_panel_radius': "Radius",
+            'lightflow_atmosphere.ui.particle_panel_cycle_limits': "Cycle & limit",
+            'lightflow_atmosphere.ui.particle_panel_limit': "Limit",
+            'lightflow_atmosphere.ui.particle_panel_mode': "Mode",
+            'lightflow_atmosphere.ui.particle_panel_duration': "Duration (s)",
+            'lightflow_atmosphere.ui.particle_panel_sleep_time': "Pause (s)",
+            'lightflow_atmosphere.ui.particle_panel_expressions': "Expressions",
+            'lightflow_atmosphere.ui.particle_panel_defaults': "Variable defaults",
+            'lightflow_atmosphere.ui.particle_panel_drag': "Drag",
+            'lightflow_atmosphere.ui.particle_panel_texture': "Texture",
+            'lightflow_atmosphere.ui.particle_panel_scale': "Scale",
+            'lightflow_atmosphere.ui.particle_panel_width': "Width",
+            'lightflow_atmosphere.ui.particle_panel_height': "Height",
+            'lightflow_atmosphere.ui.particle_panel_bloom': "Bloom",
+            'lightflow_atmosphere.ui.particle_panel_json': "Edit JSON",
+            'lightflow_atmosphere.ui.particle_panel_snowstorm': "Snowstorm",
+            'lightflow_atmosphere.ui.particle_panel_export': "Export",
+            'lightflow_atmosphere.ui.particle_panel_replace': "Replace",
+            'lightflow_atmosphere.ui.particle_panel_select_child': "Select",
+            'lightflow_atmosphere.ui.particle_panel_import_child': "Import",
+            'lightflow_atmosphere.ui.use_outliner_visibility': "Use Outliner visibility",
+            'lightflow_atmosphere.ui.use_outliner_visibility_help': "Clear the old object-level Enabled setting. The Outliner eye and any animation keys still apply.",
             'lightflow_atmosphere.ui.activate_effect':'Enable effect', 'lightflow_atmosphere.ui.particle_texture':'Particle texture',
             'lightflow_atmosphere.ui.particle_setup':'Quick setup…', 'lightflow_atmosphere.ui.preset_snow':'Snow', 'lightflow_atmosphere.ui.preset_rain':'Rain', 'lightflow_atmosphere.ui.preset_sparks':'Sparks',
             'lightflow_atmosphere.ui.import_effect':'Import .particle.json…', 'lightflow_atmosphere.ui.export_effect':'Export .particle.json…',
@@ -9032,11 +9210,15 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             'lightflow_atmosphere.ui.ray_missing_light':'Linked light unavailable',
             'lightflow_atmosphere.ui.preview':'Preview', 'lightflow_atmosphere.ui.emission':'Emission',
             'lightflow_atmosphere.ui.select_effect':'Select an effect in the Outliner or add one here.',
+            'lightflow_atmosphere.ui.ray_gradient_response': "Distance → color mix",
+            'lightflow_atmosphere.ui.ray_fade_response': "Fade mask → opacity",
+            'lightflow_atmosphere.ui.volume_height_response': "Height → color mix",
+            'lightflow_atmosphere.ui.volume_noise_response': "Noise mask → density",
+            'lightflow_atmosphere.ui.fog_ramp_response': "Distance → color mix",
             'lightflow_atmosphere.ui.select_existing':'Select existing…', 'lightflow_atmosphere.ui.cloud_detail':'Cloud detail',
             'lightflow_atmosphere.ui.motion':'Motion', 'lightflow_atmosphere.ui.edit_particle':'Edit particle effect',
             'lightflow_atmosphere.ui.play':'Play', 'lightflow_atmosphere.ui.pause':'Pause', 'lightflow_atmosphere.ui.restart':'Restart', 'lightflow_atmosphere.ui.reload':'Reload particle source', 'lightflow_atmosphere.ui.invalid_source':'Invalid particle source; current effect was kept.',
             'lightflow_atmosphere.ui.frame':'Preview time (s)', 'lightflow_atmosphere.ui.repeat':'Repeat one-shot effect',
-            'lightflow_atmosphere.ui.scrub_help':'Move the time slider to pause and preview a still frame.',
             'lightflow_atmosphere.ui.numeric_help':'Numeric components are shown here. Expressions and events are available under JSON / Molang.',
             'lightflow_atmosphere.ui.spawn_rate':'Particles per second', 'lightflow_atmosphere.ui.particle_limit':'Particle limit',
             'lightflow_atmosphere.ui.duration':'Emitter duration (s)', 'lightflow_atmosphere.ui.lifetime':'Particle lifetime (s)',
@@ -9060,7 +9242,6 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             'lightflow_atmosphere.ui.variables_particle_update':'Each particle update', 'lightflow_atmosphere.ui.variables_particle_render':'Each particle render',
             'lightflow_atmosphere.ui.activation_expression':'Activate when', 'lightflow_atmosphere.ui.expiration_expression':'Finish when',
             'lightflow_atmosphere.ui.variables_help':'Use Molang, for example: variable.speed = 2; Changes apply on Confirm. Complex legacy expressions remain available in JSON / Molang.',
-            'lightflow_atmosphere.ui.particle_inactive':'Not rendered: enable the effect and its visibility in the Outliner.',
             'lightflow_atmosphere.plugin.title': 'Lightflow Atmosphere',
             'lightflow_atmosphere.name.volume': 'Volume Domain',
             'lightflow_atmosphere.action.add_vfx': 'Add VFX',
@@ -9112,12 +9293,9 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             'lightflow_atmosphere.group.render': 'Studio Render',
             'lightflow_atmosphere.group.performance': 'Performance',
             'lightflow_atmosphere.field.preset': 'Starting Point',
+            'lightflow_atmosphere.field.volume_preset': 'Preset',
+            'lightflow_atmosphere.help.volume_preset': 'Applies a look to this volume. Undo restores the previous settings.',
             'lightflow_atmosphere.field.enabled': 'Enabled',
-            'lightflow_atmosphere.field.volume_enabled': 'Enabled',
-            'lightflow_atmosphere.field.visibility': 'Visible',
-            'lightflow_atmosphere.help.volume_enabled': 'Enable this volume in the viewport and final render.',
-            'lightflow_atmosphere.help.visibility': 'Outliner visibility. Hidden volumes do not render. Hide only helpers in Scene instead.',
-            'lightflow_atmosphere.panel.inactive_reason': 'Not rendered: check Enabled, Visible and global Atmosphere.',
             'lightflow_atmosphere.field.position': 'Position',
             'lightflow_atmosphere.field.rotation': 'Rotation',
             'lightflow_atmosphere.field.shape': 'Shape',
@@ -9157,7 +9335,7 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             'lightflow_atmosphere.field.light_auto': 'Automatic',
             'lightflow_atmosphere.field.light_environment_sun': 'Environment Sun',
             'lightflow_atmosphere.field.shaft_exposure': 'Shaft Exposure',
-            'lightflow_atmosphere.field.max_opacity': 'Maximum Opacity',
+            'lightflow_atmosphere.field.max_opacity': 'Max opacity',
             'lightflow_atmosphere.field.saturation': 'Saturation',
             'lightflow_atmosphere.field.contrast': 'Contrast',
             'lightflow_atmosphere.field.posterize': 'Posterize Levels',
@@ -9180,6 +9358,8 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             'lightflow_atmosphere.option.physical': 'Fog / Clouds',
             'lightflow_atmosphere.option.shafts': 'Additive Light Shafts',
             'lightflow_atmosphere.preset.soft_mist': 'Soft Mist',
+            'lightflow_atmosphere.preset.mine_dust': 'Mine Dust',
+            'lightflow_atmosphere.action.mine_dust': 'Mine Dust from Selected Spotlight',
             'lightflow_atmosphere.preset.godrays': 'God Rays',
             'lightflow_atmosphere.preset.clouds': 'Cloud Volume',
             'lightflow_atmosphere.preset.stage_haze': 'Stage Haze',
@@ -9260,6 +9440,34 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             'lightflow_atmosphere.ui.volume_recipe':'Preajustes y mezcla',
             'lightflow_atmosphere.ui.height_distribution':'Distribución en altura',
             'lightflow_atmosphere.ui.ray_attachment_help':'Mover el rayo ajusta su posición relativa a la luz. Desvincúlalo para conservar su posición y dirección actuales.',
+            'lightflow_atmosphere.ui.particle_panel_presets': "Preajustes de partículas",
+            'lightflow_atmosphere.ui.particle_panel_rate': "Partículas / s",
+            'lightflow_atmosphere.ui.particle_panel_life': "Vida útil (s)",
+            'lightflow_atmosphere.ui.particle_panel_speed': "Velocidad inicial",
+            'lightflow_atmosphere.ui.particle_panel_numeric': "Edita las expresiones en JSON / Molang.",
+            'lightflow_atmosphere.ui.particle_panel_size': "Tamaño",
+            'lightflow_atmosphere.ui.particle_panel_radius': "Radio",
+            'lightflow_atmosphere.ui.particle_panel_cycle_limits': "Ciclo y límite",
+            'lightflow_atmosphere.ui.particle_panel_limit': "Límite",
+            'lightflow_atmosphere.ui.particle_panel_mode': "Modo",
+            'lightflow_atmosphere.ui.particle_panel_duration': "Duración (s)",
+            'lightflow_atmosphere.ui.particle_panel_sleep_time': "Pausa (s)",
+            'lightflow_atmosphere.ui.particle_panel_expressions': "Expresiones",
+            'lightflow_atmosphere.ui.particle_panel_defaults': "Valores de variables",
+            'lightflow_atmosphere.ui.particle_panel_drag': "Arrastre",
+            'lightflow_atmosphere.ui.particle_panel_texture': "Textura",
+            'lightflow_atmosphere.ui.particle_panel_scale': "Escala",
+            'lightflow_atmosphere.ui.particle_panel_width': "Ancho",
+            'lightflow_atmosphere.ui.particle_panel_height': "Alto",
+            'lightflow_atmosphere.ui.particle_panel_bloom': "Bloom",
+            'lightflow_atmosphere.ui.particle_panel_json': "Editar JSON",
+            'lightflow_atmosphere.ui.particle_panel_snowstorm': "Snowstorm",
+            'lightflow_atmosphere.ui.particle_panel_export': "Exportar",
+            'lightflow_atmosphere.ui.particle_panel_replace': "Reemplazar",
+            'lightflow_atmosphere.ui.particle_panel_select_child': "Seleccionar",
+            'lightflow_atmosphere.ui.particle_panel_import_child': "Importar",
+            'lightflow_atmosphere.ui.use_outliner_visibility': "Usar visibilidad del Outliner",
+            'lightflow_atmosphere.ui.use_outliner_visibility_help': "Quita el ajuste antiguo de activación. Se conservan el ojo del Outliner y los fotogramas clave.",
             'lightflow_atmosphere.ui.activate_effect':'Activar efecto', 'lightflow_atmosphere.ui.particle_texture':'Textura de la partícula',
             'lightflow_atmosphere.ui.particle_setup':'Configuración rápida…', 'lightflow_atmosphere.ui.preset_snow':'Nieve', 'lightflow_atmosphere.ui.preset_rain':'Lluvia', 'lightflow_atmosphere.ui.preset_sparks':'Chispas',
             'lightflow_atmosphere.ui.import_effect':'Importar .particle.json…', 'lightflow_atmosphere.ui.export_effect':'Exportar .particle.json…',
@@ -9289,11 +9497,15 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             'lightflow_atmosphere.ui.ray_missing_light':'La luz vinculada no está disponible',
             'lightflow_atmosphere.ui.preview':'Vista', 'lightflow_atmosphere.ui.emission':'Emisión',
             'lightflow_atmosphere.ui.select_effect':'Selecciona un efecto en el Outliner o añade uno aquí.',
+            'lightflow_atmosphere.ui.ray_gradient_response': "Distancia → mezcla de color",
+            'lightflow_atmosphere.ui.ray_fade_response': "Máscara → opacidad",
+            'lightflow_atmosphere.ui.volume_height_response': "Altura → mezcla de color",
+            'lightflow_atmosphere.ui.volume_noise_response': "Ruido → densidad",
+            'lightflow_atmosphere.ui.fog_ramp_response': "Distancia → mezcla de color",
             'lightflow_atmosphere.ui.select_existing':'Seleccionar existente…', 'lightflow_atmosphere.ui.cloud_detail':'Detalle de nubes',
             'lightflow_atmosphere.ui.motion':'Movimiento', 'lightflow_atmosphere.ui.edit_particle':'Editar partículas',
             'lightflow_atmosphere.ui.play':'Reproducir', 'lightflow_atmosphere.ui.pause':'Pausar', 'lightflow_atmosphere.ui.restart':'Reiniciar', 'lightflow_atmosphere.ui.reload':'Recargar origen de partícula', 'lightflow_atmosphere.ui.invalid_source':'El origen no es válido; se conservó el efecto actual.',
             'lightflow_atmosphere.ui.frame':'Tiempo de vista previa (s)', 'lightflow_atmosphere.ui.repeat':'Repetir emisión única',
-            'lightflow_atmosphere.ui.scrub_help':'Desliza el tiempo para pausar y ver un instante del efecto.',
             'lightflow_atmosphere.ui.numeric_help':'Aquí puedes editar valores numéricos. Las expresiones y eventos están en JSON / Molang.',
             'lightflow_atmosphere.ui.spawn_rate':'Partículas por segundo', 'lightflow_atmosphere.ui.particle_limit':'Límite de partículas',
             'lightflow_atmosphere.ui.duration':'Duración del emisor (s)', 'lightflow_atmosphere.ui.lifetime':'Vida de cada partícula (s)',
@@ -9317,7 +9529,6 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             'lightflow_atmosphere.ui.variables_particle_update':'En cada actualización de la partícula', 'lightflow_atmosphere.ui.variables_particle_render':'En cada render de la partícula',
             'lightflow_atmosphere.ui.activation_expression':'Activar cuando', 'lightflow_atmosphere.ui.expiration_expression':'Finalizar cuando',
             'lightflow_atmosphere.ui.variables_help':'Usa Molang, por ejemplo: variable.speed = 2; Los cambios se aplican al confirmar. Las expresiones complejas antiguas siguen disponibles en JSON / Molang.',
-            'lightflow_atmosphere.ui.particle_inactive':'No se renderiza: activa el efecto y su visibilidad en el Outliner.',
             'lightflow_atmosphere.plugin.title': 'Atmósfera Lightflow',
             'lightflow_atmosphere.name.volume': 'Dominio de volumen',
             'lightflow_atmosphere.action.add_vfx': 'Añadir VFX',
@@ -9362,12 +9573,9 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             'lightflow_atmosphere.dialog.edit': 'Dominio volumétrico',
             'lightflow_atmosphere.dialog.edit_many': 'Editar dominios volumétricos',
             'lightflow_atmosphere.field.preset': 'Punto de partida',
+            'lightflow_atmosphere.field.volume_preset': 'Preajuste',
+            'lightflow_atmosphere.help.volume_preset': 'Aplica un estilo a este volumen. Deshacer recupera los ajustes anteriores.',
             'lightflow_atmosphere.field.enabled': 'Activado',
-            'lightflow_atmosphere.field.volume_enabled': 'Activado',
-            'lightflow_atmosphere.field.visibility': 'Visible',
-            'lightflow_atmosphere.help.volume_enabled': 'Activar este volumen en la vista y el render final.',
-            'lightflow_atmosphere.help.visibility': 'Visibilidad del Outliner. Un volumen oculto no se renderiza. Para ocultar solo sus guías, usa Escena.',
-            'lightflow_atmosphere.panel.inactive_reason': 'No se renderiza: revisa Activado, Visible y Atmósfera global.',
             'lightflow_atmosphere.field.position': 'Posición',
             'lightflow_atmosphere.field.rotation': 'Rotación',
             'lightflow_atmosphere.field.shape': 'Forma',
@@ -9375,8 +9583,8 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             'lightflow_atmosphere.field.density_mode': 'Distribución',
             'lightflow_atmosphere.field.composite_mode': 'Efecto',
             'lightflow_atmosphere.field.density': 'Densidad',
-            'lightflow_atmosphere.field.scattering_color': 'Color iluminado',
-            'lightflow_atmosphere.field.scattering': 'Dispersión de luz',
+            'lightflow_atmosphere.field.scattering_color': 'Color de luz',
+            'lightflow_atmosphere.field.scattering': 'Dispersión',
             'lightflow_atmosphere.field.absorption_color': 'Color de sombra',
             'lightflow_atmosphere.field.absorption': 'Oscuridad',
             'lightflow_atmosphere.field.anisotropy': 'Dirección de dispersión',
@@ -9407,7 +9615,7 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             'lightflow_atmosphere.field.light_auto': 'Selecci\u00f3n autom\u00e1tica',
             'lightflow_atmosphere.field.light_environment_sun': 'Sol de Environment',
             'lightflow_atmosphere.field.shaft_exposure': 'Exposición del haz',
-            'lightflow_atmosphere.field.max_opacity': 'Opacidad máxima',
+            'lightflow_atmosphere.field.max_opacity': 'Opacidad máx.',
             'lightflow_atmosphere.field.saturation': 'Saturación',
             'lightflow_atmosphere.field.contrast': 'Contraste',
             'lightflow_atmosphere.field.posterize': 'Niveles de posterizado',
@@ -9430,6 +9638,8 @@ ${surfaceAtmosphereFragment.replace(/gl_FragColor\.rgb/g, 'lfAtmosphereSurfaceCo
             'lightflow_atmosphere.option.physical': 'Niebla / nubes',
             'lightflow_atmosphere.option.shafts': 'Haces de luz aditivos',
             'lightflow_atmosphere.preset.soft_mist': 'Niebla suave',
+            'lightflow_atmosphere.preset.mine_dust': 'Polvo de mina',
+            'lightflow_atmosphere.action.mine_dust': 'Polvo de mina desde el foco seleccionado',
             'lightflow_atmosphere.preset.godrays': 'God Rays',
             'lightflow_atmosphere.preset.clouds': 'Volumen de nubes',
             'lightflow_atmosphere.preset.stage_haze': 'Bruma de escenario',

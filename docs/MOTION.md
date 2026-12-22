@@ -1,17 +1,25 @@
-# A one-second camera move
+# <img src="../assets/readme/0.2.0/brand/icons/cinematic.png" width="26" alt=""> A one-second camera move
 
-[Manual](README.md) · Cinematic (experimental) + Studio Render · Use Desktop for a folder of frames
+[Manual](README.md) · Lightflow Cinematic (Experimental) + Studio Render · Use Desktop for a folder of frames
 
-For motion you can **key the camera**, **record an existing animation**, or [animate a control on one linked copy](SCENE_LINKS.md#animate-one-copy). A **sequence** has a camera and a duration. A **montage** puts shots in order. Use [Record viewport](#just-record-the-viewport) for a quick loop without building a sequence.
+A **sequence** gives a shot a camera and a duration. A **montage** puts shots in order. **Cinematic** is the camera and recording tool; **CineFlow** is a material look. You don't need one to use the other.
+
+| If you already have… | Start here |
+| --- | --- |
+| A set and a camera move in mind | [Key the camera](#animate-and-export) |
+| An animation that already plays | [Record the viewport](#just-record-the-viewport), without a sequence |
+| A linked character with its own controls | [Animate one copy](SCENE_LINKS.md#animate-one-copy) |
+
+For linked characters, check the pose on both sides of each cut. Cinematic is experimental. A linked rig can lose its pose in a later clip. Render a short test before you queue the whole sequence.
 
 Start with the [block and floor](FIRST_RENDER.md) in a project that supports **Animate**. Save a copy. Leave one corner of the floor in view so you can tell whether the camera moves. Use a perspective view, Classic and a small output such as 640 × 360.
 
 ## Animate and export
 
-1. In **Animate**, open **Animation → Cinematic → Lightflow Cinematic…** with the essentials installed. Choose **New Sequence**. Set **Frame Rate** to 24, **Duration Mode** to **Frames**, **Duration (Frames)** to 24 and **Start Frame** to 0.
-2. Choose **Camera from View** or **Create Camera**. Check the sequence's **Camera**. At frame 0, use **Keyframe Current View** or the menu action **Set Camera Keyframe**.
+1. In **Animate**, switch to **Sequences** and choose **Create sequence** (+) in the animation library. Right-click the new row and choose **Edit sequence**. Under **Shot**, set **Timing** to **Frames**, **Frames** to **24** and **Frame Rate** to **24 fps**. Start the new shot at frame 0.
+2. Under **Camera**, check the camera assigned to the sequence. Choose **View shot** to inspect it; use **New camera** only if you need another camera. At frame 0, use **Set view keyframe** or the menu action **Set Camera Keyframe**. Choose **Apply** to return to the timeline.
 3. Move to frame 23. Orbit a little to the right, keeping the block centered, and key the new view. Scrub back to 0 and use **Play Preview**. The visible side of the cube should widen while the floor corner slides sideways. If both keys look identical, check the active camera, frame and view before replacing the second key.
-4. Use **Render Sequence…** and choose PNG output for a fresh folder. Inspect the first and last frames before starting a longer take. Expect 24 images for one second at 24 fps. If you only get one still, check duration and whether you used **Preview Frame**.
+4. Open **Edit sequence** again, choose **Output** and set **Output Format** to **PNG image sequence**. Choose **Record** and a fresh output folder on Desktop. Inspect the first and last images. You should have 24 frames, with the camera in a different position at each end.
 
 ## Check the camera before you key it
 
@@ -21,11 +29,17 @@ For a two-camera test, keep the first wide enough to show both gates. Move the s
 
 ## Just record the viewport
 
-For an animated model, select a nonempty animation. With no active sequence, open **Animation → Cinematic → Recording frame**, then its settings. In **Record viewport**, check the recording frame and choose **Active Animation** for the duration and GIF for a short loop. Click **Record**. **Apply** saves settings. Check the crop in the result before saving. A static model with no animation needs motion first.
+**Render Frame** composes a still. For a clip, open the **Recording frame** and its settings with no active sequence. In **Record viewport**, pick **Seconds** for a fixed duration or **Animation** to use the length of a selected animation. The example uses a five-second GIF at **480 × 270**; it doesn't add a camera or a sequence to the project. Use **Apply** to keep the settings, or **Record** to capture the viewport. Check the crop in the result before saving.
+
+![Record viewport set to five seconds at 24 fps, GIF and a custom 480 by 270 frame; Record and Apply sit in the footer.](../assets/readme/0.2.0/release-media/cinematics/record-viewport.webp)
+
+The square loop below is a separate 1.17-second recording. For a dancing character, select its animation before you open the dialog. A static model needs motion first.
 
 ![Dummy dancing in a viewport recording](../assets/readme/0.2.0/dummy/captures/dummy-dance.gif)
 
 ## More than one take
+
+For the complete *BOO!* montage, see [cutting clips in Animate](CINEMA_WORKSPACE.md#assemble-a-sequence) and the [four shot settings tabs](CINEMA_WORKSPACE.md#check-a-shot-before-recording).
 
 Use **Look Through Camera** to inspect the lens and **Match Camera to View** to adopt a new framing. Save the project before switching shots. Make a wide sequence and a close-up sequence. Give both the same frame rate. In **Shots**, use **Add shot** to put the wide shot first and the close-up second in a montage. Scrub across the cut. At 24 fps two one-second shots without overlap should take 48 frames. Hold **Alt** to bypass clip snapping for a fine adjustment. Check the cut, clip timing, fades and audio before export. In shot controls check **Shot cast**, **Shot lights and text** and **Delivery filename** so a title or a hidden light doesn't carry into the wrong take.
 
@@ -35,6 +49,15 @@ Double-click a clip or select it and press **Enter** to adjust its range without
 
 For a long shot, choose **Render or resume in folder…** from the shot menu. Keep the project, modules and render settings unchanged. The recovery route checks saved PNGs and their hashes. Use a new folder after changing the scene. Temporal rendering needs frame history and can't use this recovery path.
 
-You don’t need to install FFmpeg. Available video formats depend on the host’s encoders. Use MP4 with H.264 for an opaque clip, WebM when a compatible encoder is available, or GIF for a short loop with a limited palette. For reliable transparency, keep the PNG sequence. After recording, **Save As** writes the finished result without rendering it again. If you cancel the save dialog, retry from the preview before closing it. [Export troubleshooting](TROUBLESHOOTING.md#output)
+You don't need to install FFmpeg. Video formats depend on the encoders available on your machine.
+
+| Output | Pick it for… |
+| --- | --- |
+| **PNG image sequence** | Reliable transparency or a take you need to resume in a folder with the recovery workflow above |
+| **MP4 (H.264)** | A widely playable clip without transparency |
+| **WebM** | Video when a compatible encoder is available; test alpha before relying on it |
+| **GIF** | A short loop that still reads with a limited palette |
+
+After recording, **Save As** writes the finished result without rendering it again. If you cancel the save dialog, retry from the preview before closing it. [Export troubleshooting](TROUBLESHOOTING.md#output)
 
 Need to hand off motion instead of a rendered movie? [Export animation tracks](ANIMATION_JSON.md) to a matching rig, or [bundle a linked set](SCENE_LINKS.md#move-the-scene) if someone needs the editable models.

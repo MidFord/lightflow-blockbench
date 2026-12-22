@@ -1,10 +1,12 @@
-# What would you like to reuse?
+# <img src="../assets/readme/0.2.0/brand/icons/scene-links.png" width="26" alt=""> What would you like to reuse?
 
 [Manual](README.md) · [Link a project](SCENE_LINKS.md) · [Build the first control](DESIGNER.md)
 
 **Scene Links · Desktop**. Start with your own models. The names below are examples, not a pack of included assets. Make each source in its own `.bbmodel`, save the receiving scene, then use **Edit → Create in scene → Link a scene…**. Link twice. Name the roots for their roles in the shot. Change one, and keep the other where you can see it.
 
-You don't have to build a panel for every prop. If a sign needs new lettering once, edit the linked text. If you're making a station full of signs and another artist will change every destination, give the sign a **Text** control in **Designer**.
+You don't need a panel for every prop. If a sign needs new lettering once, edit the linked text on that copy. If you're making a station full of signs and another artist will change every destination, give the source a **Text** control in [Designer](DESIGNER.md).
+
+[People](#people) · [Signs and shopfronts](#signs-and-shopfronts) · [Moving parts](#moving-parts) · [Sets that change between shots](#sets-that-change-between-shots)
 
 ## People
 

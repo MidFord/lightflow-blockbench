@@ -7,8 +7,8 @@
     "enableShadows": false,
     "supportsScreenSpaceReflections": false,
     "screenAccess": "none",
-    "vertex": "varying vec2 vUvPaint;\nvarying vec3 vPosPaint;\nvarying vec3 vNormalPaint;\nvarying vec3 vViewPaint;\nvoid main() {\n    vUvPaint = uv;\n    vPosPaint = position;\n    vNormalPaint = normalize(normal);\n    vViewPaint = normalize(normalMatrix * normal);\n    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);\n}\n",
-    "fragment": "varying vec2 vUvPaint;\nvarying vec3 vPosPaint;\nvarying vec3 vNormalPaint;\nvarying vec3 vViewPaint;\n\nfloat tileSeed(vec2 tile) {\n    return fract(52.9829189 * fract(dot(tile, vec2(.06711056, .00583715))));\n}\nfloat pixelThreshold(vec2 pixel) {\n    vec2 p = mod(pixel, 4.0);\n    vec2 low = mod(p, 2.0);\n    vec2 top = floor(p * .5);\n    float a = mod(low.x + low.y, 2.0) * 2.0 + low.y;\n    float b = mod(top.x + top.y, 2.0) * 2.0 + top.y;\n    return (4.0 * a + b + .5) * .0625;\n}\nvec2 surfacePlane(vec3 modelPos, vec3 modelNormal) {\n    vec3 n = abs(modelNormal);\n    if (n.y > max(n.x, n.z)) return modelPos.xz;\n    if (n.x > n.z) return modelPos.zy;\n    return modelPos.xy;\n}\n// Palette and dither are anchored to each face of the painted object.\nuniform vec3 uCopper, uBlueGreen, uDark;\nuniform float uOxide, uSteps, uGrain;\nvoid main() {\n    vec3 n = normalize(vNormalPaint);\n    vec2 face = surfacePlane(vPosPaint,n);\n    vec2 px = floor(face * 1.25);\n    float detail = 1.0-smoothstep(.62,2.25,length(fwidth(face*1.25)));\n    vec2 mottled = floor(face*.23);\n    float flecks = tileSeed(mottled) * .72 + tileSeed(floor(face*.49))*.28;\n    float mineral = smoothstep(.51-uOxide*.39,.93-uOxide*.49,flecks);\n    vec3 pigment = mix(uCopper,uBlueGreen,mineral);\n    float raised = clamp(dot(n, normalize(vec3(-.55,.73,.54))) * .55 + .48,0.,.999);\n    float pastel = (pixelThreshold(px)-.5) * uGrain * detail;\n    float steps = max(2., floor(uSteps+.5));\n    float quantized = clamp(floor(raised*steps+pastel+.05)/(steps-1.),0.,1.);\n    float streak = smoothstep(.68,.96,tileSeed(vec2(floor(face.x*1.1),floor(face.y*.20))));\n    float sheen = pow(clamp(normalize(vViewPaint).z,0.,1.), 7.0) * .13;\n    vec3 outColor = mix(uDark,pigment,.33+.61*quantized) + vec3(.31,.21,.105)*(sheen+.15*streak*detail*(1.-mineral));\n    gl_FragColor = vec4(clamp(outColor,0.,1.),1.);\n}\n",
+    "vertex": "varying vec2 vUvPaint;\nvarying vec3 vNormalPaint;\nvoid main() {\n    vUvPaint = uv;\n    vNormalPaint = normalize(normal);\n    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);\n}\n",
+    "fragment": "uniform vec2 TEXTURE_SIZE;\nuniform sampler2D map;\nuniform sampler2D uCleanCopperMap;\nuniform sampler2D uOxidizedCopperMap;\nuniform vec3 uCopper, uBlueGreen, uDark;\nuniform float uOxide, uSteps, uGrain, uCopperTilePixels, uPaletteTint;\nvarying vec2 vUvPaint;\nvarying vec3 vNormalPaint;\n\n// Sinks only to integer object UV texels. No world-space or screen-space noise.\nfloat pixelHash(vec2 p) {\n    return mod(dot(p, vec2(37.0, 79.0)) + mod(p.x*p.y*13.0, 97.0), 251.0) / 251.0;\n}\nfloat patchField(vec2 texel, float width) {\n    vec2 pos = (texel + vec2(.5)) / width;\n    vec2 tile = floor(pos), f = fract(pos);\n    vec2 t = f*f*(3.0-2.0*f);\n    return mix(\n        mix(pixelHash(tile+vec2(17.,43.)), pixelHash(tile+vec2(18.,43.)), t.x),\n        mix(pixelHash(tile+vec2(17.,44.)), pixelHash(tile+vec2(18.,44.)), t.x),\n        t.y\n    );\n}\nvec3 tileOrPigment(vec4 copperTile, vec3 pigment) {\n    // An empty optional sampler binds transparent black (a neutral default tile\n    // is also treated as absent); metal colors are never sourced from the object map.\n    float peak = max(copperTile.r, max(copperTile.g,copperTile.b));\n    float low = min(copperTile.r, min(copperTile.g,copperTile.b));\n    float useTile = step(.01, peak-low)*step(.5,copperTile.a);\n    vec3 vals = vec3(.21,.72,.07);\n    vec3 tintedTile = pigment * clamp(dot(copperTile.rgb,vals)/max(dot(pigment,vals),.09),.40,1.70);\n    vec3 coloration = mix(copperTile.rgb,tintedTile,clamp(uPaletteTint,0.0,1.0));\n    return mix(pigment,coloration,useTile);\n}\nvoid main() {\n    vec2 size = max(TEXTURE_SIZE, vec2(1.0));\n    vec2 texel = clamp(floor(vUvPaint * size), vec2(0.0), size-vec2(1.0));\n    vec2 uvCenter = (texel + vec2(.5)) / size;\n    vec4 source = vec4(.73,.73,.73,1.0);\n#ifdef USE_MAP\n    source = texture2D(map, uvCenter);\n#endif\n    vec2 tileSize = vec2(clamp(floor(uCopperTilePixels+.5), 4.0, 128.0));\n    vec2 tileUV = (mod(texel, tileSize) + vec2(.5)) / tileSize;\n    vec3 clean = tileOrPigment(texture2D(uCleanCopperMap, tileUV), uCopper);\n    vec3 oxide = tileOrPigment(texture2D(uOxidizedCopperMap, tileUV), uBlueGreen);\n\n    float edge = .70*patchField(texel,6.0) + .30*patchField(texel+vec2(22.,57.),3.0);\n    edge += (pixelHash(texel+vec2(73.,11.))-.50)*min(.34, clamp(uGrain,0.0,1.0)*.43);\n    edge = clamp(.50 + (edge-.50)*1.34,.025,.975);\n    float isOxidized = step(edge, clamp(uOxide,0.0,1.0));\n    vec3 metal = mix(clean, oxide, isOxidized);\n\n    // Original paint controls value and opacity. Metal only supplies the palette.\n    float paintedValue = dot(source.rgb, vec3(.21,.72,.07));\n    float detail = smoothstep(.09,.73,paintedValue);\n    float raised = clamp(.53+.42*dot(normalize(vNormalPaint),normalize(vec3(-.55,.72,.54))),.0,.999);\n    float steps = max(2.0,floor(uSteps+.5));\n    float lightBand = min(floor(raised*steps)/(steps-1.0),1.0);\n    vec3 patinaColor = metal*(.62+.38*lightBand);\n    vec3 color = mix(uDark*.73, patinaColor, detail);\n    gl_FragColor = vec4(clamp(color,0.0,1.0),source.a);\n}\n\n",
     "uniforms": {
         "uCopper": {
             "type": "vec3",
@@ -18,7 +18,7 @@
             "translations": {
                 "en": "Copper"
             },
-            "description": "The warm undertone exposed in bands of light.",
+            "description": "The bare copper color. Used as the fallback or mixed into the texture with Palette tint.",
             "group": "Palette",
             "advanced": false,
             "value": {
@@ -35,7 +35,7 @@
             "translations": {
                 "en": "Patina color"
             },
-            "description": "Cool oxidized surface color.",
+            "description": "The oxidized copper color. Used as the fallback or mixed into the texture with Palette tint.",
             "group": "Palette",
             "advanced": false,
             "value": {
@@ -72,16 +72,16 @@
             "translations": {
                 "en": "Patina"
             },
-            "description": "Coverage of patina, locked to the model.",
+            "description": "Moves the patina threshold. Oxidation always begins and ends on whole source UV texels.",
             "group": "Finish",
             "advanced": false,
-            "value": 0.48
+            "value": 0.43
         },
         "uSteps": {
             "type": "float",
             "expose": true,
             "min": 2,
-            "max": 7,
+            "max": 9,
             "step": 1,
             "allow_higher": false,
             "allow_lower": false,
@@ -91,7 +91,7 @@
             "description": "Controls the number of painted light bands.",
             "group": "Finish",
             "advanced": false,
-            "value": 4
+            "value": 6
         },
         "uGrain": {
             "type": "float",
@@ -102,12 +102,12 @@
             "allow_higher": false,
             "allow_lower": false,
             "translations": {
-                "en": "Dither"
+                "en": "Edge breakup"
             },
-            "description": "Breaks the tone boundary on a fixed pixel grid.",
+            "description": "Varies the edge texel by texel without smoothing or moving it between pixels.",
             "group": "Finish",
             "advanced": false,
-            "value": 0.37
+            "value": 0.28
         },
         "AFFECTED_BY_LIGHT": {
             "type": "bool",
@@ -149,6 +149,70 @@
             "repeat": false,
             "advanced": false,
             "value": null
+        },
+        "TEXTURE_SIZE": {
+            "type": "vec2",
+            "expose": false,
+            "value": {
+                "x": 16,
+                "y": 16
+            }
+        },
+        "uCleanCopperMap": {
+            "type": "sampler2D",
+            "expose": true,
+            "advanced": false,
+            "translations": {
+                "en": "Clean copper"
+            },
+            "description": "Optional matching copper tile. Leave empty to use the Copper color.",
+            "value": null,
+            "group": "Finish",
+            "repeat": false
+        },
+        "uOxidizedCopperMap": {
+            "type": "sampler2D",
+            "expose": true,
+            "advanced": false,
+            "translations": {
+                "en": "Oxidized copper"
+            },
+            "description": "Optional matching oxidized copper tile. Leave empty to use Patina color.",
+            "value": null,
+            "group": "Finish",
+            "repeat": false
+        },
+        "uCopperTilePixels": {
+            "type": "float",
+            "expose": true,
+            "advanced": false,
+            "translations": {
+                "en": "Copper tile pixels"
+            },
+            "description": "The width and height in texels of both optional square copper tiles.",
+            "value": 16,
+            "group": "Finish",
+            "min": 4,
+            "max": 128,
+            "step": 1,
+            "allow_higher": false,
+            "allow_lower": false
+        },
+        "uPaletteTint": {
+            "type": "float",
+            "expose": true,
+            "advanced": false,
+            "translations": {
+                "en": "Palette tint"
+            },
+            "description": "Blend the Copper and Patina colors into the assigned tiles. Zero keeps the pack colors.",
+            "value": 0,
+            "group": "Finish",
+            "min": 0,
+            "max": 1,
+            "step": 0.025,
+            "allow_higher": false,
+            "allow_lower": false
         }
     }
 }

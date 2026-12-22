@@ -1,37 +1,79 @@
-# Lightflow manual
+# Lightflow artist manual
 
-[Install](INSTALLATION.md) · [What changed in 0.2.0](releases/WHATS_NEW_0.2.0.md) · [Find a control](MODULES.md) · [Fix a problem](TROUBLESHOOTING.md) · [Gallery](GALLERY.md)
+*Pick a chapter. Make something.*
 
-**New to Lightflow?** [Make a PNG](FIRST_RENDER.md) with one light and two cubes. You can follow that exercise with the original five essentials. The rest of this manual uses the English interface in **0.2.0 Reframed**. [Check your build](INSTALLATION.md#get-reframed) before looking for a missing tool.
+[Home](../README.md) · [Install](INSTALLATION.md) · [What's new in Reframed](releases/WHATS_NEW_0.2.0.md) · [Gallery](GALLERY.md)
 
-Try an existing model with [three Material Studio finishes](MATERIAL_STUDIO.md#three-material-studies-to-try), or put [Indigo Inlay on one cart panel](GRAPH.md#put-an-inlay-on-one-cart-panel). The editable examples are included.
+**New here?** [Make a PNG](FIRST_RENDER.md) with one light and two cubes. You only need the five essentials. This manual uses the English interface in **0.2.0 Reframed**. If a tool is missing, [check which build you're on](INSTALLATION.md#get-reframed).
 
-Looking for screenshots, artwork, GIFs or editable examples? Open the [presentation files](PRESENTATION.md#presentation-files).
+[Start](#start) · [Light and look](#light-and-look) · [Characters](#characters) · [Worlds](#worlds) · [Motion](#motion) · [Help](#help)
 
-## What are you making?
+## Start
 
-| I want to… | Start here | Then try |
-| --- | --- | --- |
-| Light a model I finished in Blockbench | [Place the first light](FIRST_RENDER.md#add-the-first-light) | [Soften its shadow](WORKFLOWS.md#lights-and-shadows), [light an edge](WORKFLOWS.md#a-light-just-for-the-edge) |
-| Change the finish of just one face | [Use the Material panel](MATERIALS.md) | [Paint emission](WORKFLOWS.md#texture-modes-and-flipbooks), [make a transparent sticker](MATERIALS.md#keep-the-shadow-lose-the-floor) |
-| Put two characters in one shot | [Link a model twice](SCENE_LINKS.md) | [Give each copy its own pose](SCENE_LINKS.md#pose-a-player), [key one shield](SCENE_LINKS.md#animate-one-copy) |
-| Make a model other artists can direct | [Build a gate with one slider](DESIGNER.md) | [Make a wardrobe](DESIGNER.md#give-a-helmet-a-wardrobe), [browse more setups](LINK_RECIPES.md) |
-| Prepare a skin | [Check the sleeves](SKINS.md) | [Save poses with the rig](SKINS.md#keep-a-pose-with-the-player) |
-| Build the ground under my characters | [Make a small island](TERRAIN.md) | [Paint a path](TERRAIN.md#paint-with-world-brush), [grow an oak](TERRAIN.md#grow-an-oak) |
-| Separate a subject from the background | [Set the time and fog](WORKFLOWS.md#sky-and-fog) | [Add dust in a beam of light](WORKFLOWS.md#rays-and-particles) |
-| Make a thumbnail | [Frame a square shot](WORKFLOWS.md#frame-and-export) | [Add a title](WORKFLOWS.md#scene-text), [save a clean version](WORKFLOWS.md#frame-and-export) |
-| Make a clip | [Record the viewport](MOTION.md#just-record-the-viewport) | [Move a camera](MOTION.md), [cut two takes together](MOTION.md#more-than-one-take) |
-| Build my own material | [Tint a texture with nodes](GRAPH.md) | [Make a copy in Material Studio](MATERIAL_STUDIO.md) |
-| Hand off a project | [Pack the linked files](SCENE_LINKS.md#move-the-scene) | [Check it on the other machine](COMPATIBILITY.md) |
+| Open | When you want to… |
+| --- | --- |
+| [Install Lightflow](INSTALLATION.md) | install, upgrade or roll back |
+| [Your first render](FIRST_RENDER.md) | get one light, two cubes and a finished PNG |
+| [What's new in Reframed](releases/WHATS_NEW_0.2.0.md) | find what changed since the first preview |
+
+<a name="light-and-look"></a>
+
+## <img src="../assets/readme/0.2.0/brand/icons/main.png" width="22" alt=""> Light and look
+
+| Open | When you want to… |
+| --- | --- |
+| [Lights, sky and export](WORKFLOWS.md) | shape a shadow, set the sky, add a title or frame a shot |
+| [Material panel](MATERIALS.md) | change one face or object without changing the rest |
+| [Material Studio](MATERIAL_STUDIO.md) | make a finish you can use again |
+| [Visual Shader Graph · Beta](GRAPH.md) | build a material with nodes |
+| [Vanilla sky textures](VANILLA_RESOURCES.md) | bring in Minecraft's sun, moon and clouds |
+
+<a name="characters"></a>
+
+## <img src="../assets/readme/0.2.0/brand/icons/scene-links.png" width="22" alt=""> Characters
+
+| Open | When you want to… |
+| --- | --- |
+| [Scene Links · Desktop](SCENE_LINKS.md) | stage two performances from one source model |
+| [Designer · Desktop](DESIGNER.md) | give a model controls like a wardrobe switch or a lantern slider |
+| [Link recipes](LINK_RECIPES.md) | try a gate, a windmill, a sign or a crowd |
+| [Skin Workshop](SKINS.md) | prepare a skin and check arm widths and poses |
+
+<a name="worlds"></a>
+
+## <img src="../assets/readme/0.2.0/brand/icons/terrain.png" width="22" alt=""> Worlds
+
+[Terrain Render · Beta](TERRAIN.md): build or import a set, paint paths and place editable trees.
+
+<a name="motion"></a>
+
+## <img src="../assets/readme/0.2.0/brand/icons/cinematic.png" width="22" alt=""> Motion
+
+| Open | When you want to… |
+| --- | --- |
+| [Camera and recording · Experimental](MOTION.md) | move a camera or record a quick loop |
+| [Cinema Workspace · Experimental](CINEMA_WORKSPACE.md) | cut several shots into a sequence |
+| [Animation JSON](ANIMATION_JSON.md) | share motion tracks rather than rendered video |
+
+## Help
+
+| Open | When you want to… |
+| --- | --- |
+| [Where is that button?](MODULES.md) | find the control and check which module it needs |
+| [Something looks wrong](TROUBLESHOOTING.md) | fix a missing shadow, a slow frame or an export |
+| [Small fixes](TIPS.md) | polish the shot that is almost there |
+| [Will my scene travel?](COMPATIBILITY.md) | send an editable scene without losing its pieces |
 
 ## Why are there two buttons called Material?
 
-**Render → Material** changes what a selected object wears. **More modes → Material** opens Material Studio, where you make the finish itself. Likewise, **Designer** creates controls in a source model. The **Scene Links** panel in the receiving scene lets you use them. To find **More modes**, look for the small button next to **Render** on the mode bar. When a mode is active, its name replaces the small icon button. Its arrow still opens the list.
+- **Render → Material** assigns the finish. **More modes → Material** opens Material Studio, where you make it. Look beside **Render** for the **More modes** arrow.
+- **CineFlow** is a look. **Cinematic** is the optional tool for cameras, shots and recording.
+- **Designer** puts controls on the source model. **Scene Links** lets you use those controls on individual copies in a shot.
 
-### Keep these distinctions handy
+A **.bbmodel** is the editable project. A **PNG** is one finished frame. Game exports don't carry Lightflow's renderer with them.
 
-- **Edit** changes the model. **Render** gives you the lighting, material and output panels. **World Render Mode** picks the scene's default look. These are separate choices.
-- **CineFlow** is a look. **Cinematic** is the optional tool for moving cameras, shots and recording.
-- A **.bbmodel** is the editable project. A **PNG** is one finished frame. Exporting a model to a game doesn't carry Lightflow's renderer with it.
+## Renders and editable examples
 
-[Shortcuts and small fixes](TIPS.md) · [Vanilla resources](VANILLA_RESOURCES.md) · [Animation exchange](ANIMATION_JSON.md) · [Changelog](../CHANGELOG.md) · [Lightflow home](../README.md)
+[Browse the gallery](GALLERY.md) or [grab the presentation files](PRESENTATION.md#presentation-files). To put a finish on your own model, try [three Material Studio studies](MATERIAL_STUDIO.md#three-material-studies-to-try) or [fade Indigo Ghost off a page](GRAPH.md#fade-ink-off-a-page).
+
+[Changelog](../CHANGELOG.md) · [Module versions](MODULE_CATALOG.md)

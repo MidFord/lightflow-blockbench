@@ -2,9 +2,19 @@
 
 [Manual](README.md) · [Start with two cubes](FIRST_RENDER.md)
 
+| What you see | Start with |
+| --- | --- |
+| Hub won't install, or a tool is missing | [Hub](#hub) |
+| No shadow, a flat face or odd edges | [Light](#light) |
+| Slow orbit, a long first frame or stuttering | [Speed](#speed) · [Read a frame](#read-a-frame) |
+| Wrong surface, sky or texture | [Materials and sky](#materials-and-sky) |
+| Missing links or controls | [Scene Links and Designer](#scene-links-and-designer) |
+| Failed render or export | [Output](#output) |
+| None of the above | [Still stuck?](#still-stuck) |
+
 ## Hub
 
-**404, GitHub limit, timeout or an empty catalog?** Check the version in [Releases](https://github.com/MidFord/lightflow-blockbench/releases). The original v0.1.0 tag lacks a manifest. Select the Hub 1.0.1 release for those five modules. A rate limit can leave a cached or older catalog visible. Stop retrying until the limit clears. Check the source and version again before installing.
+**404, GitHub limit, timeout or an empty catalog?** Check the version in [Releases](https://github.com/MidFord/lightflow-blockbench/releases). The original v0.1.0 tag lacks a manifest. Select the Hub 1.0.1 release for those five modules. A pinned version may show its cached catalog. Automatic Stable waits for a fresh list. Stop retrying until the limit clears. Check the source and version again before installing.
 
 If Reframed is listed, use its [extracted ZIP on Desktop](INSTALLATION.md#get-reframed). For the original preview you can also download the [v0.1.0 source ZIP](https://github.com/MidFord/lightflow-blockbench/tree/v0.1.0) from **Code → Download ZIP**, extract it and [load the five scripts manually](INSTALLATION.md#manual-fallback). On macOS, make sure Blockbench can read the chosen folder. A GitHub 404 won't be fixed by granting wider disk access.
 
@@ -23,8 +33,16 @@ If Reframed is listed, use its [extracted ZIP on Desktop](INSTALLATION.md#get-re
 ## Speed
 
 - **First picture takes forever.** A new look may need shader compilation, textures and shadow maps. Save first. Compare a single opaque cube against your set in Classic. Large Rendercraft scenes with linked Terrain can take minutes or stall. Avoid repeatedly switching looks while the first one is preparing.
-- **First picture is fine, orbiting stutters.** Open **Tools → Diagnostics → Render Performance**. For linked scenes or terrain, try **Tools → Diagnostics → Scene Cost**. Isolate one link. Reduce preview shadows, reflections, AO and volume quality one at a time. Keep separate Studio settings for the final shot. A faster empty viewport says little about your actual scene.
+- **First picture is fine, orbiting stutters.** [Inspect a frame](#read-a-frame) from the shot that stutters. For linked scenes or terrain, **Tools → Diagnostics → Scene Cost** can help you choose which link to isolate.
 - **Everything is dark even after removing plugins.** Check Blockbench **Settings → Preview → Brightness**. Restore your usual value before changing all your lights.
+
+### Read a frame
+
+1. Preview the shot in Lightflow, then open **Tools → Diagnostics → Render Performance**. In **Overview**, click **Refresh**. **Frame CPU submission** is the time spent sending drawing work to the GPU; **Frame GPU** is the time the GPU spent doing that work. Neither number alone tells you the viewport FPS.
+2. Use **Frame** to see which pass took time, or **Scene** to inspect the geometry and materials in the shot. If GPU timing is pending, preview another frame and refresh. If it's unavailable, that doesn't mean the GPU took zero time.
+3. Test one change at the same camera angle. In this lantern shot, the snapshot points to screen-space effects, not the mesh: try lowering preview ambient occlusion before removing detail from the model. Refresh and compare.
+
+![The lantern's Render Performance overview shows CPU and GPU times, draw calls and the Measurement evidence folder under the suggested bottleneck.](../assets/readme/0.2.0/release-media/performance/render-performance-overview.webp)
 
 ## Materials and sky
 
@@ -52,6 +70,10 @@ If Reframed is listed, use its [extracted ZIP on Desktop](INSTALLATION.md#get-re
 | A copy stayed on the old model | Check the instance name and pin before applying the revision. **Find** reconnects a path. **Update** accepts changes. |
 
 ## Output
+
+![Studio Render's Output tab shows Resolution, Quality, Background, After Render and Check output over the Lantern project.](../assets/readme/0.2.0/release-media/demos/studio-output-lantern.webp)
+
+*Check output is a preflight, not a render. If a large shot fails, lower Resolution and Quality here before trying again.*
 
 **White frame, crash or oversized image** — Save a copy. Try HD, one sample, Auto tiles and solid background. Disable Bloom and volumes. If that works, raise one setting at a time. Tiling reduces individual render targets but the final image still needs memory. Check Studio's GPU information. On Windows, check **Settings → System → Display → Graphics** for the GPU assigned to Blockbench.
 

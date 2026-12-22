@@ -1,5 +1,6 @@
 (function () {
     'use strict';
+    if (globalThis.LightflowLifecycle?.reuseStartupFile?.('lightflow_cinematic')) return;
 
     /* LIGHTFLOW_GIFENC_VENDOR_START
 The MIT License (MIT)
@@ -930,6 +931,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         return cinematicMediaCodec;
     }
 
+    const PLUGIN_VERSION = '3.4.0';
     const PLUGIN_ID = 'lightflow_cinematic';
     const CINEMATIC_RUNTIME = Symbol.for('lightflow.cinematic.runtime');
     const PROJECT_PROPERTY = 'lightflow_cinematic_project_json';
@@ -1116,10 +1118,6 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
     let managerDraftProject = null;
     let managerInitialSequenceId = '';
     let physicalCameraTab = 'lens';
-    let montageWorkflowTab = 'shots';
-    const montageClipDrafts=new Map();
-    let montageCommonDraft=null;
-    let montageDraftProject=null;
     let cameraLensTool;
     let cameraTransformModule;
     let cameraNativeTools=[];
@@ -1143,6 +1141,8 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
     const publishedWindowBindings = new Map();
     const emptyProjectDocuments = new WeakMap();
     const projectDocumentCache = new WeakMap();
+    const cameraSampleInputs = new WeakMap();
+    const shotBoardSelection = new WeakMap();
 
     function clamp(value, min, max) {
         return Math.min(max, Math.max(min, value));
@@ -1244,14 +1244,9 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         if (!hasLightflowFormType('bar_display')) {
             return { type: 'info', text: '**' + translate(label, fallback) + '**' };
         }
-        return {
-            type: 'bar_display',
-            variant: 'subsection',
-            value: translate(label, fallback),
-            icon,
-            paragraph: false,
-            expand: true,
-            color: 'var(--color-text)'
+        const heading = {value: translate(label, fallback), icon, expand: true};
+        return window.LightManagerUI?.formDesign?.subsection?.(heading) ?? {
+            ...heading, type: 'bar_display', variant: 'subsection', color: 'var(--color-text)', font_weight: 600
         };
     }
 
@@ -1396,10 +1391,10 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
     }
 
     function formatDurationSeconds(value) {
-        const seconds = Math.max(0, finite(value, 0));
-        const wholeMinutes = Math.floor(seconds / 60);
-        const wholeSeconds = Math.floor(seconds % 60);
-        const milliseconds = Math.round((seconds - Math.floor(seconds)) * 1000);
+        const total = Math.round(Math.max(0, finite(value, 0)) * 1000);
+        const wholeMinutes = Math.floor(total / 60000);
+        const wholeSeconds = Math.floor(total / 1000) % 60;
+        const milliseconds = total % 1000;
         return String(wholeMinutes).padStart(2, '0') + ':' +
             String(wholeSeconds).padStart(2, '0') + '.' +
             String(milliseconds).padStart(3, '0');
@@ -1593,6 +1588,201 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         return ['projection','reference_aspect','sensor_width_mm','sensor_height_mm','focal_length_mm','focus_distance','aperture_f_stop','ortho_world_height','lens_shift_x','lens_shift_y','anamorphic_squeeze','blade_count','near_clip','far_clip'];
     }
 
+    // Outgoing timing curves are per channel. Missing data deliberately keeps the old interpolation.
+    function cinemaMotionCurve(value) {
+        if (!Array.isArray(value) || value.length !== 4 || !value.every(Number.isFinite)) return null;
+        return value.map((v,i)=>i%2===0?clamp(v,.0001,.9999):clamp(v,0,1));
+    }
+    function cinemaMotionCurves(value) {
+        const result = {};
+        for (const channel of CAMERA_KEY_CHANNELS) {
+            const curve = cinemaMotionCurve(value?.[channel]);
+            if(curve) result[channel] = curve;
+        }
+        return Object.keys(result).length ? result : undefined;
+    }
+    function cinemaBezierY(handle, time, derivative=false) {
+        const [x1,y1,x2,y2]=handle, x=clamp(time,0,1);
+        const coord=(a,b,u)=>3*(1-u)*(1-u)*u*a+3*(1-u)*u*u*b+u*u*u;
+        const rate=(a,b,u)=>3*((1-u)*(1-u)*a+2*(1-u)*u*(b-a)+u*u*(1-b));
+        // Time is the x coordinate, not the spline parameter. Monotonic x makes inversion unique.
+        let lo=0,hi=1,u=x;
+        if(x>0&&x<1) for(let i=0;i<24;i++){
+            const error=coord(x1,x2,u)-x;
+            if(Math.abs(error)<1e-9)break;
+            if(error>0)hi=u;else lo=u;
+            const next=u-error/Math.max(1e-9,rate(x1,x2,u));
+            u=next>lo&&next<hi?next:(lo+hi)*.5;
+        }
+        return derivative?rate(y1,y2,u)/Math.max(1e-9,rate(x1,x2,u)):coord(y1,y2,u);
+    }
+    function cinemaPresetHandles(interpolation) {
+        if(interpolation==='step')return null;
+        return [1/3,interpolation==='linear'?1/3:interpolation==='ease_out'?2/3:0,
+            2/3,interpolation==='linear'?2/3:interpolation==='ease_in'?1/3:1];
+    }
+    function cinemaMotionKeys(camera,channel){return camera?.keyframes?.filter(key=>cameraKeyChannels(key).includes(channel))||[];}
+    function cinemaRawMotionSpan(left,right,channel){
+        const a=left.state,b=right.state;
+        if(channel==='position'||channel==='aim'){
+            const k=channel==='position'?'position':'target';
+            return Math.hypot(...a[k].map((v,i)=>v-b[k][i]));
+        }
+        if(channel==='rotation'){
+            const dot=a.quaternion.reduce((s,v,i)=>s+v*b.quaternion[i],0);
+            return 2*Math.acos(clamp(Math.abs(dot),0,1));
+        }
+        const field=channel==='exposure'?'exposure_compensation_ev':'focal_length_mm';
+        return Math.abs(a[field]-b[field]);
+    }
+    function cinemaMatchIncomingSpeed(previous,left,right,channel,handles){
+        if(!previous||!left||!right)return null;
+        const previousSpan=cinemaRawMotionSpan(previous,left,channel),span=cinemaRawMotionSpan(left,right,channel);
+        if(!Number.isFinite(span)||span<1e-9||previous.interpolation==='step'&&!previous.motion_curves?.[channel])return null;
+        const incoming=previous.motion_curves?.[channel]||cinemaPresetHandles(previous.interpolation);
+        if(!incoming)return null;
+        const slope=cinemaBezierY(incoming,1,true)*previousSpan/Math.max(1,left.frame-previous.frame)
+            *Math.max(1,right.frame-left.frame)/span;
+        if(!Number.isFinite(slope)||slope>10000)return null;
+        const h=handles.slice();h[0]=clamp(Math.min(h[0],1/Math.max(.0001,slope)),.0001,.9999);h[1]=clamp(h[0]*slope,0,1);
+        return h;
+    }
+    // Optional spatial tangent at one position key. Match the WORLD velocity from both sides,
+    // even for different frame spacing or timing curves; never round a jump or change key values.
+    function cinemaPositionTangent(keys,index,side){
+        const a=keys[index-1],b=keys[index],c=keys[index+1];
+        if(!a||!b?.spatial_continuity||!c)return null;
+        const inH=a.motion_curves?.position||cinemaPresetHandles(a.interpolation);
+        const outH=b.motion_curves?.position||cinemaPresetHandles(b.interpolation);
+        if(!inH||!outH)return null; // Hold/cut: do not interpolate across the jump.
+        const d0=b.state.position.map((v,i)=>v-a.state.position[i]), d1=c.state.position.map((v,i)=>v-b.state.position[i]);
+        const l0=Math.hypot(...d0),l1=Math.hypot(...d1);
+        if(l0<1e-9||l1<1e-9)return [0,0,0];
+        const f0=Math.max(1,b.frame-a.frame),f1=Math.max(1,c.frame-b.frame);
+        const k0=cinemaBezierY(inH,1,true),k1=cinemaBezierY(outH,0,true);
+        const speed=Math.min(l0*k0/f0,l1*k1/f1);
+        const length=side<0?(k0>1e-8?speed*f0/k0:l0):(k1>1e-8?speed*f1/k1:l1);
+        // Mean unit directions bring a reversal to rest; neither tangent extends past its chord.
+        return d0.map((v,i)=>.5*(v/l0+d1[i]/l1)*length);
+    }
+    function cinemaRoundedPosition(keys,index,u){
+        const a=keys[index].state.position,b=keys[index+1].state.position;
+        const delta=b.map((v,i)=>v-a[i]);
+        const m0=cinemaPositionTangent(keys,index,1)||delta,m1=cinemaPositionTangent(keys,index+1,-1)||delta;
+        const u2=u*u,u3=u2*u;
+        return a.map((v,i)=>(2*u3-3*u2+1)*v+(u3-2*u2+u)*m0[i]+(-2*u3+3*u2)*b[i]+(u3-u2)*m1[i]);
+    }
+    function setCinemaPositionContinuity(cameraId,keyId,enabled,options={}){
+        const keyset=cinemaMotionKeys(readDocumentView().cameras.find(c=>c.id===cameraId),'position'),i=keyset.findIndex(k=>k.id===keyId);
+        if(i<1||i>=keyset.length-1)return null;
+        if(enabled&&(!keyset[i-1].motion_curves?.position&&keyset[i-1].interpolation==='step'||!keyset[i].motion_curves?.position&&keyset[i].interpolation==='step'))return null;
+        if(!!keyset[i].spatial_continuity===!!enabled)return deepClone(keyset[i]);
+        return runCinematicUndo('Round camera position key',()=>mutateDocument(doc=>{
+            const cam=doc.cameras.find(c=>c.id===cameraId),key=cam?.keyframes.find(k=>k.id===keyId);if(!key)return null;
+            if(enabled)key.spatial_continuity=true;else delete key.spatial_continuity;
+            cam.updated_at=Date.now();return deepClone(key);
+        },{syncElements:false}),options);
+    }
+    function setCinemaMotionCurve(cameraId,keyId,channel,handles,options={}){
+        const normalized=cinemaMotionCurve(handles);
+        if(!CAMERA_KEY_CHANNELS.includes(channel)||(handles!=null&&!normalized))return null;
+        const selected=readDocumentView().cameras.find(c=>c.id===cameraId);
+        const keys=cinemaMotionKeys(selected,channel), n=keys.findIndex(k=>k.id===keyId);
+        if(n<0||n+1>=keys.length)return null;
+        const old=keys[n].motion_curves?.[channel]||null;
+        if(JSON.stringify(old)===JSON.stringify(normalized))return deepClone(keys[n]);
+        return runCinematicUndo('Edit camera motion curve',()=>mutateDocument(doc=>{
+            const cam=doc.cameras.find(c=>c.id===cameraId),key=cam?.keyframes.find(k=>k.id===keyId);
+            if(!key)return null;
+            const curves={...key.motion_curves};
+            if(normalized)curves[channel]=normalized;else delete curves[channel];
+            if(Object.keys(curves).length)key.motion_curves=curves;else delete key.motion_curves;
+            cam.updated_at=Date.now();
+            return deepClone(key);
+        },{syncElements:false}),options);
+    }
+
+    // Workspace overlay owns visibility independently from Animate; no Outliner selection or camera switching.
+    let cinemaMotionPathMount=null,cinemaMotionPathWanted=false;
+    function mountCinemaMotionCurve(container,{camera,sequence,keyId,channel='position',frame=0,onChange}={}){
+        const doc=container.ownerDocument, cameraId=camera?.id||camera, sequenceId=sequence?.id||sequence;
+        const cam=readDocumentView().cameras.find(c=>c.id===cameraId);
+        const root=doc.createElement('section');
+        root.className='lf-cinema-motion-editor';container.append(root);
+        const lang=String(window.Language?.code||(typeof settings!=='undefined'&&settings?.language?.value)||doc.documentElement?.lang||'en').toLowerCase();
+        const tr=(en,es)=>lang.startsWith('es')?es:en;
+        const element=(tag,text,cls)=>{const e=doc.createElement(tag);if(text)e.textContent=text;if(cls)e.className=cls;return e;};
+        const tools=element('div','','lf-cinema-curve-toolbar');root.append(tools);
+        tools.style.cssText='display:flex;align-items:center;gap:4px;flex-wrap:wrap';
+        const button=(en,es)=>{const b=element('button',tr(en,es),'tool');b.type='button';b.style.cssText='width:auto;padding:0 6px';tools.append(b);return b;};
+        const path=button('3D path','Trayectoria 3D'),owner={cameraId,sequenceId};
+        const updatePath=()=>{path.setAttribute('aria-pressed',String(cinemaMotionPathWanted));path.classList.toggle('enabled',cinemaMotionPathWanted);};
+        cinemaMotionPathMount=owner;updatePath();
+        const syncPath=()=>{if(typeof Canvas!=='undefined'&&typeof Timeline!=='undefined')syncCinematicCameraPath();};
+        path.onclick=()=>{cinemaMotionPathWanted=!cinemaMotionPathWanted;updatePath();syncPath();};
+        let graphResize;const dispose=()=>{graphResize?.disconnect();if(cinemaMotionPathMount===owner){cinemaMotionPathMount=null;syncPath();}root.remove();};
+        if(!CAMERA_KEY_CHANNELS.includes(channel))channel='position';
+        const keys=cinemaMotionKeys(cam,channel);
+        let i=keys.findIndex(k=>k.id===keyId);
+        if(i<0){i=0;while(i+1<keys.length&&keys[i+1].frame<=frame)i++;}
+        if(keys.length>=2&&i===keys.length-1)i--; // The last key has an incoming segment only.
+        const left=keys[i],right=keys[i+1];
+        if(channel==='position'){
+            const idx=keyId?keys.findIndex(k=>k.id===keyId):i, picked=keys[idx];
+            const round=button('Round key','Redondear clave');round.disabled=idx<=0||idx>=keys.length-1||(!picked?.spatial_continuity&&(
+                keys[idx-1]?.interpolation==='step'&&!keys[idx-1]?.motion_curves?.position||picked?.interpolation==='step'&&!picked?.motion_curves?.position));
+            let active=!!picked?.spatial_continuity;round.setAttribute('aria-pressed',String(active));
+            round.title=tr('Keep the same velocity and direction through this position key.','Mantén la misma velocidad y dirección al pasar por esta clave de posición.');
+            round.onclick=()=>{const updated=picked&&setCinemaPositionContinuity(cameraId,picked.id,!active);if(updated){active=!!updated.spatial_continuity;round.setAttribute('aria-pressed',String(active));onChange?.(updated);}};
+        }
+        if(!left||!right){root.append(element('small',tr('Add two keys on this track to shape its motion.','Añade dos claves en esta pista para ajustar su movimiento.')));return dispose;}
+        const graphHost=element('div'),info=element('small'),access=element('div');
+        info.style.cssText='display:block;color:var(--color-subtle_text);font-variant-numeric:tabular-nums';
+        root.append(graphHost,info,access);
+        const graph=window.LightManagerUI?.mountResponseCurve?.(graphHost,{label:tr('Camera timing curve','Curva de movimiento de cámara')});
+        if(!graph){info.textContent=tr('Enable Light Manager for the curve editor.','Activa Light Manager para editar la curva.');return dispose;}
+        const svg=graph.node.querySelector('svg'),ns=svg.namespaceURI;
+        svg.style.touchAction='none';svg.style.height='78px';svg.setAttribute('role','group');
+        const guide=doc.createElementNS(ns,'path');guide.style.cssText='fill:none;stroke:var(--color-subtle_text);stroke-dasharray:3 2;pointer-events:none';
+        svg.append(guide);
+        let saved=left.motion_curves?.[channel]||null;
+        let handles=(saved||cinemaPresetHandles(left.interpolation)||[1/3,0,2/3,1]).slice(),speed=false,drag=null;
+        let step=left.interpolation==='step'&&!saved;
+        const speedButton=button('Speed','Velocidad'),match=button('Match speed','Igualar velocidad'),reset=button('Reset','Restablecer');
+        match.title=tr('Match the previous segment’s ending speed (not heading).','Iguala la rapidez final del segmento anterior, no su dirección.');
+        const dots=[];
+        const sizeDots=()=>{const box=svg.getBoundingClientRect?.();const sx=box?.width&&box.height?Math.min(2,Math.max(.15,(box.height/64)/(box.width/240))):1;for(const d of dots){const x=Number(d.getAttribute?.('cx')||0);d.setAttribute('transform','translate('+x+' 0) scale('+sx+' 1) translate('+(-x)+' 0)');}};
+        const paint=()=>{
+            const y=t=>step?(t===1?1:0):cinemaBezierY(handles,t);
+            const rate=t=>step?0:cinemaBezierY(handles,t,true);
+            const max=speed?Math.max(1,...Array.from({length:65},(_,j)=>rate(j/64))):1;
+            graph.draw(Array.from({length:65},(_,j)=>[j/64,speed?rate(j/64)/max:y(j/64)]));
+            const x1=2+236*handles[0],y1=62-60*handles[1],x2=2+236*handles[2],y2=62-60*handles[3];
+            guide.setAttribute('d',speed?'':'M2 62L'+x1+' '+y1+' M238 2L'+x2+' '+y2);
+            dots.forEach((d,n)=>{const x=handles[2*n],y=handles[2*n+1];d.setAttribute('cx',2+236*x);d.setAttribute('cy',62-60*y);d.style.display=speed?'none':'';d.setAttribute('aria-label',tr(n?'Incoming handle':'Outgoing handle',n?'Tangente de entrada':'Tangente de salida')+', X '+x.toFixed(2)+', Y '+y.toFixed(2));});
+            sizeDots();speedButton.setAttribute('aria-pressed',String(speed));reset.disabled=!saved;
+            match.disabled=!cinemaMatchIncomingSpeed(keys[i-1],left,right,channel,handles);
+            info.textContent=left.frame+' → '+right.frame+' · '+(speed?tr('Speed scale','Escala de velocidad')+' 0–'+max.toFixed(2)+'×':step?tr('Hold until cut','Mantener hasta el corte'):tr('Out','Salida')+' '+rate(0).toFixed(2)+'× · '+tr('In','Entrada')+' '+rate(1).toFixed(2)+'×');
+        };
+        const commit=h=>{const updated=setCinemaMotionCurve(cameraId,left.id,channel,h);if(!updated)return;saved=h?h.slice():null;step=!saved&&left.interpolation==='step';handles=(saved||cinemaPresetHandles(left.interpolation)||[1/3,0,2/3,1]).slice();paint();onChange?.(updated);};
+        const move=(n,x,y)=>{handles[n*2]=clamp(x,.0001,.9999);handles[n*2+1]=clamp(y,0,1);step=false;paint();};
+        for(let n=0;n<2;n++){
+            const d=doc.createElementNS(ns,'circle');d.setAttribute('r','4.5');d.setAttribute('tabindex','0');d.setAttribute('role','button');
+            d.style.cssText='fill:var(--color-accent);stroke:var(--color-back);stroke-width:1.5;cursor:grab;pointer-events:all';svg.append(d);dots.push(d);
+            const revert=()=>{if(!drag)return;handles=drag.h;step=drag.step;drag=null;paint();};
+            d.onpointerdown=e=>{if(e.button!==0)return;e.stopPropagation();e.preventDefault();d.focus();drag={id:e.pointerId,h:handles.slice(),step};d.setPointerCapture(e.pointerId);};
+            d.onpointermove=e=>{if(drag?.id!==e.pointerId)return;const r=svg.getBoundingClientRect();if(r.width&&r.height)move(n,((e.clientX-r.left)/r.width*240-2)/236,(62-(e.clientY-r.top)/r.height*64)/60);};
+            d.onpointerup=e=>{if(drag?.id!==e.pointerId)return;const before=drag;drag=null;if(d.hasPointerCapture(e.pointerId))d.releasePointerCapture(e.pointerId);if(handles.some((v,j)=>v!==before.h[j]))commit(handles);};
+            d.onlostpointercapture=revert;d.onpointercancel=revert;
+            d.onkeydown=e=>{if(e.key==='Escape'&&drag){revert();e.preventDefault();e.stopPropagation();return;}const delta=e.shiftKey?.005:.025;
+                const dx=e.key==='ArrowLeft'?-delta:e.key==='ArrowRight'?delta:0,dy=e.key==='ArrowDown'?-delta:e.key==='ArrowUp'?delta:0;
+                if(!dx&&!dy)return;e.stopPropagation();e.preventDefault();move(n,handles[n*2]+dx,handles[n*2+1]+dy);commit(handles);};
+        }
+        speedButton.onclick=()=>{speed=!speed;paint();};reset.onclick=()=>commit(null);
+        match.onclick=()=>{const h=cinemaMatchIncomingSpeed(keys[i-1],left,right,channel,handles);if(h)commit(h);};paint();if(typeof ResizeObserver==='function'){graphResize=new ResizeObserver(sizeDots);graphResize.observe(svg);}
+        return dispose;
+    }
+
     function normalizeCameraKeyframe(value, fallbackState) {
         if (!value || typeof value !== 'object') return null;
         const interpolation = ['step', 'linear', 'smooth', 'ease_in', 'ease_out'].includes(value.interpolation)
@@ -1602,6 +1792,8 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             id: String(value.id || createId('cinematic_keyframe')),
             frame: Math.round(finite(value.frame, 0)),
             interpolation,
+            ...(value.spatial_continuity === true && (!Array.isArray(value.channels)||value.channels.includes('position'))?{spatial_continuity:true}:{}),
+            ...(cinemaMotionCurves(value.motion_curves)?{motion_curves:cinemaMotionCurves(value.motion_curves)}:{}),
             ...(Array.isArray(value.channels)?{channels:CAMERA_KEY_CHANNELS.filter(channel=>value.channels.includes(channel))}:{}),
             state: normalizePhysicalCameraState(value.state || value, fallbackState)
         };
@@ -1658,6 +1850,8 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             ...(value.type === 'linked_animation' ? {source_instance_id: String(value.source_instance_id || '')} : {}),
             name: cleanName(value.name, '', 120),
             track: clamp(Math.round(finite(value.track, 0)), 0, 63),
+            // Automatic lane placement is visual; an authored blend keeps its evaluation priority.
+            ...(Number.isInteger(value.mix_track) && value.mix_track !== value.track ? {mix_track:clamp(value.mix_track,0,63)} : {}),
             start_frame: Math.max(0, Math.round(finite(value.start_frame, 0))),
             duration_frames: Math.max(1, Math.round(finite(value.duration_frames, 24))),
             source_start_seconds: Math.max(0, finite(value.source_start_seconds, 0)),
@@ -1764,6 +1958,14 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             render_frame: normalizeCaptureFrame(source.render_frame || source.frame),
             match_frame_ratio: source.match_frame_ratio !== false,
             camera_id: String(source.camera_id || ''),
+            review_frame: clamp(Math.round(finite(source.review_frame, startFrame)), startFrame, endFrame - 1),
+            thumbnail: typeof source.thumbnail === 'string' && source.thumbnail.length <= 60000 &&
+                /^data:image\/(?:webp|png);base64,[A-Za-z0-9+/=]+$/.test(source.thumbnail) ? source.thumbnail : '',
+            delivery_name: cleanName(source.delivery_name, '', 60),
+            actor_ids: Array.isArray(source.actor_ids) ? [...new Set(source.actor_ids.filter(id=>typeof id==='string'))].slice(0,256) : null,
+            text_layer_ids:Array.isArray(source.text_layer_ids)?[...new Set(source.text_layer_ids.filter(id=>typeof id==='string'))].slice(0,128):null,
+            light_visibility:Object.fromEntries(Object.entries(source.light_visibility||{}).filter(([id,value])=>id.length<=100&&typeof value==='boolean').slice(0,256)),
+            ...(normalizeCinemaLayerOptions(source.cinema_layers) ? {cinema_layers:normalizeCinemaLayerOptions(source.cinema_layers)} : {}),
             studio: sanitizeStudioSettings(source.studio),
             created_at: finite(source.created_at, Date.now()),
             updated_at: finite(source.updated_at, Date.now())
@@ -1781,7 +1983,16 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         };
     }
 
-    function normalizeDocument(value) {
+    function cacheCameraSampleInputs(document) {
+        // Only register internally owned revision snapshots. Public sampleCamera() also
+        // accepts mutable plain objects, which must always be normalized afresh.
+        for (const camera of Array.isArray(document.cameras) ? document.cameras : []) {
+            if (camera && typeof camera === 'object') cameraSampleInputs.set(camera, null);
+        }
+        return document;
+    }
+
+    function normalizeDocument(value, immutableCameraInputs = false) {
         const source = value && typeof value === 'object' ? value : {};
         const sequences = (Array.isArray(source.sequences) ? source.sequences : [])
             .map(normalizeSequence)
@@ -1799,7 +2010,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         const activeSequence = sequences.find(sequence => sequence.id === activeSequenceId) || sequences[0];
         const requestedCameraId = String(source.active_camera_id || activeSequence?.camera_id || '');
         const activeCameraId = cameraIds.has(requestedCameraId) ? requestedCameraId : (activeSequence?.camera_id || '');
-        return {
+        const document = {
             version: DOCUMENT_VERSION,
             active_sequence_id: activeSequenceId,
             active_camera_id: activeCameraId,
@@ -1807,6 +2018,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             cameras,
             montage: normalizeMontage(source.montage)
         };
+        return immutableCameraInputs ? cacheCameraSampleInputs(document) : document;
     }
 
     function normalizeMontage(value) {
@@ -1925,6 +2137,34 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         return getCinematicAnimations().find(item => item.uuid === clip.source_id);
     }
 
+    // Half-open frame spans: the last frame of a clip never occupies the first frame of its neighbor.
+    // Only edited clips participate; loading a document does not rearrange it.
+    function placeSequenceClips(sequence, moving, fixed) {
+        const rows = Array.from({length:64},()=>[]);
+        for(const clip of fixed) rows[clip.track].push(clip);
+        const result=new Map();
+        for(const clip of moving){
+            const preferred=clip.track, state=sequenceTrackState(sequence,preferred);
+            if(state.locked)return null;
+            let lane=-1;
+            const fits=id=>{
+                if(id<0||id>=64)return false;
+                const candidate=sequenceTrackState(sequence,id);
+                if(candidate.locked || !!candidate.muted!==!!state.muted || !!candidate.solo!==!!state.solo)return false;
+                return !rows[id].some(other=>other.start_frame<clip.start_frame+clip.duration_frames && clip.start_frame<other.start_frame+other.duration_frames);
+            };
+            for(let d=0;d<64;d++){
+                if(fits(preferred+d)){lane=preferred+d;break;}
+                if(d&&fits(preferred-d)){lane=preferred-d;break;}
+            }
+            if(lane<0)return null;
+            const placed={...clip,track:lane},priority=clip.mix_track??preferred;
+            if(priority===lane)delete placed.mix_track;else placed.mix_track=priority;
+            rows[lane].push(placed);result.set(clip.id,placed);
+        }
+        return result;
+    }
+
     function addSequenceClip(sequenceId, sourceId, type = 'animation', options = {}) {
         const doc = readDocument(), sequence = getSequence(doc, sequenceId);
         const reference = {type, source_id: sourceId, source_instance_id: options.source_instance_id};
@@ -1938,17 +2178,15 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             track: options.track ?? 0, loop: type !== 'sequence' && source.loop === 'loop'
         });
         if(sequenceTrackState(sequence,clip.track).locked)return null;
-        updateSequence(sequence.id, {clips: [...sequence.clips, clip],
+        const placed=placeSequenceClips(sequence,[clip],sequence.clips)?.get(clip.id);
+        if(!placed){Blockbench.showQuickMessage(cinematicUI("not_enough_tracks_for_this_selection"));return null;}
+        updateSequence(sequence.id, {clips: [...sequence.clips, placed],
             end_frame: Math.max(sequence.end_frame, sequence.start_frame + clip.start_frame + clip.duration_frames)}, options);
-        return clip;
+        return placed;
     }
 
     function updateSequenceClip(sequenceId, clipId, patch, options = {}) {
-        const sequence = getSequence(readDocument(), sequenceId);
-        if (!sequence || !sequence.clips.some(clip => clip.id === clipId)) return null;
-        const clips = sequence.clips.map(clip => clip.id === clipId ? normalizeSequenceClip({...clip, ...patch, id: clip.id}) : clip);
-        const last = Math.max(1,...clips.map(clip=>clip.start_frame+clip.duration_frames));
-        return updateSequence(sequence.id, {clips,end_frame:Math.max(sequence.end_frame,sequence.start_frame+last)}, options);
+        return updateSequenceClips(sequenceId,[{...patch,id:clipId}],options);
     }
 
     function deleteSequenceClip(sequenceId, clipId) {
@@ -1958,6 +2196,15 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
 
     function sequenceTrackState(sequence,id) {
         return sequence?.tracks?.find(track=>track.id===id)||{id,name:'',muted:false,solo:false,locked:false};
+    }
+
+    function preferredSequenceAddTrack(sequence, preferred) {
+        for(let distance=0;distance<64;distance++){
+            const below=preferred+distance,above=preferred-distance;
+            if(below<64&&!sequenceTrackState(sequence,below).locked)return below;
+            if(distance&&above>=0&&!sequenceTrackState(sequence,above).locked)return above;
+        }
+        return null;
     }
 
     function updateSequenceTrack(sequenceId,id,patch) {
@@ -1970,11 +2217,21 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
     function updateSequenceClips(sequenceId,patches,options={}) {
         const sequence=getSequence(readDocumentView(),sequenceId);if(!sequence||activeRenderJob)return null;
         if(patches.some(patch=>{const clip=sequence.clips.find(item=>item.id===patch.id);return clip&&!sequenceTrackState(sequence,clip.track).locked&&patch.track!==undefined&&sequenceTrackState(sequence,patch.track).locked;}))return null;
-        const changes=new Map(patches.map(patch=>[patch.id,patch])),clips=sequence.clips.map(clip=>{
-            const patch=changes.get(clip.id);if(!patch||sequenceTrackState(sequence,clip.track).locked)return clip;
-            if(patch.track!==undefined&&sequenceTrackState(sequence,patch.track).locked)return clip;
-            return normalizeSequenceClip({...clip,...patch,id:clip.id});
+        const changes=new Map(patches.map(patch=>[patch.id,patch])),moving=[],fixed=[];
+        let clips=sequence.clips.map(clip=>{
+            const patch=changes.get(clip.id);
+            if(!patch||sequenceTrackState(sequence,clip.track).locked){fixed.push(clip);return clip;}
+            const edit=normalizeSequenceClip({...clip,...patch,id:clip.id,
+                mix_track:patch.mix_track??(patch.track!==undefined&&patch.track!==clip.track?patch.track:clip.mix_track)});
+            if(edit.track!==clip.track || edit.start_frame!==clip.start_frame || edit.duration_frames!==clip.duration_frames)moving.push(edit);
+            else fixed.push(edit);
+            return edit;
         });
+        if(moving.length){
+            const placed=placeSequenceClips(sequence,moving,fixed);
+            if(!placed){if(options.undo!==false)Blockbench.showQuickMessage(cinematicUI("not_enough_tracks_for_this_selection"));return null;}
+            clips=clips.map(clip=>placed.get(clip.id)||clip);
+        }
         if(JSON.stringify(clips)===JSON.stringify(sequence.clips))return null;
         return updateSequence(sequenceId,{clips,end_frame:Math.max(sequence.end_frame,sequence.start_frame+Math.max(1,...clips.map(clip=>clip.start_frame+clip.duration_frames)))},options);
     }
@@ -2052,6 +2309,32 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         return {line:points.join(' '),area:'0,0 '+points.join(' ')+' 100,0'};
     }
 
+    // Timeline joins are read-only: show the intersection of authored spans, not a
+    // new transition that would silently move either clip or its performance track.
+    function cinematicTrackJoins(track,origin,seconds) {
+        if(track.inactive)return [];
+        const ordered=track.clips.filter(c=>c.enabled&&!c.missing)
+            .sort((a,b)=>a.start_frame-b.start_frame);
+        const joins=[];
+        let left=null;
+        for(const right of ordered){
+            if(left){
+                const end=left.start_frame+left.duration_frames, start=right.start_frame;
+                const overlap=Math.min(end,right.start_frame+right.duration_frames)-start;
+                if(overlap>0&&left.type===right.type){
+                    const ramp=(clip,offset)=>{const w=sequenceClipFadeWeight(clip,offset);return Math.abs(w-sequenceClipFadeWeight(clip,offset+overlap))>1e-8||Math.abs(w-sequenceClipFadeWeight(clip,offset+overlap/2))>1e-8;};
+                    const fade=ramp(left,start-left.start_frame)||ramp(right,0);
+                    const kind=fade?'blend':'overlap';
+                    joins.push({id:left.id+':'+right.id,clipId:right.id,kind,at:origin+start*seconds,span:overlap*seconds,frames:overlap});
+                }else if(end===start&&left.type==='sequence'&&right.type==='sequence'){
+                    joins.push({id:left.id+':'+right.id,clipId:right.id,kind:'cut',at:origin+start*seconds,span:0,frames:0});
+                }
+            }
+            if(!left||right.start_frame+right.duration_frames>=left.start_frame+left.duration_frames)left=right;
+        }
+        return joins;
+    }
+
     function selectedSequenceClips(sequenceId,fallbackId) {
         const sequence=getSequence(readDocumentView(),sequenceId);if(!sequence)return [];
         const ids=new Set(cinematicSequencerVue?.sequenceId===sequenceId?cinematicSequencerVue.selectedIds:[]);
@@ -2074,12 +2357,15 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         if(copied.clips.some(clip=>!resolveSequenceClipSource(clip,doc))){Blockbench.showQuickMessage(cinematicUI("a_copied_source_is_missing_relink_it_before_pasting"));return [];}
         const clips=copied.clips.map(clip=>normalizeSequenceClip({...clip,id:createId('sequence_clip'),
             start_frame:baseFrame+Math.round((clip.start_frame-start)*scale),track:clip.track-firstTrack+baseTrack,
+            mix_track:clip.mix_track==null?undefined:clamp(clip.mix_track-firstTrack+baseTrack,0,63),
             duration_frames:Math.max(1,Math.round(clip.duration_frames*scale)),fade_in_frames:Math.round(clip.fade_in_frames*scale),fade_out_frames:Math.round(clip.fade_out_frames*scale),
             blend_window:clip.blend_window?{offset_frames:clip.blend_window.offset_frames*scale,duration_frames:clip.blend_window.duration_frames*scale}:null
         }));
         if(clips.some(clip=>sequenceTrackState(sequence,clip.track).locked))return [];
         // Validate before creating an Undo; pasting a nested sequence must not create cycles.
-        const next={...sequence,clips:[...sequence.clips,...clips]};
+        const placed=placeSequenceClips(sequence,clips,sequence.clips);
+        if(!placed){Blockbench.showQuickMessage(cinematicUI("not_enough_tracks_for_this_selection"));return [];}
+        const next={...sequence,clips:[...sequence.clips,...placed.values()]};
         try{validateSequenceReferences({...doc,sequences:doc.sequences.map(item=>item.id===sequence.id?next:item)});}catch(error){Blockbench.showQuickMessage(error.message);return [];}
         updateSequence(sequenceId,{clips:next.clips,end_frame:Math.max(sequence.end_frame,sequence.start_frame+Math.max(...clips.map(clip=>clip.start_frame+clip.duration_frames)))},{undo_label:cinematicUI("paste_sequence_clips")});
         return clips.map(clip=>clip.id);
@@ -2136,7 +2422,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             if (!animation) throw new Error('Missing animation: ' + sequence.source_animation_name);
             plan.animations.push({animation, time: frameToTimelineSeconds(sequence, frame, true), weight: inheritedWeight, loop: animation.loop === 'loop'});
         }
-        for (const clip of clips.filter(item => {const track=sequenceTrackState(sequence,item.track);return item.enabled&&!track.muted&&(!solo||track.solo);}).sort((a,b) => a.track - b.track)) {
+        for (const clip of clips.filter(item => {const track=sequenceTrackState(sequence,item.track);return item.enabled&&!track.muted&&(!solo||track.solo);}).sort((a,b) => (a.mix_track??a.track) - (b.mix_track??b.track))) {
             const elapsed = relative - clip.start_frame;
             if (elapsed < 0 || elapsed >= clip.duration_frames) continue;
             const weight = inheritedWeight * clip.weight * sequenceClipFadeWeight(clip,elapsed);
@@ -2233,8 +2519,8 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         }
     }
 
-    function evaluatedCameraState(camera, sequence, frame) {
-        let state = sampleCamera(camera, frame);
+    function evaluatedCameraState(camera, sequence, frame, baseState) {
+        let state = baseState || sampleCamera(camera, frame);
         const entries = cinematicCompositionPlan?.animations || getCinematicAnimations().filter(animation => animation.playing).map(animation => ({animation}));
         const withAnimatedPose=(cameraId,base)=>{
             const element=getCameraElementById(cameraId);let node=element,animated=false;
@@ -2286,6 +2572,17 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         }
     }
 
+    function withShotBoardSelection(project, document) {
+        const selection = shotBoardSelection.get(project);
+        if (!selection) return document;
+        if (selection.document === document) return selection.view;
+        const sequence = document.sequences.find(shot => shot.id === selection.id);
+        if (!sequence) return document;
+        selection.document = document;
+        selection.view = {...document, active_sequence_id: sequence.id, active_camera_id: sequence.camera_id};
+        return selection.view;
+    }
+
     function readDocumentView(project = getActiveProject()) {
         if (!project) return createEmptyDocument();
         let rawText;
@@ -2299,10 +2596,10 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             }
             rawText = typeof raw === 'string' ? raw : JSON.stringify(raw);
             const cached = projectDocumentCache.get(project);
-            if (cached?.raw === rawText) return cached.document;
-            const document = normalizeDocument(typeof raw === 'string' ? JSON.parse(raw) : raw);
+            if (cached?.raw === rawText) return withShotBoardSelection(project, cached.document);
+            const document = normalizeDocument(typeof raw === 'string' ? JSON.parse(raw) : raw, true);
             projectDocumentCache.set(project, { raw: rawText, document });
-            return document;
+            return withShotBoardSelection(project, document);
         } catch (error) {
             console.warn('[Lightflow Cinematic] Invalid project document; using a clean in-memory document.', error);
             if (!emptyProjectDocuments.has(project)) {
@@ -2333,7 +2630,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         validateSequenceReferences(document);
         const raw = JSON.stringify(document);
         project[PROJECT_PROPERTY] = raw;
-        projectDocumentCache.set(project, { raw, document: deepClone(document) });
+        projectDocumentCache.set(project, { raw, document: cacheCameraSampleInputs(deepClone(document)) });
         emptyProjectDocuments.delete(project);
         if (typeof project.saved === 'boolean') project.saved = false;
         if (options.warn !== false && !isPersistentProject(project) && !persistenceWarningShown) {
@@ -2414,9 +2711,10 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             );
             const raw = JSON.stringify(document);
             project[PROJECT_PROPERTY] = raw;
-            projectDocumentCache.set(project, { raw, document: deepClone(document) });
+            projectDocumentCache.set(project, { raw, document: cacheCameraSampleInputs(deepClone(document)) });
             emptyProjectDocuments.delete(project);
             syncCameraElementsFromDocument();
+            cinematicCameraPanel?.inside_vue?.sync?.(true);
             scheduleCinematicTimelineSync();
             syncFpsToolbar();
             scheduleManagerRefresh();
@@ -2530,8 +2828,14 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         ), remove, options);
     }
 
-    function setActiveSequence(id) {
-        const changed=mutateDocument(document => {
+    function setActiveSequence(id, options = {}) {
+        const project = getActiveProject();
+        if (!project) return false;
+        const sequence = readDocumentView(project).sequences.find(shot => shot.id === id);
+        if (!sequence) return false;
+        if (options.transient) shotBoardSelection.set(project, {id});
+        else shotBoardSelection.delete(project);
+        const changed=options.transient || mutateDocument(document => {
             const sequence = getSequence(document, id);
             if (!sequence) return false;
             document.active_sequence_id = sequence.id;
@@ -2540,6 +2844,30 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         }, { warn: false });
         if(changed&&window.StudioRender?.frameOwner==='lightflow_cinematic'&&cinematicFrameEditSequenceId!==id&&!activeRenderJob)showCinematicRecordingFrame(id);
         return changed;
+    }
+
+    async function updateShotThumbnail(id, frame, montage=null) {
+        const project = getActiveProject();
+        const raw = project?.[PROJECT_PROPERTY];
+        const document = readDocument(project);
+        const shot = getSequence(document, id);
+        if (!shot?.camera_id) throw new Error(cinematicUI('assign_a_camera_first'));
+        const reviewFrame = clamp(Math.round(finite(frame, shot.review_frame)), shot.start_frame, shot.end_frame - 1);
+        const parent=montage?.id?getSequence(document,montage.id):null;
+        const clip=parent?.clips.find(item=>item.id===montage.clipId&&item.type==='sequence'&&item.source_id===id);
+        if(montage&&!clip)return false;
+        const take=clip?parent:shot;
+        const captureFrame=clip?clamp(parent.start_frame+clip.start_frame+Math.floor(clip.duration_frames/2),parent.start_frame,parent.end_frame-1):reviewFrame;
+        const resolution = resolveCinematicOutputResolution(take);
+        take.resolution = resolution.map(dimension => Math.max(16, Math.round(192 * dimension / Math.max(...resolution))));
+        take.duration_mode = 'frames';
+        take.match_frame_ratio = false;
+        let thumbnail = '';
+        const result = await renderSequence({sequence_id: take.id, render_document: document, start_frame: captureFrame,
+            end_frame: captureFrame + 1, sink: {async writeFrame({canvas}) { thumbnail = canvas.toDataURL('image/webp', 0.78); }}});
+        if (!result.ok || !thumbnail || getActiveProject() !== project || project[PROJECT_PROPERTY] !== raw) return false;
+        updateSequence(id,clip?{thumbnail}:{thumbnail, review_frame: reviewFrame});
+        return true;
     }
 
     function setActiveCamera(id, options = {}) {
@@ -3150,12 +3478,20 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                 .lf-camera-footer{display:none;}
                 #panel_lightflow_cinematic_camera .lf-camera-name-row{display:flex!important;align-items:center;gap:6px;}
                 #panel_lightflow_cinematic_camera .lf-camera-name-row>.bar_display{flex:1;min-width:0;}
-                #panel_lightflow_cinematic_camera .lf-camera-name-row>.lf-camera-settings{display:grid;place-items:center;flex:0 0 28px;width:28px;min-width:28px;height:28px;padding:4px;border:0;border-radius:8px;background:var(--color-button);color:var(--color-text);}
+                #panel_lightflow_cinematic_camera .lf-camera-name-row>.lf-camera-settings{display:grid;place-items:center;flex:0 0 28px;width:28px;min-width:28px;height:28px;padding:4px;border:0;border-radius:8px;background:var(--color-button);color:var(--color-text);box-shadow:none;}
+                #panel_lightflow_cinematic_camera .lf-camera-name-row>.lf-camera-settings:hover{background:color-mix(in srgb,var(--color-text) 7%,var(--color-button));}
+                #panel_lightflow_cinematic_camera .lf-camera-name-row>.lf-camera-settings:focus-visible{outline:2px solid var(--color-accent);outline-offset:-2px;}
                 #panel_lightflow_cinematic_camera .lf-camera-name-row>.lf-camera-settings>span{display:none;}
                 #panel_lightflow_cinematic_camera .lf-camera-name-row>.lf-camera-settings>.material-icons{font-size:18px;line-height:18px;}
                 #panel_lightflow_cinematic_camera>.form .dialog_bar{margin-block:4px;}
-                #panel_lightflow_cinematic_camera>.form .form_bar:not(.form_bar_camera_name){display:none!important;}
-                #panel_lightflow_cinematic_camera .lf-camera-panel{display:none;}
+                #panel_lightflow_cinematic_camera>.form .form_bar_focal_length_mm{display:none!important;}
+                #panel_lightflow_cinematic_camera .lf-camera-panel{display:flex;color:var(--color-subtle_text);font-size:12px;line-height:1.4;overflow-wrap:anywhere;}
+                #panel_lightflow_cinematic_camera .lf-camera-shot{display:flex;align-items:center;gap:6px;min-width:0;}
+                #panel_lightflow_cinematic_camera .lf-camera-shot>span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+                #panel_lightflow_cinematic_camera .lf-camera-shot>b{font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap;}
+                #panel_lightflow_cinematic_camera .lf-camera-shot>button{display:grid;place-items:center;flex:none;height:28px;width:28px;color:var(--color-text);}
+                #panel_lightflow_cinematic_camera .lf-camera-hint{display:none;}
+                .lf-edit-inspector-host #panel_lightflow_cinematic_camera .lf-camera-hint{display:block;}
                 .lf-camera-primary{display:flex;gap:6px;}.lf-camera-primary button{flex:1;min-width:0;height:auto;min-height:30px;white-space:normal;line-height:1.2;display:flex;gap:5px;align-items:center;justify-content:center;background:var(--color-button);}
                 .lf-camera-actions .lf-camera-divider{height:15px;border-left:1px solid var(--color-border);margin:0 3px;}.lf-camera-actions .lf-camera-settings{margin-left:auto;}
                 .lf-camera-section-label{font-size:11px;color:var(--color-subtle_text);margin:3px 0 0;}
@@ -3185,30 +3521,40 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             if(!cameraEdit)return;
             const changed=cameraEdit.before!==JSON.stringify(readDocumentView());cameraEdit=null;
             if(cancel||!changed)Undo.cancelEdit(true);else Undo.finishEdit(cinematicUI("edit_camera_lens"),{[CINEMATIC_UNDO_ASPECT]:true});
+            // Keep the viewport's millimetres and the inspector's FOV coherent even
+            // when a scrub is cancelled between two throttled viewport updates.
+            cinematicCameraPanel?.inside_vue?.sync?.(true);
         };
         const orthographic=()=>{
             const element=(getCameraElementById(cinematicCameraView?.cameraId)||getSelectedCameraElement()),doc=readDocumentView(),sequence=resolveCameraSequence(doc,element?.cinematic_camera_id),camera=doc.cameras.find(item=>item.id===element?.cinematic_camera_id);
             return camera&&sequence&&sampleCamera(camera,currentCinematicFrame(sequence)).projection==='orthographic';
         };
-        const cameraField=(options,reset)=>cinematicSlider({...options,onBefore:beginCameraEdit,onAfter:()=>cinematicCameraFormFinish(false),onCancel:()=>cinematicCameraFormFinish(true),compact:false,full_track:true,color:'var(--lf-cinematic-camera)'},reset);
+        const cameraField=(options,reset)=>cinematicSlider({...options,onBefore:beginCameraEdit,onAfter:()=>cinematicCameraFormFinish(false),onCancel:()=>cinematicCameraFormFinish(true),compact:false,full_track:true,color:'var(--color-accent)'},reset);
         cinematicCameraPanel = new Panel('lightflow_cinematic_camera',{
             name:cinematicUI("camera"),icon:'videocam',growable:false,resizable:false,
             insert_before:'outliner',
-            condition:()=>!!getSelectedCameraElement()&&['edit','animate','render'].includes(Project?.mode),
+            condition:()=>!!getSelectedCameraElement()&&
+                (['animate','render'].includes(Project?.mode)||Project?.mode==='edit'&&
+                    (cinematicCameraPanel?.attached_to!=='uv'||
+                        window.LightManagerUI?.workspace?.isEditInspector?.('lightflow_cinematic_camera'))),
             default_position:{slot:'right_bar',height:88,sidebar_index:1,folded:false},
             form:(window.LightManagerUI?.prepareForm || (form => form))({
-                camera_name:hasLightflowFormType('bar_display')?{type:'bar_display',value:'',icon:'videocam',expand:true,color:'var(--lf-cinematic-camera)'}:{type:'info',text:''},
+                camera_name:hasLightflowFormType('bar_display')?{type:'bar_display',value:'',icon:'videocam',expand:true,color:'var(--color-text)'}:{type:'info',text:''},
+                vertical_fov:cameraField({label:cinematicUI("vertical_fov"),description:cinematicUI("fov_hint"),icon:'crop_free',value:40,min:.1,max:179,step:.1,condition:()=>!orthographic()},Number(focalLengthToVerticalFov(50,DEFAULT_SENSOR_HEIGHT_MM).toFixed(2))),
                 focal_length_mm:cameraField({label:cinematicUI("lens_mm"),icon:'camera',value:50,min:8,max:200,allow_higher:true,step:.1,condition:()=>!orthographic()},50),
                 ortho_world_height:cameraField({label:cinematicUI("frame_height"),icon:'height',value:16,min:.001,max:64,allow_higher:true,step:.1,condition:orthographic},16),
                 focus_distance:cameraField({label:cinematicUI("focus_guide"),description:cinematicUI("guide_distance_in_scene_units_does_not_add_depth_of_field_blur"),icon:'center_focus_weak',value:10,min:.001,max:100,allow_higher:true,step:.1},10)
             }),
             component:{
-                data(){return {name:'',lens:50,focus:10,ortho:false,path:true,frame:false,busy:false,keyCount:0,animating:false,looking:false,monitorVisible:true};},
+                data(){return {name:'',shotName:'',frameHint:'',trackHint:'',lens:50,focus:10,ortho:false,path:true,frame:false,busy:false,keyCount:0,animating:false,looking:false,monitorVisible:true};},
                 methods:{
-                    sync(){
-                        if(cameraEdit||cinematicCameraPanel?.form?.node?.contains(window.document.activeElement))return;
+                    sync(force=false){
+                        if(cameraEdit||!force&&cinematicCameraPanel?.form?.node?.contains(window.document.activeElement)&&window.document.activeElement.matches('input,textarea,[contenteditable=true]'))return;
                         const element=(getCameraElementById(cinematicCameraView?.cameraId)||getSelectedCameraElement()),doc=readDocumentView(),seq=resolveCameraSequence(doc,element?.cinematic_camera_id),camera=doc.cameras.find(item=>item.id===element?.cinematic_camera_id);
-                        if(!camera||!seq)return;const state=sampleCamera(camera,currentCinematicFrame(seq));
+                        if(!camera||!seq)return;const atFrame=currentCinematicFrame(seq),state=sampleCamera(camera,atFrame);
+                        this.shotName=seq.camera_id===camera.id?seq.name:cinematicUI('camera_unlinked');
+                        this.frameHint=cinematicUI('camera_key_at')+' '+atFrame;
+                        this.trackHint=cinematicUI('show_camera_keyframes')+' · '+camera.name;
                         this.animating=Project.mode==='animate';this.name=camera.name;this.ortho=state.projection==='orthographic';this.lens=this.ortho?state.ortho_world_height:state.focal_length_mm;this.focus=state.focus_distance;this.path=cinematicCameraPathVisible;this.busy=!!activeRenderJob;this.keyCount=camera.keyframes.length;
                         this.frame=window.StudioRender?.frameOwner==='lightflow_cinematic';this.looking=cinematicCameraView?.cameraId===camera.id;this.monitorVisible=cinematicCameraMonitorEnabled;
                         const form=cinematicCameraPanel?.form;
@@ -3216,7 +3562,12 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                             form.node.inert=this.busy;
                             // combo_slider dispatches input by default. Hydrating a panel must
                             // neither create camera keys nor consume an Undo during playback.
-                            for(const [key,value] of Object.entries({camera_name:camera.name,focal_length_mm:Number(state.focal_length_mm.toFixed(2)),ortho_world_height:Number(state.ortho_world_height.toFixed(2)),focus_distance:Number(state.focus_distance.toFixed(2))}))form.form_data[key]?.setValue?.(value,false);
+                            // Reset to this camera's captured framing, never another camera's lens.
+                            const base=camera.base;
+                            for(const [key,value] of Object.entries({vertical_fov:focalLengthToVerticalFov(base.focal_length_mm,base.sensor_height_mm),focal_length_mm:base.focal_length_mm,ortho_world_height:base.ortho_world_height,focus_distance:base.focus_distance})){
+                                form.form_data[key]?.setResetValue?.(Number(value.toFixed(2)),false);
+                            }
+                            for(const [key,value] of Object.entries({camera_name:camera.name,vertical_fov:Number(focalLengthToVerticalFov(state.focal_length_mm,state.sensor_height_mm).toFixed(2)),focal_length_mm:Number(state.focal_length_mm.toFixed(2)),ortho_world_height:Number(state.ortho_world_height.toFixed(2)),focus_distance:Number(state.focus_distance.toFixed(2))}))form.form_data[key]?.setValue?.(value,false);
                             form.updateValues({cause:'update_value'});
                         }
                     },
@@ -3230,7 +3581,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                         if(activeRenderJob)return;const el=(getCameraElementById(cinematicCameraView?.cameraId)||getSelectedCameraElement());if(!el)return;
                         keyCameraPose(el.cinematic_camera_id,resolveCameraSequence(readDocumentView(),el.cinematic_camera_id)?.id);
                     },
-                    keys(){if(activeRenderJob)return;const el=(getCameraElementById(cinematicCameraView?.cameraId)||getSelectedCameraElement());Modes.options.animate.select();if(el&&Animation.selected&&!cinematicSequencePreview)Animation.selected.getBoneAnimator(el).select();else showActiveCameraTimelineTrack({select:true});},
+                    keys(){if(activeRenderJob)return;const el=(getCameraElementById(cinematicCameraView?.cameraId)||getSelectedCameraElement());Modes.options.animate.select();if(el)selectCameraTimelineTrack(el.cinematic_camera_id,{select:true});else showActiveCameraTimelineTrack({select:true});},
                     trail(){toggleCinematicCameraPath();this.path=cinematicCameraPathVisible;},
                     fly(){startCinematicFly();},
                     monitor(){toggleCinematicCameraMonitor();},
@@ -3241,6 +3592,13 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                     }
                 },
                 template:`<div class="lf-camera-panel">
+                    <div class="lf-camera-shot">
+                        <span :title="shotName">{{shotName}}</span>
+                        <b :title="frameHint">{{frameHint}}</b>
+                        <button :disabled="busy" @click="keys" :title="trackHint" :aria-label="trackHint"><i class="material-icons" aria-hidden="true">timeline</i></button>
+                    </div>
+                    <span class="lf-camera-hint" v-if="looking">${cinematicUI("camera_edit_looking")}</span>
+                    <span class="lf-camera-hint" v-else>${cinematicUI("camera_edit_hint")}</span>
                     <div class="lf-camera-footer">
                         <button :disabled="busy" class="lf-camera-settings" @click="settings" title="${cinematicUI("camera_settings")}" aria-label="${cinematicUI("camera_settings")}"><i class="material-icons" aria-hidden="true">tune</i><span>${cinematicUI("camera_settings")}</span></button>
                     </div>
@@ -3255,13 +3613,18 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             const frame=cameraEdit?.frame??currentCinematicFrame(sequence),state=sampleCamera(camera,frame);
             const changed=(changed_keys||[]).filter(key=>['focal_length_mm','ortho_world_height','focus_distance'].includes(key)&&Number.isFinite(Number(result[key]))&&Math.abs(Number(result[key])-state[key])>1e-9);
             // A text field emits input again on blur after change has finished its Undo.
-            if(!changed.length)return;
+            const fov=Number(result.vertical_fov),editFov=changed_keys?.includes('vertical_fov')&&state.projection!=='orthographic'&&Number.isFinite(fov)&&
+                fov>0&&fov<180&&Math.abs(fov-Number(focalLengthToVerticalFov(state.focal_length_mm,state.sensor_height_mm).toFixed(2)))>1e-9;
+            if(!changed.length&&!editFov)return;
             const grouped=!!cameraEdit;if(!grouped)beginCameraEdit();if(!cameraEdit)return;
             const {sequenceId}=cameraEdit;
             for(const key of changed)state[key]=Number(result[key]);
-            addOrUpdateCameraKeyframe(cameraId,frame,{sequence_id:sequenceId,state,channel:'lens',undo:false});syncActiveCameraPreviewFromTimeline();
+            if(editFov)state.focal_length_mm=verticalFovToFocalLength(fov,state.sensor_height_mm);
+            addOrUpdateCameraKeyframe(cameraId,frame,{sequence_id:sequenceId,state,channel:'lens',undo:false,assign_to_sequence:sequence.camera_id===cameraId});
+            syncActiveCameraPreviewFromTimeline();
             if(!grouped)cinematicCameraFormFinish(false);
         });
+        window.LightManagerUI?.workspace?.register?.(cinematicCameraPanel);
         cinematicCameraPanel.updateSlot();
         const nameRow=cinematicCameraPanel.form.form_data.camera_name.bar;
         const settings=cinematicCameraPanel.inside_vue?.$el?.querySelector('.lf-camera-settings');
@@ -3301,9 +3664,211 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
     function sequenceLibraryMenuItems(shot) {
         return [{name:cinematicUI("edit_sequence"),icon:'tune',click:()=>{cinematicLibraryVue?.select(shot.id);openManagerDialog();}},
                         {name:cinematicUI("show_camera_track"),icon:'videocam',click:()=>{cinematicLibraryVue?.select(shot.id);showActiveCameraTimelineTrack({select:true});}},
+                        {name:cinematicUI('shot_cast'),icon:'groups',condition:()=>!!window.LightflowSceneLinks?.rosterEntry,click:()=>openShotCast(shot.id)},
+                        {name:cinematicUI('shot_layers'),icon:'layers',click:()=>openShotLayers(shot.id)},
+            {name:cinematicUI('update_shot_thumbnail'),icon:'refresh',click:()=>cinematicLibraryVue?.updateThumbnail(shot.id)},
+                        {name:cinematicUI('recover_render'),icon:'folder_open',click:()=>renderPngSequence(shot.id,{recover:true,progress:true})
+                            .then(reportRecoverableRender).catch(showCinematicError)},
                         '_',
                         {name:cinematicUI("duplicate_sequence"),icon:'content_copy',click:()=>{const source=getSequence(readDocument(),shot.id);const copy=createSequence({...deepClone(source),id:createId('sequence'),name:source.name+' · '+cinematicUI("copy")});cinematicLibraryVue?.select(copy.id);}},
                         '_',{name:cinematicUI("delete_sequence"),icon:'delete',condition:()=>readDocument().sequences.length>1,click:()=>Blockbench.showMessageBox({title:cinematicUI("delete_sequence"),message:shot.name,buttons:['dialog.confirm','dialog.cancel'],confirm:0,cancel:1},result=>{if(result===0){deleteSequence(shot.id);cinematicLibraryVue?.sync();}})}];
+    }
+
+    let shotCastDialog=null,shotLayersDialog=null;
+    // Shot look data is read by the native lighting/overlay pipelines. It is never written to scene elements.
+    function normalizeCinemaLayerOptions(value) {
+        if (!value || typeof value !== 'object') return null;
+        const result = {};
+        if (typeof value.fill === 'number' && Number.isFinite(value.fill)) result.fill = clamp(value.fill,0,4);
+        const text = input => Array.from(String(input).slice(0,1024).replace(/\r\n?/g,'\n')).slice(0,512).join('').split('\n').slice(0,12).join('\n');
+        if (typeof value.subtitle === 'string' && value.subtitle.trim()) result.subtitle = text(value.subtitle);
+        const entries = Object.entries(value.overlay_text || {}).filter(([id,s]) =>
+            /^[a-z0-9_-]{1,80}$/i.test(id) && !['constructor','prototype','__proto__'].includes(id) && typeof s === 'string')
+            .slice(0,128).map(([id,s])=>[id,text(s)]);
+        if (entries.length) result.overlay_text = Object.fromEntries(entries);
+        return Object.keys(result).length ? result : null;
+    }
+    let cinemaLayerPreview = null, cinemaLayerRender = null;
+    function currentCinemaLayerShot() {
+        const project = getActiveProject();
+        if (!project) return null;
+        if (cinemaLayerRender?.project === project) return cinemaLayerRender.shot;
+        if (cinemaLayerPreview?.project === project) return readDocumentView(project).sequences.find(s=>s.id===cinemaLayerPreview.id) || null;
+        return cinematicSequencePreview ? getSequence(readDocumentView(project)) : null;
+    }
+    function cinemaLayerSignature(shot) {
+        return shot ? JSON.stringify([shot.light_visibility||{},shot.text_layer_ids??null,shot.cinema_layers||null]) : '[{},null,null]';
+    }
+    function refreshCinemaLayerConsumers() {
+        window.update_light_element_callback?.({immediate:true,scene:true,shadows:true});
+        window.LightflowSceneText?.refresh?.();
+        window.LightflowRequestPreviewRender?.({cause:'cinema_shot_layers',immediate:true});
+    }
+    function setCinemaLayerPreview(project,shot) {
+        const key=cinemaLayerSignature(shot);
+        const old=cinemaLayerPreview;
+        cinemaLayerPreview=project && shot ? {project,id:shot.id,key} : null;
+        // Different shots can share exactly the same look. No per-frame rebuilding.
+        if ((old?.key??'[{},null,null]')!==key || (old&&project&&old.project!==project)) refreshCinemaLayerConsumers();
+    }
+    function mountCinemaLayerInspector(container,{project,shot,tab,onChange}) {
+        if (!container || !project || !shot) return;
+        const doc=container.ownerDocument, es=String(window.Language?.code||'').startsWith('es'), t=(en,sp)=>es?sp:en;
+        const root=doc.createElement('div'); root.className='lf-cinema-layer-inspector'; container.appendChild(root);
+        const el=(parent,tag,cls,content)=>{const n=doc.createElement(tag);if(cls)n.className=cls;if(content!=null)n.textContent=content;parent.appendChild(n);return n;};
+        const skin=doc.createElement('style');skin.textContent=".lf-cinema-layer-inspector{display:flex;flex-direction:column;gap:5px;min-width:0;color:var(--color-text)}\n.lf-cinema-layer-heading{font-size:12px;font-weight:600;line-height:20px;margin-top:8px;color:var(--color-text)}\n.lf-cinema-layer-heading:first-child{margin-top:0}\n.lf-cinema-layer-row,.lf-cinema-layer-control,.lf-cinema-layer-check{display:flex;align-items:center;gap:6px;min-width:0}\n.lf-cinema-layer-row{min-height:28px}\n.lf-cinema-layer-control,.lf-cinema-layer-check{flex:1}\n.lf-cinema-layer-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.lf-cinema-layer-control>select,.lf-cinema-layer-control>input{flex:0 1 90px;min-width:52px;width:38%;height:26px}\n.lf-cinema-layer-control>select{background-color:var(--color-button);color:var(--color-text);padding-left:6px}\n.lf-cinema-layer-check input[type=checkbox]{flex:none;margin:0 2px}\n.lf-cinema-layer-action{align-self:flex-start;max-width:100%;color:var(--color-text);background:var(--color-button)}\n.lf-cinema-layer-row.is-selected>.lf-cinema-layer-control>.lf-cinema-layer-name,.lf-cinema-layer-row.is-selected .lf-cinema-layer-name{color:var(--color-accent_text,var(--color-text));font-weight:600}\n.lf-cinema-layer-copy{width:100%;min-height:29px;padding:4px 6px;resize:vertical;box-sizing:border-box;background:var(--color-back);color:var(--color-text)}\n.lf-cinema-layer-hint{margin:0;line-height:1.4;color:var(--color-subtle_text);white-space:normal}\n";root.appendChild(skin);
+        const row=()=>el(root,'div','lf-cinema-layer-row');
+        const title=(str)=>el(root,'div','lf-cinema-layer-heading',str);
+        const hint=(str)=>el(root,'p','lf-cinema-layer-hint',str);
+        const fresh=()=> getActiveProject()===project ? readDocumentView(project).sequences.find(s=>s.id===shot.id) : null;
+        const write=(label,compute)=>{
+            const old=fresh(); if(!old)return;
+            const patch=compute(old);
+            if(!patch || Object.entries(patch).every(([k,v])=>JSON.stringify(old[k]??null)===JSON.stringify(v??null)))return;
+            const updated=updateSequence(shot.id,patch,{undo_label:label});
+            if(!updated)return;
+            if(cinemaLayerPreview?.id===shot.id && cinemaLayerPreview.project===project)setCinemaLayerPreview(project,updated);
+            else if(cinematicSequencePreview)refreshCinemaLayerConsumers();
+            onChange?.(updated);
+        };
+        const writeOptions=(label,compute)=>write(label,old=>({cinema_layers:normalizeCinemaLayerOptions(compute(old.cinema_layers||{}))}));
+        const labelText=(parent,text)=>el(parent,'span','lf-cinema-layer-name',text);
+        const check=(parent,text,checked,cb)=>{
+            const n=el(parent,'label','lf-cinema-layer-check');const field=el(n,'input');field.type='checkbox';field.checked=checked;field.addEventListener('change',()=>cb(field.checked));labelText(n,text);return field;
+        };
+        const action=(parent,label,callback)=>{const n=el(parent,'button','lf-cinema-layer-action',label);n.type='button';n.addEventListener('click',callback);return n;};
+        const selected=new Set(window.Outliner?.selected||[]);
+        const items=(test)=>(project.elements||[]).filter(test).sort((a,b)=>Number(selected.has(b))-Number(selected.has(a)));
+        const local=t('For this shot only','Solo en esta toma');
+        root.setAttribute('aria-label',local);
+        if (String(tab).toLowerCase()==='lighting') {
+            title(t('Environment fill','Luz ambiental'));
+            const env=window.LightflowEnvironment?.settings;
+            const usable=!!env?.enabled&&(!env.sky_type||env.sky_type==='cycle');
+            if(usable){
+                const r=row(),label=el(r,'label','lf-cinema-layer-control');labelText(label,t('Strength multiplier','Multiplicador de intensidad'));
+                const num=el(label,'input');num.type='number';num.min='0';num.max='4';num.step='0.05';num.value=String(shot.cinema_layers?.fill??1);
+                num.addEventListener('change',()=>{const v=num.valueAsNumber;if(!Number.isFinite(v)){num.value=String(fresh()?.cinema_layers?.fill??1);return;}
+                    writeOptions(t('Change shot fill','Cambiar luz ambiental de la toma'),opts=>({...opts,fill:clamp(v,0,4)}));});
+                if(shot.cinema_layers?.fill!=null)action(r,t('Reset','Restablecer'),()=>writeOptions(t('Inherit environment fill','Usar luz ambiental del proyecto'),opts=>({...opts,fill:null})));
+            } else hint(t('Use an enabled Cycle sky to adjust its ambient fill.','Activa un cielo de ciclo para ajustar su luz ambiental.'));
+            title(t('Lights','Luces'));
+            const lights=items(e=>e.type==='light');
+            if(!lights.length)hint(t('There are no lights in this project.','Este proyecto no tiene luces.'));
+            for(const light of lights){
+                const r=row(),id=light.uuid,l=el(r,'label','lf-cinema-layer-control');labelText(l,light.name||t('Light','Luz'));
+                const sel=el(l,'select');for(const [v,name] of [['inherit',t('Project','Proyecto')],['show',t('Show','Mostrar')],['hide',t('Hide','Ocultar')]]){
+                    const op=el(sel,'option','',name);op.value=v;
+                }
+                const stored=shot.light_visibility?.[id];sel.value=typeof stored==='boolean'?(stored?'show':'hide'):'inherit';
+                sel.addEventListener('change',()=>write(t('Set shot light visibility','Cambiar luz de la toma'),old=>{
+                    const map={...old.light_visibility};if(sel.value==='inherit')delete map[id];else map[id]=sel.value==='show';return {light_visibility:map};}));
+                if(selected.has(light))r.classList.add('is-selected');
+            }
+        } else {
+            title(t('Subtitle','Subtítulo'));
+            const caption=el(root,'textarea','lf-cinema-layer-copy');caption.rows=2;caption.maxLength=512;caption.value=shot.cinema_layers?.subtitle||'';
+            caption.placeholder=t('Write a subtitle for this shot…','Escribe un subtítulo para esta toma…');caption.setAttribute('aria-label',t('Shot subtitle','Subtítulo de la toma'));
+            caption.addEventListener('change',()=>writeOptions(t('Edit shot subtitle','Editar subtítulo de la toma'),opts=>({...opts,subtitle:caption.value})));
+            title(t('Text overlays','Capas de texto'));
+            const overlays=items(e=>e.type==='lightflow_scene_text'&&e.scene_text?.mode==='overlay');
+            // Linked overlay IDs belong to their resolved instances, not the master outliner elements.
+            const linked=[];for(const inst of items(e=>e.type==='lightflow_scene_instance')){
+                for(const entry of window.LightflowSceneLinks?.visibleSceneTextOverlays?.(inst)||[])
+                    if(entry?.id&&!linked.some(x=>x.id===entry.id))linked.push({id:entry.id,name:inst.name+' / '+String(entry.text||t('Text','Texto')).split('\n')[0].slice(0,46),entry});
+            }
+            const layers=[...overlays.map(e=>({id:e.uuid,name:e.name,entry:e.scene_text,node:e})),...linked];
+            if(!layers.length){hint(t('Add a screen-space Text element to include a title or caption from the project.','Añade un elemento de texto en pantalla para usar un título del proyecto.'));return;}
+            check(row(),t('Choose overlays for this shot','Elegir capas para esta toma'),Array.isArray(shot.text_layer_ids),on=>
+                write(t('Set shot overlays','Cambiar capas de la toma'),()=>({text_layer_ids:on?layers.map(l=>l.id):null})));
+            const chosen=shot.text_layer_ids;
+            for(const layer of layers){
+                const r=row();if(layer.node&&selected.has(layer.node))r.classList.add('is-selected');
+                if(Array.isArray(chosen))check(r,layer.name,chosen.includes(layer.id),on=>write(t('Set shot overlays','Cambiar capas de la toma'),old=>{
+                    const set=new Set(old.text_layer_ids||[]);if(on)set.add(layer.id);else set.delete(layer.id);return {text_layer_ids:[...set]};}));
+                else labelText(r,layer.name);
+                if(Array.isArray(chosen)&&!chosen.includes(layer.id))continue;
+                const edited=Object.hasOwn(shot.cinema_layers?.overlay_text||{},layer.id);
+                const input=el(root,'textarea','lf-cinema-layer-copy');input.rows=1;input.maxLength=512;input.value=edited?shot.cinema_layers.overlay_text[layer.id]:layer.entry.text||'';
+                input.setAttribute('aria-label',layer.name+' · '+local);
+                input.addEventListener('change',()=>writeOptions(t('Edit overlay for shot','Editar texto de la toma'),opts=>({...opts,overlay_text:{...opts.overlay_text,[layer.id]:input.value}})));
+                if(edited)action(root,t('Use project text','Usar texto del proyecto'),()=>writeOptions(t('Use project text','Usar texto del proyecto'),opts=>{
+                    const map={...opts.overlay_text};delete map[layer.id];return {...opts,overlay_text:map};}));
+            }
+        }
+    }
+
+
+    function openShotLayers(sequenceId){
+        const project=getActiveProject(),shot=getSequence(readDocumentView(project),sequenceId);
+        if(!project||!shot)return;
+        const es=String(window.Language?.code||'').startsWith('es'),t=(en,sp)=>es?sp:en;
+        shotLayersDialog?.delete?.();
+        const dialog=shotLayersDialog=new Dialog('lightflow_cinematic_shot_layers',{
+            title:cinematicUI('shot_layers')+' · '+shot.name,width:465,
+            lines:['<div class="lf-native-shot-layers"></div>'],buttons:[t('Done','Listo')]
+        });
+        dialog.show();
+        const host=dialog.object?.querySelector?.('.lf-native-shot-layers')||window.document.querySelector('#lightflow_cinematic_shot_layers .lf-native-shot-layers');
+        if(!host)return;
+        const repaint=()=>{const current=getSequence(readDocumentView(project),shot.id);if(!current||getActiveProject()!==project)return;
+            host.replaceChildren();
+            for(const tab of ['Lighting','Text']){const section=window.document.createElement('details'),summary=window.document.createElement('summary');
+                summary.textContent=tab==='Lighting'?t('Lighting','Iluminación'):t('Text','Texto');
+                section.open=!repaint.state||repaint.state[tab]!==false;section.append(summary);host.append(section);
+                section.ontoggle=()=>{(repaint.state||={})[tab]=section.open;};
+                mountCinemaLayerInspector(section,{project,shot:current,tab,onChange:repaint});
+            }};
+        repaint();
+    }
+    function openShotCast(sequenceId) {
+        const project=getActiveProject(),doc=readDocumentView(project),shot=getSequence(doc,sequenceId);
+        const links=window.LightflowSceneLinks;
+        if(!project||!shot||!links?.rosterEntry)return;
+        const candidates=(project.elements||[]).filter(node=>node.type==='lightflow_scene_instance'&&node.mesh);
+        const actors=shot.actor_ids??candidates.filter(node=>node.source_model_format==='skin'||/\bplayer\b/i.test(node.name)).map(node=>node.uuid);
+        const es=String(window.Language?.code||'').startsWith('es'),text=(en,spanish)=>es?spanish:en;
+        const title=cinematicUI('shot_cast')+' · '+shot.name;
+        const camera=doc.cameras.find(entry=>entry.id===shot.camera_id);
+        let frustum;
+        if(camera){
+            const state=sampleCamera(camera,shot.review_frame),[width,height]=resolveCinematicOutputResolution(shot);
+            const camPers=new THREE.PerspectiveCamera(),camOrtho=new THREE.OrthographicCamera();
+            const isOrtho=state.projection==='orthographic';
+            applyPhysicalStateFallback(state,{width,height,isOrtho,camPers,camOrtho});
+            const view=isOrtho?camOrtho:camPers;
+            frustum=new THREE.Frustum().setFromProjectionMatrix(new THREE.Matrix4().multiplyMatrices(view.projectionMatrix,view.matrixWorldInverse));
+        }
+        const rows=actors.map(id=>{
+            const node=candidates.find(entry=>entry.uuid===id);
+            if(!node)return `${id} · ${text('Actor is missing','Falta el actor')}`;
+            const details=links.rosterEntry(node);
+            const bounds=new THREE.Box3().setFromObject(node.mesh);
+            return [node.name,details.texture,details.secondarySkinLayer?text('Outer skin layer','Capa externa de skin'):'',
+                ...details.animations,...details.attachments,details.status!=='ready'?text('Source needs review','Revisar origen'):'',
+                frustum&&!bounds.isEmpty()&&!frustum.intersectsBox(bounds)?text('Outside the shot at the current pose','Fuera de cuadro con la pose actual'):''].filter(Boolean).join(' · ');
+        });
+        const edit=callback=>{
+            if(getActiveProject()!==project)return;
+            const id=shotCastDialog.form.getResult().actor;
+            if(!id)return;
+            updateSequence(shot.id,{actor_ids:callback(id)});
+            openShotCast(shot.id);
+        };
+        shotCastDialog?.delete?.();
+        shotCastDialog=new Dialog('lightflow_cinematic_cast',{title,width:570,form:{
+            ...Object.fromEntries(rows.map((row,index)=>['actor_'+index,{type:'bar_display',paragraph:true,value:row,expand:true}])),
+            ...(!rows.length?{empty:{type:'info',text:text('Choose a Scene Link to add to this shot.','Elige un Scene Link para añadirlo a la toma.')}}:{}),
+            actor:cinematicSelect({label:text('Scene Link','Escena vinculada'),value:candidates[0]?.uuid||'',options:Object.fromEntries(candidates.map(node=>[node.uuid,node.name]))}),
+            add:{type:'action_button',semantic_button:true,icon:'add',text:text('Add to cast','Añadir al reparto'),click:()=>edit(id=>[...new Set([...actors,id])])},
+            remove:{type:'action_button',semantic_button:true,icon:'remove',text:text('Remove from cast','Quitar del reparto'),click:()=>edit(id=>actors.filter(actor=>actor!==id))},
+            locate:{type:'action_button',semantic_button:true,icon:'my_location',text:text('Locate actor','Localizar actor'),click:()=>{
+                if(getActiveProject()!==project)return;
+                const node=candidates.find(entry=>entry.uuid===shotCastDialog.form.getResult().actor);
+                if(node){shotCastDialog.hide();node.select();node.showInOutliner?.();}
+            }}
+        },buttons:['dialog.close']});
+        shotCastDialog.show();
     }
 
     function openViewportLibraryMenu(entries, actions, anchor, sectionOptions = {}) {
@@ -3373,12 +3938,13 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
     }
 
     function syncCinematicCameraPath() {
-        const element=getSelectedCameraElement();
-        if(Project?.mode!=='animate'||!element||!cinematicCameraPathVisible||Canvas.show_gizmos===false||activeRenderJob){
+        const desk=Project?.mode==='lf_cinema';
+        const element=desk?(cinemaMotionPathMount&&getCameraElementById(cinemaMotionPathMount.cameraId)):getSelectedCameraElement();
+        if((!desk&&Project?.mode!=='animate')||!element||!(desk?cinemaMotionPathWanted:cinematicCameraPathVisible)||Canvas.show_gizmos===false||activeRenderJob){
             if(cinematicCameraPath)cinematicCameraPath.visible=false;
             return;
         }
-        const doc=readDocumentView(),camera=doc.cameras.find(item=>item.id===element.cinematic_camera_id),sequence=camera&&resolveCameraSequence(doc,camera.id);
+        const doc=readDocumentView(),camera=doc.cameras.find(item=>item.id===element.cinematic_camera_id),sequence=camera&&(desk?getSequence(doc,cinemaMotionPathMount.sequenceId):resolveCameraSequence(doc,camera.id));
         const visible=!!camera&&!!sequence;
         if(cinematicCameraPath)cinematicCameraPath.visible=visible;
         if(!visible)return;
@@ -3688,8 +4254,8 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             'lightflow_cinematic.background.transparent': 'Transparent',
             'lightflow_cinematic.bitrate.variable': 'Variable',
             'lightflow_cinematic.bitrate.constant': 'Constant',
-            'lightflow_cinematic.output.preview_note': 'Render & Preview keeps the finished clip in Blockbench first. Save it wherever you want after reviewing it; saving does not render again.',
-            'lightflow_cinematic.output.png_note': 'PNG sequence exports individual frames. Choose a dedicated folder to keep the images together.',
+            'lightflow_cinematic.output.preview_note': 'Review the finished video in Blockbench. Save As copies it without rendering again.',
+            'lightflow_cinematic.output.png_note': 'Review the frames, then choose Save ZIP to keep the numbered PNG files.',
             'lightflow_cinematic.output.camera_required': 'This sequence needs a camera before it can render. Create one from the current view or assign one in Camera.',
             'lightflow_cinematic.output.gif_note': 'GIF uses up to 256 colors and binary transparency.',
             'lightflow_cinematic.output.download_limit': 'Without direct file saving, downloads are limited to 128 MiB.',
@@ -3717,7 +4283,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             'lightflow_cinematic.field.clipping': 'Clipping (Near / Far)',
             'lightflow_cinematic.field.blade_count': 'Aperture Blades',
             'lightflow_cinematic.field.interpolation': 'Interpolation to Next Keyframe',
-            'lightflow_cinematic.info.physical_pending': 'Pose, focal length, lens shift, focus and clipping already reach the render camera. Aperture, shutter, ISO and blades are persisted for the upcoming DOF, motion-blur and physical-exposure passes.',
+            'lightflow_cinematic.info.physical_pending': 'Exposure settings are saved in the camera key. They do not change the preview or render.',
             'lightflow_cinematic.message.camera_created': 'Physical camera created',
             'lightflow_cinematic.message.keyframe_saved': 'Camera keyframe saved at frame {frame}',
             'lightflow_cinematic.message.sequence_complete': 'Cinematic sequence completed: {frames} frames',
@@ -3762,11 +4328,11 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         });
         Language.addTranslations('es', {
             'lightflow_cinematic.montage.title': 'Montaje',
-            'lightflow_cinematic.montage.shots': 'Planos',
-            'lightflow_cinematic.montage.shot': 'Plano',
+            'lightflow_cinematic.montage.shots': 'Tomas',
+            'lightflow_cinematic.montage.shot': 'Toma',
             'lightflow_cinematic.montage.in': 'Entrada (incluida)',
             'lightflow_cinematic.montage.out': 'Salida (excluida)',
-            'lightflow_cinematic.montage.add': 'Añadir plano',
+            'lightflow_cinematic.montage.add': 'Añadir toma',
             'lightflow_cinematic.montage.duplicate': 'Duplicar',
             'lightflow_cinematic.montage.earlier': 'Antes',
             'lightflow_cinematic.montage.later': 'Después',
@@ -3870,8 +4436,8 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             'lightflow_cinematic.background.transparent': 'Transparente',
             'lightflow_cinematic.bitrate.variable': 'Variable',
             'lightflow_cinematic.bitrate.constant': 'Constante',
-            'lightflow_cinematic.output.preview_note': 'Revisa el clip en Blockbench y después guárdalo. Guardarlo no requiere otro render.',
-            'lightflow_cinematic.output.png_note': 'Exporta cada fotograma como PNG en una carpeta.',
+            'lightflow_cinematic.output.preview_note': 'Revisa el vídeo en Blockbench. Guardar como lo copia sin volver a renderizar.',
+            'lightflow_cinematic.output.png_note': 'Revisa los fotogramas y elige Guardar ZIP para conservar los PNG numerados.',
             'lightflow_cinematic.output.camera_required': 'Asigna una cámara o créala desde la vista actual.',
             'lightflow_cinematic.output.gif_note': 'GIF usa hasta 256 colores y transparencia binaria.',
             'lightflow_cinematic.output.download_limit': 'Sin guardado directo, las descargas se limitan a 128 MiB.',
@@ -3899,7 +4465,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             'lightflow_cinematic.field.clipping': 'Recorte (cerca / lejos)',
             'lightflow_cinematic.field.blade_count': 'Láminas de apertura',
             'lightflow_cinematic.field.interpolation': 'Interpolación hasta la siguiente clave',
-            'lightflow_cinematic.info.physical_pending': 'Posición, focal, lente, enfoque y recorte afectan al render. Apertura, obturador, ISO y láminas se guardan para futuros efectos físicos.',
+            'lightflow_cinematic.info.physical_pending': 'Los ajustes de exposición se guardan en la clave de cámara. No cambian la vista previa ni el render.',
             'lightflow_cinematic.message.camera_created': 'Cámara creada',
             'lightflow_cinematic.message.keyframe_saved': 'Clave de cámara guardada en {frame}',
             'lightflow_cinematic.message.sequence_complete': 'Secuencia terminada: {frames} fotogramas',
@@ -3966,6 +4532,13 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         "focus_guide": ["Focus guide","Guía de foco"],
         "guide_distance_in_scene_units_does_not_add_depth_of_field_blur": ["Guide distance in scene units. Does not add depth-of-field blur.","Distancia de guía en unidades de escena. No añade desenfoque de profundidad de campo."],
         "camera_settings": ["Camera settings","Ajustes de cámara"],
+        "vertical_fov": ["Vertical FOV (°)","FOV vertical (°)"],
+        "fov_hint": ["Changes the lens angle at this frame. Use Camera settings for millimeters.","Cambia el ángulo en este fotograma. Usa Ajustes de cámara para editar en milímetros."],
+        "camera_key_at": ["Key at","Clave en"],
+        "camera_unlinked": ["Not in a shot","Sin toma"],
+        "camera_edit_hint": ["Edits add a lens key. Use the viewport eye to preview the shot.","Los ajustes crean una clave de lente. Usa el ojo del visor para ver la toma."],
+        "camera_edit_looking": ["Edits add a lens key. Click the eye again to leave the camera.","Los ajustes crean una clave de lente. Pulsa el ojo otra vez para salir."],
+        "save_camera_key_at": ["Save key at frame","Guardar clave en el fotograma"],
         "animate_in_blockbench": ["Animate in Blockbench","Animar en Blockbench"],
         "recording_frame": ["Recording frame","Encuadre de grabación"],
         "motion": ["motion","movimiento"],
@@ -3977,6 +4550,14 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         "create_sequence": ["Create sequence","Crear secuencia"],
         "add_animation_or_sequence": ["Add animation or sequence","Añadir animación o secuencia"],
         "sequence_actions": ["Sequence actions","Acciones de secuencia"],
+        "update_shot_thumbnail": ["Update thumbnail","Actualizar miniatura"],
+        "shot_delivery_name": ["Delivery filename","Nombre de entrega"],
+        "shot_cast": ["Shot cast","Reparto de la toma"],
+        "shot_layers": ["Shot lights and text","Luces y texto de la toma"],
+        "recover_render": ["Render or resume in folder…","Renderizar o reanudar en carpeta…"],
+        "recovery_spatial_samples": ["Choose a spatial sample preset before starting a recoverable render.","Elige un preset de muestras espaciales antes de iniciar un render recuperable."],
+        "encode_recovered_video": ["Encode video…","Codificar video…"],
+        "recovery_ready": ["All PNG frames are ready and verified.","Todos los fotogramas PNG están listos y verificados."],
         "back_to_animation": ["Back to animation","Volver a animación"],
         "camera_panel": ["Camera panel","Panel de cámara"],
         "show_camera_keyframes": ["Show camera keyframes","Mostrar keyframes de cámara"],
@@ -3992,8 +4573,8 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         "size_preset": ["Size preset","Preset de tamaño"],
         "viewport_actual_size": ["Viewport real size (1x)","Tamaño real del viewport (1x)"],
         "animation_clip": ["Animation clip","Clip de animación"],
-        "start_frame": ["Start frame","Frame inicial"],
-        "duration_frames": ["Duration (frames)","Duración (frames)"],
+        "start_frame": ["Start frame","Fotograma inicial"],
+        "duration_frames": ["Duration (frames)","Duración (fotogramas)"],
         "source_in_s": ["Source in (s)","Entrada del origen (s)"],
         "speed": ["Speed","Velocidad"],
         "loop_source": ["Loop source","Repetir origen"],
@@ -4003,7 +4584,12 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         "track": ["Track","Pista"],
         "timing_source": ["Timing & source","Tiempo y origen"],
         "blend": ["Blend","Mezcla"],
-        "edit_source_keyframes": ["Edit source keyframes","Editar keyframes originales"],
+        "edit_source_keyframes": ["Edit original animation","Editar animación original"],
+        "edit_source_sequence": ["Open source sequence","Abrir secuencia de origen"],
+        "clip_edit_gesture": ["Double-click: edit clip. Right-click: open source.","Doble clic: editar clip. Clic derecho: abrir origen."],
+        "clip_scope": ["Only this clip changes. The source stays intact.","Solo cambia este clip. El origen queda intacto."],
+        "clip_span": ["Sequence frames","Fotogramas en secuencia"],
+        "clip_locked_track": ["Track locked. Choose another track or unlock it first.", "Pista bloqueada. Elige otra pista o desbloquéala primero."],
         "clip_timing_and_blend": ["Clip timing and blend","Tiempo y mezcla del clip"],
         "slip_source": ["Slip source…","Desplazar origen…"],
         "marker_color": ["Marker color","Color de marker"],
@@ -4033,6 +4619,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         "sequence_clips": ["Sequence clips","Clips de secuencia"],
         "expand_or_collapse_sequence_tracks": ["Expand or collapse sequence tracks","Expandir o contraer pistas de secuencia"],
         "sequence_settings": ["Sequence settings","Ajustes de secuencia"],
+        "unlock_a_track_to_add_clip": ["Unlock a track to add a clip.","Desbloquea una pista para añadir un clip."],
         "track_locked_right_click_to_unlock": ["Track locked: right-click to unlock","Pista bloqueada: clic derecho para desbloquear"],
         "fade_in": ["Fade in","Entrada gradual"],
         "fade_out": ["Fade out","Salida gradual"],
@@ -4106,7 +4693,18 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         "orientation_visibility": ["Orientation / visibility","Orientación / visibilidad"],
         "shots": [" shots · "," tomas · "],
         "frames": [" frames · "," fotogramas · "],
-        "choose_a_source_shot_and_add_it_to_the_montage": ["Choose a source shot and add it to the montage.","Elige una toma de origen y añádela al montaje."],
+        "montage_empty": ["Add a sequence as a shot. Trimming it here leaves the sequence intact.","Añade una secuencia como toma. Recortarla aquí no altera la secuencia."],
+        "montage_source": ["Source: frames","Origen: fotogramas"],
+        "montage_shot": ["Shot","Toma"],
+        "montage_scope": ["Trims affect only this shot.","El recorte solo afecta a esta toma."],
+        "montage_lost": ["Source missing. Use Shot actions to replace it.","Falta el origen. Cámbialo en Acciones de toma."],
+        "montage_camera_required": ["Assign a camera to the source sequence first.","Asigna una cámara a la secuencia de origen."],
+        "montage_bad_trim": ["Out must follow In. Allowed boundaries:","La salida debe ir después de la entrada. Límites:"],
+        "montage_too_short": ["A shot is shorter than one output frame. Extend it or lower its speed.","Una toma dura menos de un fotograma de salida. Amplíala o reduce su velocidad."],
+        "montage_total": ["Total","Total"],
+        "montage_auto": ["Auto · compatible codec","Auto · códec compatible"],
+        "transparent_vp9": ["Transparent · VP9 in WebM/MKV only","Transparente · solo VP9 en WebM/MKV"],
+        "replace_shot_source": ["Replace source and reset trim…","Cambiar origen y restablecer recorte…"],
         "adaptive_aa_accumulates_static_scenes_scene_changes_use_current": ["Adaptive AA accumulates static scenes; scene changes use current-frame samples.","El AA adaptativo acumula escenas estáticas; si cambia la escena, usa muestras del fotograma actual."],
         "adaptive_2x": ["Adaptive 2x","Adaptativo 2x"],
         "adaptive_4x": ["Adaptive 4x","Adaptativo 4x"],
@@ -4128,6 +4726,10 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         "close": ["Close","Cerrar"],
         "generation_progress": ["Generation progress","Progreso de generación"],
         "temporary_preview_save_to_keep_it": ["Temporary preview · Save to keep it","Vista temporal · Guarda para conservarla"],
+        "pick_save_location": ["Choose a folder you can write to, such as Videos.", "Elige una carpeta donde puedas guardar, como Vídeos."],
+        "clip_writing": ["Saving the recording…", "Guardando el vídeo…"],
+        "clip_retry_save": ["Not saved. Try Save As in another folder.", "No se guardó. Usa Guardar como en otra carpeta."],
+        "montage_preview": ["Render preview…", "Renderizar vista previa…"],
         "save_zip": ["Save ZIP…","Guardar ZIP…"],
         "saved": ["Saved · ","Guardado · "],
         "lens_preset": ["Lens preset","Preset de lente"],
@@ -4139,7 +4741,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         "sensor_proportions": ["Sensor proportions","Proporciones del sensor"],
         "view_height_units": ["View height (units)","Altura de vista (unidades)"],
         "focus_distance_units": ["Focus distance (units)","Distancia de foco (unidades)"],
-        "this_value_is_saved_for_physical_rendering_preview_and_current_r": ["This value is saved for physical rendering. Preview and current render do not apply anamorphic squeeze yet.","Este valor se guarda para el render físico. La vista y el render actual todavía no aplican la compresión anamórfica."],
+        "this_value_is_saved_for_physical_rendering_preview_and_current_r": ["Saved in the camera key. Anamorphic squeeze does not change the preview or render.","Se guarda en la clave de cámara. La compresión anamórfica no cambia la vista previa ni el render."],
         "step": ["Step","Escalonada"],
         "linear": ["Linear","Lineal"],
         "smooth": ["Smooth","Suave"],
@@ -4159,6 +4761,16 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         "viewport_recording": ["Viewport recording","Grabación del viewport"],
         "records_the_viewport_and_its_active_render_frame_no_sequence_or": ["Records the viewport and its active Render Frame. No sequence or camera objects are created.","Graba el viewport y su Render Frame activo. No crea secuencias ni objetos de cámara."],
         "advanced_settings": ["Advanced settings…","Ajustes avanzados…"],
+        "sampling_quality": ["Sampling quality","Calidad de muestreo"],
+        "folder_timing": ["Timing","Tiempo"],
+        "folder_format_size": ["Format & image","Formato e imagen"],
+        "folder_camera_assignment": ["Shot camera","Cámara de la toma"],
+        "folder_framing": ["Framing","Encuadre"],
+        "folder_animation_source": ["Source animation","Animación de origen"],
+        "folder_preview_tools": ["Preview & tools","Vista previa y herramientas"],
+        "folder_delivery": ["File & video","Archivo y video"],
+        "folder_review": ["After recording","Después de grabar"],
+        "folder_last_recording": ["Last recording","Última grabación"],
         "record_viewport": ["Record viewport","Grabar viewport"],
         "record_shot": ["Record shot","Grabar toma"],
         "shot": ["Shot","Toma"],
@@ -4233,18 +4845,6 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             : {type:'select',value:activeTab,options:Object.fromEntries(tabs.map(([id,name])=>[id,name]))}};
         Object.entries(fields).forEach(([key,field]) => {
             const tab = tabForField(key);
-            if(key==='shot_tools'){
-                form._add_shot={type:'action_button',semantic_button:true,text:translate('lightflow_cinematic.montage.add','Add shot'),icon:'add',condition:result=>(result[tabKey]||activeTab)===tab,click:()=>field.click(0)};
-                form[key]={type:'action_button',semantic_button:true,text:cinematicUI("shot_actions"),icon:'more_horiz',condition:result=>(result[tabKey]||activeTab)===tab&&result.clip_id!=='__empty__',click:event=>{
-                    const id=montageDialog?.getFormResult?.().clip_id,clips=readDocument().montage.clips,index=clips.findIndex(clip=>clip.id===id);
-                    if(index<0)return;
-                    new Menu([{name:translate('lightflow_cinematic.montage.duplicate','Duplicate'),icon:'content_copy',click:()=>field.click(1)},
-                        {name:translate('lightflow_cinematic.montage.earlier','Earlier'),icon:'arrow_upward',condition:()=>index>0,click:()=>field.click(2)},
-                        {name:translate('lightflow_cinematic.montage.later','Later'),icon:'arrow_downward',condition:()=>index<clips.length-1,click:()=>field.click(3)},
-                        '_',{name:translate('lightflow_cinematic.montage.remove','Remove'),icon:'remove',click:()=>field.click(4)}]).open(event);
-                }};
-                return;
-            }
             if(key==='resolution')form._resolution_preset=cinematicSelect({label:cinematicUI("size_preset"),value:'custom',options:cinematicResolutionPresetOptions(true),condition:result=>(result[tabKey]||activeTab)===tab});
             if(key==='resolution')form._resolution_factor={...cinematicResolutionFactorField(),condition:result=>(result[tabKey]||activeTab)===tab&&result._resolution_preset==='factor'};
             const condition = field.condition;
@@ -4300,9 +4900,139 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         applyResolutionScalePreset(form, dialog, {presetKey: '_resolution_preset'});
     }
 
+    let nativeCinemaReturn=null,nativeCinemaCurvesDialog=null,nativeSequenceInspector=null;
+    const CINEMATIC_CLIP_TRACK_HEIGHT=48, CINEMATIC_THUMB_TRACK_HEIGHT=64, nativeSequenceZoom=new WeakMap();
+    let cinematicTimelineThumbnails=false;
+    let syncNativeSequenceForm=null;
+    function syncNativeSequenceInspector(editor=cinematicSequencerVue) {syncNativeSequenceForm?.(editor);}
+    function mountNativeSequenceInspector(){
+        const es=String(window.Language?.code||'').startsWith('es'),t=(en,sp)=>es?sp:en;
+        const design=window.LightManagerUI?.formDesign;
+        const shared=!!design&&['custom_checkbox','combo_slider','action_button','bar_display'].every(hasLightflowFormType);
+        let entry=null,signature='',staged=null,hydrating=false;
+        const timingFields=['start_frame','duration_frames'];
+        const ready=()=>!!entry&&!activeRenderJob;
+        const hasClip=()=>!!entry?.clip;
+        const shotActions=()=>!!entry&&!entry.multiple&&(!entry.clip||entry.clip.type==='sequence');
+        const editable=()=>hasClip()&&!entry.locked;
+        const canOpenCamera=()=>shotActions()&&!!entry.shot.camera_id;
+        const canOpenMenu=()=>hasClip()||shotActions();
+        const noClipEdit=()=>!hasClip()||entry.locked||!!activeRenderJob;
+        const apply=(key,value,target=entry)=>{
+            if(noClipEdit()||!target?.clip||target.project!==getActiveProject()||target.q.id!==entry.q.id||target.clip.id!==entry.clip.id)return;
+            if(Number.isInteger(value)&&value>=(key==='duration_frames'?1:0)&&updateSequenceClips(target.q.id,[{id:target.clip.id,[key]:value}])){
+                cinematicSequencerVue?.sync();Animator.preview();
+            }
+        };
+        const source=()=>{if(ready()&&hasClip())openSequenceClipSource(entry.q.id,entry.clip.id);};
+        const camera=()=>{
+            if(!ready()||!entry.shot.camera_id)return;
+            const {shot,q}=entry;
+            if(shot.id!==q.id)source();
+            getCameraElementById(shot.camera_id)?.select();
+            cinematicCameraPanel?.fold(false);cinematicCameraPanel?.update();
+        };
+        const field=(key,en,sp,icon,min)=>({
+            type:'combo_slider',label:t(en,sp),unit:'f',icon,min,max:240,step:1,value:min,allow_higher:true,
+            full_track:true,slider_fill:true,show_condition:editable,condition:editable,
+            color:'var(--color-accent)',
+            onBefore:()=>{if(!hydrating&&!noClipEdit())staged={key,target:entry};},
+            onAfter:()=>{
+                if(staged?.key!==key)return;
+                const {target}=staged;staged=null;
+                const control=nativeSequenceInspector?.form?.form_data[key];
+                if(control)apply(key,Number(control.getValue()),target);
+                signature='';syncNativeSequenceInspector();
+            },
+            onCancel:()=>{staged=null;signature='';syncNativeSequenceInspector();}
+        });
+        const action=(en,sp,icon,condition,click)=>({type:'action_button',semantic_button:true,title:t(en,sp),icon,
+            button_size:'26px',background:'var(--color-button)',condition,show_condition:condition,click});
+        const showActions=event=>{
+            if(!ready()||!canOpenMenu())return;
+            const target=entry,items=[];
+            const available=()=>ready()&&entry.project===target.project&&entry.q.id===target.q.id&&entry.clip?.id===target.clip?.id;
+            const add=(id,en,sp,icon,run)=>items.push({id,name:t(en,sp),icon,click:()=>{if(available())run();}});
+            if(hasClip()){
+                if(!target.locked)add('clip_blend','Timing and blend','Tiempo y mezcla','tune',()=>openSequenceClipProperties(target.q.id,target.clip.id));
+                add('clip_source','Open source','Abrir origen','open_in_new',source);
+            }
+            if(shotActions()){
+                if(items.length)items.push('_');
+                add('shot_cast','Cast','Reparto','group',()=>openShotCast(target.shot.id));
+                add('shot_layers','Lights & text','Luces y texto','lightbulb',()=>openShotLayers(target.shot.id));
+            }
+            new Menu('lf_sequence_inspector_actions',items).open(event.currentTarget);
+        };
+        const nativeFallback={data(){return {name:''};},template:'<div class="lf-cine-selection-fallback">{{name}}</div>'};
+        nativeSequenceInspector=new Panel('lightflow_cinematic_selection',{
+            name:t('Sequence inspector','Inspector de secuencia'),icon:'tune',growable:false,resizable:false,insert_before:'outliner',
+            condition:()=>cinematicSequencePreview&&Project?.mode==='animate'&&!!getSequence(readDocumentView()),
+            default_position:{slot:'right_bar',height:270,sidebar_index:0,folded:false},
+            ...(shared?{form:window.LightManagerUI.prepareForm({
+                target:design.subsection({icon:'movie',value:'',separator:false,leading_line_width:'0px',condition:canOpenMenu,show_condition:canOpenMenu}),
+                camera:action('Edit camera','Editar cámara','videocam',canOpenCamera,camera),
+                more:action('Clip and shot actions','Acciones de clip y plano','more_horiz',canOpenMenu,showActions),
+                locked:{type:'bar_display',icon:'lock',value:t('Track locked','Pista bloqueada'),expand:true,condition:()=>hasClip()&&entry.locked,show_condition:()=>hasClip()&&entry.locked},
+                start_frame:field('start_frame','Start','Inicio','first_page',0),
+                duration_frames:field('duration_frames','Duration','Duración','timelapse',1),
+                hint:{type:'bar_display',icon:'info',paragraph:true,expand:true,value:'',color:'var(--color-subtle_text)',
+                    condition:()=>!!entry&&!hasClip(),show_condition:()=>!!entry&&!hasClip()}
+            })}:{component:nativeFallback})
+        });
+        const form=nativeSequenceInspector.form;
+        if(form){
+            const {target,camera,more}=form.form_data;
+            const header=window.document.createElement('div');header.className='lf-cine-inspector-heading';
+            target.bar.before(header);header.append(target.bar,camera.bar,more.bar);
+        }
+        form?.on('input',({result,changed_keys})=>{
+            if(hydrating||!changed_keys?.length)return;
+            if(staged||noClipEdit())return;
+            for(const key of timingFields)if(changed_keys.includes(key))apply(key,Number(result[key]));
+        });
+        syncNativeSequenceForm=editor=>{
+            if(!cinematicSequencePreview){entry=null;staged=null;signature='';return;}
+            const project=getActiveProject(),doc=readDocumentView(),q=getSequence(doc);
+            const ids=editor?.sequenceId===q?.id?editor?.selectedIds||[]:[];
+            const clip=ids.length===1?q?.clips.find(c=>c.id===ids[0]):null;
+            const shot=(clip?.type==='sequence'?getSequence(doc,clip.source_id):null)||q;
+            const view=editor?.tracks.flatMap(track=>track.clips).find(c=>c.id===clip?.id);
+            entry=q?{project,q,clip,shot,multiple:ids.length>1,name:ids.length>1?ids.length+' '+t('selected clips','clips seleccionados'):view?.name||clip?.name||q.name,
+                locked:!!clip&&sequenceTrackState(q,clip.track).locked}:null;
+            if(staged&&(staged.target.project!==project||staged.target.q.id!==q?.id||staged.target.clip.id!==clip?.id))staged=null;
+            const next=JSON.stringify([project?.uuid,q?.id,entry?.name,clip?.id,clip?.start_frame,clip?.duration_frames,entry?.locked,shot?.camera_id,!!activeRenderJob]);
+            if(next===signature||staged)return;signature=next;
+            if(!form){if(nativeSequenceInspector.vue)nativeSequenceInspector.vue.name=entry?.name||'';return;}
+            hydrating=true;
+            try{
+                form.form_data.target?.setValue?.(clip?t('Clip timing','Tiempo del clip'):t('Shot','Plano'),false);
+                form.form_data.hint?.setValue?.(entry?.multiple?t('Select one clip to edit its timing.','Selecciona un solo clip para editar su tiempo.'):t('Select a clip to edit its timing.','Selecciona un clip para editar su tiempo.'),false);
+                for(const key of timingFields)if(clip){
+                    const control=form.form_data[key];
+                    const span=Math.max(1,q.end_frame-q.start_frame);
+                    const max=Math.max(control.settings.min+1, key==='start_frame'?span-clip.duration_frames:span-clip.start_frame,clip[key]);
+                    control.settings.max=max;control.rangeInput.max=max;
+                    control.setValue(clip[key],false);
+                }
+                form.updateValues({cause:'update_value'});form.update();
+                form.node.inert=!!activeRenderJob;
+            }finally{hydrating=false;}
+        };
+        cinematicNativeTimelinePatches.push({delete(){syncNativeSequenceForm=null;staged=null;nativeSequenceInspector?.delete();nativeSequenceInspector=null;}});
+    }
     function setCinematicSequencePreview(value) {
+        if(!value)cinematicToolsPopover?.close();
+        if(!!value===cinematicSequencePreview){if(value){Timeline.vue?.$forceUpdate?.();cinematicSequencerVue?.sync?.();refreshCinemaLayerConsumers();}return;}
+        const vue=Timeline.vue, body=window.document?.getElementById('timeline_body');
+        if(value){nativeCinemaReturn={project:getActiveProject(),state:captureRestoreState(),size:vue?.size,keys:[...(Timeline.selected||[])],graph:!!vue?.graph_editor_open,scrollLeft:body?.scrollLeft||0,scrollTop:body?.scrollTop||0};}
+        const returning=!value&&nativeCinemaReturn?.project===getActiveProject()?nativeCinemaReturn:null;
+        if(!value)nativeCinemaReturn=null;
         pauseCinematicPlayback();
-        if (cinematicSequencePreview && !value) cinematicCompositionFrame = Timeline.time;
+        if (cinematicSequencePreview && !value) {
+            cinematicCompositionFrame = Timeline.time;
+            const project=getActiveProject();if(project&&vue&&body)nativeSequenceZoom.set(project,{size:vue.size,left:body.scrollLeft});
+        }
         cinematicSequencePreview = !!value;
         cinematicCompositionPlan = null;
         if(cinematicSequencePreview&&Timeline.vue?.graph_editor_open){Timeline.vue.graph_editor_open=false;BarItems.timeline_graph_editor?.set?.(false);}
@@ -4322,8 +5052,30 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             }}finally{syncingCameraElements=syncing;}
         }
         Animator.preview(false); showActiveCameraTimelineTrack({select:false});
+        window.update_light_element_callback?.({immediate:true,scene:true,shadows:true});
         Transformer?.updateSelection?.();
-        if(cinematicSequencePreview){const reset=()=>{const body=window.document?.getElementById('timeline_body');if(body)body.scrollTop=0;};reset();Vue.nextTick(reset);}
+        if(cinematicSequencePreview){
+            const project=getActiveProject(),zoom=nativeSequenceZoom.get(project);
+            Vue.nextTick(()=>{
+                if(!cinematicSequencePreview||getActiveProject()!==project||!vue||!body)return;
+                const width=Math.max(80,body.clientWidth-vue.head_width-32);
+                const fit=width/Math.max(1,sequence?sequence.source_start_seconds+sequenceSourceDurationSeconds(sequence):1);
+                vue.size=zoom?.size??clamp(fit,24,300);
+                vue.updateTimecodes?.();body.scrollTop=0;body.scrollLeft=zoom?.left??0;cinematicSequencerVue?.sync();
+            });
+        }
+        nativeSequenceInspector?.update();
+        syncNativeSequenceInspector();
+        if(returning){
+            if(typeof unselectAll==='function') unselectAll();
+            restoreEvaluationState(returning.state);
+            if(vue){if(returning.size!=null)vue.size=returning.size;vue.updateTimecodes?.();vue.graph_editor_open=returning.graph;BarItems.timeline_graph_editor?.set?.(returning.graph);}
+            for(const key of returning.keys)if(key?.animator?.keyframes?.includes(key)){key.selected=true;if(!Timeline.selected.includes(key))Timeline.selected.push(key);}
+            Vue.nextTick(()=>{if(cinematicSequencePreview||returning.project!==getActiveProject())return;const n=window.document?.getElementById('timeline_body');if(n){n.scrollLeft=returning.scrollLeft;n.scrollTop=returning.scrollTop;}});
+        }
+        Toolbars.timeline?.update?.();
+        cinematicLibraryRenderPatch?.sync?.();
+        Timeline.vue?.$forceUpdate?.();
         cinematicSequencerVue?.sync?.();
         cinematicCameraPathSignature = '';
         dispatchCinematicEvent('lightflow_cinematic_ui_changed',{});
@@ -4340,28 +5092,70 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
     }
 
     function openSequenceClipProperties(sequenceId, clipId) {
-        const seq=getSequence(readDocumentView(),sequenceId),clip=seq?.clips.find(item=>item.id===clipId);if(!clip)return;
-        new Dialog({id:'lightflow_cinematic_clip',title:cinematicUI("animation_clip"),width:520,
+        const project = getActiveProject();
+        const seq = getSequence(readDocumentView(), sequenceId), clip = seq?.clips.find(item => item.id === clipId);
+        if (!clip || sequenceTrackState(seq, clip.track).locked) return;
+        const describe = values => {
+            const start = seq.start_frame + Math.max(0, Math.round(finite(values.start_frame, clip.start_frame)));
+            const length = Math.max(1, Math.round(finite(values.duration_frames, clip.duration_frames)));
+            const time = formatDurationSeconds(length / frameRateValue(seq.frame_rate));
+            return cinematicUI('clip_span') + ' ' + start + '–' + (start + length - 1) + ' · ' + time + '. ' + cinematicUI('clip_scope');
+        };
+        let dialog;
+        dialog = new Dialog({id:'lightflow_cinematic_clip', title:cinematicUI('animation_clip'), width:520,
             form:(window.LightManagerUI?.prepareForm || (form => form))(cinematicTabbedForm({
                 source:hasLightflowFormType('bar_display')?{type:'bar_display',value:clip.name,icon:clip.type==='sequence'?'theaters':'movie',expand:true}:{type:'info',text:clip.name},
-                start_frame:cinematicSlider({density:'compact',full_track:false,compact:false,label:cinematicUI("start_frame"),icon:'first_page',value:clip.start_frame,min:0,max:Math.max(240,seq.end_frame),allow_higher:true,step:1},0),
-                duration_frames:cinematicSlider({density:'compact',full_track:false,compact:false,label:cinematicUI("duration_frames"),icon:'timelapse',value:clip.duration_frames,min:1,max:Math.max(240,seq.end_frame),allow_higher:true,step:1},24),
-                source_start_seconds:cinematicSlider({density:'compact',full_track:false,compact:false,label:cinematicUI("source_in_s"),icon:'start',value:clip.source_start_seconds,min:0,max:Math.max(10,clip.source_start_seconds),allow_higher:true,step:.01},0),
-                speed:cinematicSlider({density:'compact',full_track:false,compact:false,label:cinematicUI("speed"),icon:'speed',value:clip.speed,min:.01,max:4,allow_higher:true,step:.01},1),
+                clip_span:{type:'info',text:describe(clip)},
+                start_frame:cinematicSlider({label:cinematicUI("start_frame"),icon:'first_page',value:clip.start_frame,min:0,max:Math.max(240,seq.end_frame),allow_higher:true,step:1},0),
+                duration_frames:cinematicSlider({label:cinematicUI("duration_frames"),icon:'timelapse',value:clip.duration_frames,min:1,max:Math.max(240,seq.end_frame),allow_higher:true,step:1},clip.duration_frames),
+                source_start_seconds:cinematicSlider({label:cinematicUI("source_in_s"),icon:'start',value:clip.source_start_seconds,min:0,max:Math.max(10,clip.source_start_seconds),allow_higher:true,step:.01},0),
+                speed:cinematicSlider({label:cinematicUI("speed"),icon:'speed',value:clip.speed,min:.01,max:4,allow_higher:true,step:.01},1),
                 loop:{type:hasLightflowFormType('custom_checkbox')?'custom_checkbox':'checkbox',label:cinematicUI("loop_source"),icon_on:'repeat_on',icon_off:'repeat',layout:'space_between',value:clip.loop},
-                weight:cinematicSlider({density:'compact',full_track:false,compact:false,label:cinematicUI("weight"),icon:'opacity',value:clip.weight,min:0,max:1,step:.01},1),
-                fade_in_frames:cinematicSlider({density:'compact',full_track:false,compact:false,label:cinematicUI("fade_in_frames"),icon:'trending_up',value:clip.fade_in_frames,min:0,max:clip.duration_frames,step:1},0),
-                fade_out_frames:cinematicSlider({density:'compact',full_track:false,compact:false,label:cinematicUI("fade_out_frames"),icon:'trending_down',value:clip.fade_out_frames,min:0,max:clip.duration_frames,step:1},0),
+                weight:cinematicSlider({label:cinematicUI("weight"),icon:'opacity',value:clip.weight,min:0,max:1,step:.01},1),
+                fade_in_frames:cinematicSlider({label:cinematicUI("fade_in_frames"),icon:'trending_up',value:clip.fade_in_frames,min:0,max:clip.duration_frames,step:1},0),
+                fade_out_frames:cinematicSlider({label:cinematicUI("fade_out_frames"),icon:'trending_down',value:clip.fade_out_frames,min:0,max:clip.duration_frames,step:1},0),
                 track:cinematicSelect({label:cinematicUI("track"),value:String(clip.track),options:Object.fromEntries(Array.from({length:Math.min(64,Math.max(clip.track+2,...seq.clips.map(item=>item.track+2)))},(_,index)=>[String(index),cinematicUI("track")+' '+(index+1)]))})
-            },[['timing',cinematicUI("timing_source"),'schedule'],['blend',cinematicUI("blend"),'blender']], '_clip_tab','timing',key=>key==='source'?null:['weight','fade_in_frames','fade_out_frames'].includes(key)?'blend':'timing')),onConfirm(form){updateSequenceClips(seq.id,[{...form,id:clip.id,track:Number(form.track),blend_window:form.fade_in_frames!==clip.fade_in_frames||form.fade_out_frames!==clip.fade_out_frames?null:clip.blend_window}]);Animator.preview();}
-        }).show();
+            }, [['timing',cinematicUI('timing_source'),'schedule'], ['blend',cinematicUI('blend'),'blender']],
+            '_clip_tab','timing',key => ['source','clip_span'].includes(key) ? null :
+                ['weight','fade_in_frames','fade_out_frames'].includes(key) ? 'blend' : 'timing')),
+            onFormChange(form) {
+                dialog?.form?.form_data?.clip_span?.setValue?.(describe(form));
+            },
+            onConfirm(form) {
+                if (project !== getActiveProject() || activeRenderJob) return false;
+                const change = {id: clip.id, track: Number(form.track ?? clip.track)};
+                if (sequenceTrackState(seq, change.track).locked) {
+                    Blockbench.showQuickMessage(cinematicUI('clip_locked_track'));
+                    return false;
+                }
+                for (const key of ['start_frame','duration_frames','source_start_seconds','speed','loop','weight','fade_in_frames','fade_out_frames']) {
+                    if (form[key] != null && form[key] !== clip[key]) change[key] = form[key];
+                }
+                if ('fade_in_frames' in change || 'fade_out_frames' in change) change.blend_window = null;
+                if (updateSequenceClips(seq.id,[change])) Animator.preview();
+            }
+        });
+        dialog.show();
     }
 
+    function captureCinematicClipThumbnail(sequenceId, clip) {
+        if(activeRenderJob||clip?.type!=='sequence')return;
+        const es=String(window.Language?.code||'').startsWith('es');
+        pauseCinematicPlayback();
+        updateShotThumbnail(clip.source_id,undefined,{id:sequenceId,clipId:clip.id}).then(ok=>{
+            if(!ok)return;
+            cinematicSequencerVue?.sync();
+            Blockbench.showQuickMessage(es?'Miniatura actualizada':'Thumbnail updated');
+        }).catch(showCinematicError);
+    }
     function sequenceClipMenu(sequenceId, clip, event) {
         const selection=()=>selectedSequenceClips(sequenceId,clip.id),editable=()=>selection().filter(item=>!sequenceTrackState(getSequence(readDocumentView(),sequenceId),item.track).locked);
         new Menu([
-            {name:cinematicUI(clip.type==='linked_animation'?'open_linked_clip_source':'edit_source_keyframes'),icon:'movie',click:()=>openSequenceClipSource(sequenceId,clip.id)},
-            {name:cinematicUI("clip_timing_and_blend"),icon:'tune',condition:()=>editable().length>0,click:()=>openSequenceClipProperties(sequenceId,clip.id)},
+            {name:cinematicUI("clip_timing_and_blend"),icon:'tune',condition:()=>editable().some(item=>item.id===clip.id),click:()=>openSequenceClipProperties(sequenceId,clip.id)},
+            {name:cinematicUI(clip.type==='linked_animation'?'open_linked_clip_source':clip.type==='sequence'?'edit_source_sequence':'edit_source_keyframes'),icon:clip.type==='sequence'?'theaters':'movie',click:()=>openSequenceClipSource(sequenceId,clip.id)},
+            {name:String(window.Language?.code||'').startsWith('es')?'Capturar miniatura':'Capture thumbnail',icon:'photo_camera',
+                condition:()=>!activeRenderJob&&clip.type==='sequence'&&!!getSequence(readDocumentView(),clip.source_id)?.camera_id,
+                click:()=>captureCinematicClipThumbnail(sequenceId,clip)},
             {name:cinematicUI("slip_source"),icon:'swap_horiz',condition:()=>editable().length===selection().length,click:()=>openSequenceSlipDialog(sequenceId,selection().map(item=>item.id))},
             {name:cinematicUI("marker_color"),icon:'palette',children:cinematicClipColorItems(sequenceId,clip)},
             '_',{name:cinematicUI("copy_selected_clips"),icon:'content_copy',click:()=>copySequenceClips(sequenceId,selection().map(item=>item.id))},
@@ -4403,20 +5197,22 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         const create = {name:cinematicUI("create_animation_in_blockbench"),icon:'add',click(){setCinematicSequencePreview(false);BarItems.add_animation?.trigger();}};
         const anchor = event?.currentTarget || event;
         openViewportLibraryMenu(entries, entries.length ? ['_', create] : [create], anchor, {
-            scrollItems, search:true, focusSearch:true, placeholder:cinematicUI("search_clip_sources")
+            scrollItems, search:scrollItems.length>8, focusSearch:true, placeholder:cinematicUI("search_clip_sources")
         });
     }
 
     function mountCinematicSequencer() {
+        if(cinemaDesk)return; // Cinema owns its own panel; never replace native Timeline.vue.render.
         const native=window.Timeline?.vue;
         if(!native?.$options.render||!window.Vue||!window.Modes?.animate)return;
         if(cinematicTimelineRenderPatch?.owner===native)return;
         cinematicTimelineRenderPatch?.delete();
         const component={
             name:'LightflowSequenceTracks',
-            data(){return {sequenceId:'',name:'',tracks:[],size:300,head:240,time:0,preview:false,selected:'',selectedIds:[],snapFrame:null,frameSeconds:1/24,start:0,end:1,busy:false,expanded:true};},
+            data(){return {sequenceId:'',name:'',tracks:[],size:300,head:240,time:0,preview:false,selected:'',selectedIds:[],snapFrame:null,frameSeconds:1/24,start:0,end:1,busy:false,expanded:true,thumbnails:false};},
             mounted(){cinematicSequencerVue=this;cinematicSequencerNode=this.$el;this.sync();},
-            beforeDestroy(){if(cinematicSequencerVue===this){cinematicSequencerVue=null;cinematicSequencerNode=null;}},
+            beforeDestroy(){if(cinematicSequencerVue===this){cinematicSequencerVue=null;cinematicSequencerNode=null;syncNativeSequenceInspector(null);}},
+            watch:{selectedIds(){syncNativeSequenceInspector(this);}},
             methods:{
                 sync(){
                     const document=readDocumentView(),seq=getSequence(document);
@@ -4424,6 +5220,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                         if(this.sequenceId||this.tracks.length){this.sequenceId='';this.name='';this.tracks=[];this.selectedIds=[];this.selected='';this.snapFrame=null;}
                         return;
                     }
+                    this.thumbnails=cinematicTimelineThumbnails&&seq.clips.some(clip=>clip.type==='sequence');
                     const animations=new Map(getCinematicAnimations().map(animation=>[animation.uuid,animation]));
                     const sequences=new Map(document.sequences.map(sequence=>[sequence.id,sequence]));
                     const keyMarkers=new Map();
@@ -4446,16 +5243,37 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                         if(!keyMarkers.has(markerKey))keyMarkers.set(markerKey,cinematicClipKeyMarkers(animation,clip,rate,seq.playback_rate));
                         tracks[clip.track].clips.push({...clip,name:instanceName?name+' · '+instanceName:name,missing:!source,ink:cinematicClipColor(clip.color),
                             left:seq.source_start_seconds+clip.start_frame*seconds,width:clip.duration_frames*seconds,
+                            thumbnail:this.thumbnails&&clip.type==='sequence'?source?.thumbnail||'':'',
                             keys:keyMarkers.get(markerKey),blendShape:cinematicClipBlendShape(clip),
                             locked:tracks[clip.track].locked,inactive:tracks[clip.track].inactive,
                             fadeIn:clamp((clip.fade_in_frames-(clip.blend_window?.offset_frames||0))/clip.duration_frames,0,1)*100,
                             fadeOut:clamp(((clip.blend_window?.offset_frames||0)+clip.duration_frames-(clip.blend_window?.duration_frames||clip.duration_frames)+clip.fade_out_frames)/clip.duration_frames,0,1)*100
                         });
                     }
+                    // Keep authored cut/blend markers attached to their incoming clip even across auto-lanes.
+                    const groups=new Map(),perLane=tracks.map(()=>[]);
+                    for(const track of tracks)if(!track.inactive)for(const clip of track.clips){
+                        const key=clip.mix_track??clip.track;if(!groups.has(key))groups.set(key,[]);groups.get(key).push(clip);
+                    }
+                    for(const group of groups.values()){
+                        const owners=new Map(group.map(c=>[c.id,c.track]));
+                        for(const join of cinematicTrackJoins({clips:group},seq.source_start_seconds,seconds))perLane[owners.get(join.clipId)].push(join);
+                    }
+                    for(const track of tracks){
+                        track.joins=perLane[track.id];
+                        const byClip=new Map(track.joins.map(join=>[join.clipId,join]));
+                        for(const clip of track.clips){const join=byClip.get(clip.id);clip.joinKind=join?.kind;clip.joinDescription=this.joinLabel(join);}
+                    }
                     this.tracks=tracks;
                     const body=window.document.getElementById('timeline_body_inner');
                     for(const animator of Timeline.animators){const row=body?.querySelector(`[uuid="${animator.uuid}"]`);row?.classList.toggle('lf-cine-camera-keys',animator.type==='lightflow_camera_timeline');}
-                    body?.classList.toggle('lf-cine-composing',this.preview);
+                    body?.classList.toggle('lf-cine-composing',this.preview);syncNativeSequenceInspector(this);
+                },
+                joinLabel(join){
+                    if(!join)return '';
+                    const es=String(window.Language?.code||'').startsWith('es');
+                    if(join.kind==='cut')return es?'Corte directo':'Hard cut';
+                    return (join.kind==='blend'?(es?'Mezcla':'Blend'):(es?'Solape':'Overlap'))+' · '+join.frames+' f';
                 },
                 mode(value){if(!this.busy)setCinematicSequencePreview(value);},
                 add(track,event){if(!this.busy)sequenceAddClipMenu(track,event);},
@@ -4508,18 +5326,22 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                     event.currentTarget.closest('.lf-cine-clip')?.focus();if(clip.locked)return;pauseCinematicPlayback();
                     const clips=edge==='move'?selectedSequenceClips(this.sequenceId).filter(item=>!sequenceTrackState(getSequence(readDocumentView()),item.track).locked):[clip];
                     Undo.initEdit({[CINEMATIC_UNDO_ASPECT]:true});
-                    cinematicSequencerDrag={sequenceId:this.sequenceId,clip:{...clip},clips:deepClone(clips),x:event.clientX,y:event.clientY,edge,pointerId:event.pointerId,target:event.currentTarget,changed:false,scrollStart:window.document.getElementById('timeline_body')?.scrollLeft||0,scrollRAF:null};
+                    cinematicSequencerDrag={sequenceId:this.sequenceId,clip:{...clip},clips:deepClone(clips),trackHeight:this.thumbnails?CINEMATIC_THUMB_TRACK_HEIGHT:CINEMATIC_CLIP_TRACK_HEIGHT,x:event.clientX,y:event.clientY,edge,pointerId:event.pointerId,target:event.currentTarget,changed:false,scrollStart:window.document.getElementById('timeline_body')?.scrollLeft||0,scrollRAF:null};
                     try{event.currentTarget.setPointerCapture(event.pointerId);}catch(_){}
                 }
             },
-            template:`<li v-show="preview" class="animator lf-cine-sequencer" tabindex="0" role="region" aria-label="${cinematicUI("sequence_clips")}" @keydown="editorShortcut($event)" @mousedown.stop @contextmenu.prevent.stop="sequenceMenu($event)"><div class="animator_head_bar"><div class="channel_head" :style="{width:head+'px',left:'0px'}" @dblclick.stop="expanded=!expanded"><button type="button" class="text_button" :aria-expanded="String(expanded)" aria-label="${cinematicUI("expand_or_collapse_sequence_tracks")}" @click.stop="expanded=!expanded" @keydown.enter.prevent.stop="expanded=!expanded" @keydown.space.prevent.stop="expanded=!expanded"><i aria-hidden="true" class="icon-open-state fa" :class="expanded?'fa-angle-down':'fa-angle-right'"></i></button><dynamic-icon icon="theaters" /><span class="timeline_animator_name" :title="name">{{name}}</span><button type="button" class="text_button" @click.stop="settings" @keydown.enter.prevent.stop="settings" @keydown.space.prevent.stop="settings" title="${cinematicUI("sequence_settings")}" aria-label="${cinematicUI("sequence_settings")}"><i class="material-icons" aria-hidden="true">more_horiz</i></button></div><div class="keyframe_section" @click.self="seek($event)"></div></div>
+            template:`<li v-show="preview" class="animator lf-cine-sequencer" :class="{'lf-cine-thumbnails':thumbnails}" tabindex="0" role="region" aria-label="${cinematicUI("sequence_clips")}" @keydown="editorShortcut($event)" @mousedown.stop @contextmenu.prevent.stop="sequenceMenu($event)"><div class="animator_head_bar"><div class="channel_head" :style="{width:head+'px',left:'0px'}" @dblclick.stop="expanded=!expanded"><button type="button" class="text_button" :aria-expanded="String(expanded)" aria-label="${cinematicUI("expand_or_collapse_sequence_tracks")}" @click.stop="expanded=!expanded" @keydown.enter.prevent.stop="expanded=!expanded" @keydown.space.prevent.stop="expanded=!expanded"><i aria-hidden="true" class="icon-open-state fa" :class="expanded?'fa-angle-down':'fa-angle-right'"></i></button><dynamic-icon icon="theaters" /><span class="timeline_animator_name" :title="name">{{name}}</span><button type="button" class="text_button" @click.stop="settings" @keydown.enter.prevent.stop="settings" @keydown.space.prevent.stop="settings" title="${cinematicUI("sequence_settings")}" aria-label="${cinematicUI("sequence_settings")}"><i class="material-icons" aria-hidden="true">more_horiz</i></button></div><div class="keyframe_section" @click.self="seek($event)"></div></div>
                 <template v-if="expanded"><div v-for="track in tracks" :key="track.id" class="animator_channel_bar lf-cine-track"><div class="channel_head" :style="{width:head+'px',left:'0px'}" @contextmenu.prevent.stop="trackMenu(track,$event)">
                     <button class="text_button" :class="{enabled:track.muted}" :aria-pressed="String(track.muted)" @click.stop="trackToggle(track,'muted')" title="${cinematicUI("mute_track")}"><i class="material-icons">{{track.muted?'volume_off':'volume_up'}}</i></button>
                     <button class="text_button" :class="{enabled:track.solo}" :aria-pressed="String(track.solo)" @click.stop="trackToggle(track,'solo')" title="${cinematicUI("solo_track")}"><i class="material-icons">{{track.solo?'filter_center_focus':'layers'}}</i></button>
                     <span class="lf-cine-track-name" :title="track.name||'${cinematicUI("track")} '+(track.id+1)" @dblclick.stop="trackMenu(track,$event)">{{track.name||'${cinematicUI("track")} '+(track.id+1)}}</span><i v-if="track.locked" class="material-icons lf-cine-track-lock" title="${cinematicUI("track_locked_right_click_to_unlock")}">lock</i><button type="button" class="text_button" v-if="!track.locked" @click.stop="add(track.id,$event)" @keydown.enter.prevent.stop="add(track.id,$event)" @keydown.space.prevent.stop="add(track.id,$event)" title="${cinematicUI("add_animation_or_sequence")}" aria-label="${cinematicUI("add_animation_or_sequence")}"><i class="material-icons" aria-hidden="true">add</i></button></div><div class="keyframe_section" @dblclick.self="add(track.id,$event)" @click.self="seek($event)">
-                    <div v-for="clip in track.clips" :key="clip.id" class="lf-cine-clip" :class="{selected:selectedIds.includes(clip.id),muted:!clip.enabled||clip.inactive,locked:clip.locked,missing:clip.missing}" :style="{left:(8+clip.left*size)+'px',width:Math.max(8,clip.width*size)+'px','--lf-clip-color':clip.ink}" :title="clip.name+' · '+clip.start_frame+'–'+(clip.start_frame+clip.duration_frames-1)+' · '+clip.duration_frames+' f'+(clip.fade_in_frames?' · ${cinematicUI("fade_in")}: '+clip.fade_in_frames+' f':'')+(clip.fade_out_frames?' · ${cinematicUI("fade_out")}: '+clip.fade_out_frames+' f':'')" tabindex="0" role="button" :aria-pressed="selectedIds.includes(clip.id)" @focus="focusClip(clip)" @pointerdown.prevent.stop="drag(clip,$event,'move')" @dblclick.stop="source(clip)" @contextmenu.prevent.stop="menu(clip,$event)" @keydown="shortcut(clip,$event)">
-                        <svg v-if="clip.fade_in_frames||clip.fade_out_frames" class="lf-cine-blend" viewBox="0 0 100 20" preserveAspectRatio="none" aria-hidden="true"><polygon :points="clip.blendShape.area"/><polyline :points="clip.blendShape.line" vector-effect="non-scaling-stroke"/></svg><div class="lf-cine-clip-label"><i class="material-icons">{{clip.type==='sequence'?'theaters':'movie'}}</i><span>{{clip.name}}</span><i v-if="clip.loop" class="material-icons">repeat</i></div><i v-for="(key,index) in clip.keys" :key="index" class="lf-cine-source-key" :style="{left:(key*size)+'px'}"></i>
-                        <div class="lf-cine-trim left" title="${cinematicUI("trim_source_in")}" @pointerdown.prevent.stop="drag(clip,$event,'left')"></div><div class="lf-cine-trim right" title="${cinematicUI("trim_end")}" @pointerdown.prevent.stop="drag(clip,$event,'right')"></div></div></div></div>
+                    <div v-for="clip in track.clips" :key="clip.id" class="lf-cine-clip" :class="{selected:selectedIds.includes(clip.id),muted:!clip.enabled||clip.inactive,locked:clip.locked,missing:clip.missing,'has-thumbnail':!!clip.thumbnail&&clip.width*size>=32}" :style="{left:(8+clip.left*size)+'px',width:Math.max(8,clip.width*size)+'px','--lf-clip-marker':clip.color>=0?clip.ink:'transparent'}" :title="clip.name+' · '+clip.start_frame+'–'+(clip.start_frame+clip.duration_frames-1)+' · '+clip.duration_frames+' f'+(clip.joinDescription?' · '+clip.joinDescription:'')+(clip.loop?' · ${cinematicUI("loop_source")}':'')+(clip.locked?'':' · ${cinematicUI("clip_edit_gesture")}')+(clip.fade_in_frames?' · ${cinematicUI("fade_in")}: '+clip.fade_in_frames+' f':'')+(clip.fade_out_frames?' · ${cinematicUI("fade_out")}: '+clip.fade_out_frames+' f':'')" tabindex="0" role="button" :aria-pressed="selectedIds.includes(clip.id)" @focus="focusClip(clip)" @pointerdown.prevent.stop="drag(clip,$event,'move')" @dblclick.stop="properties(clip)" @contextmenu.prevent.stop="menu(clip,$event)" @keydown="shortcut(clip,$event)">
+                        <img v-if="clip.thumbnail&&clip.width*size>=32" class="lf-cine-thumbnail" :src="clip.thumbnail" alt="" loading="lazy" decoding="async" draggable="false">
+                        <svg v-if="(clip.fade_in_frames&&clip.joinKind!=='blend')||clip.fade_out_frames" class="lf-cine-blend" viewBox="0 0 100 20" preserveAspectRatio="none" aria-hidden="true"><polygon :points="clip.blendShape.area"/><polyline :points="clip.blendShape.line" vector-effect="non-scaling-stroke"/></svg><div class="lf-cine-clip-label"><div class="lf-cine-clip-copy"><span>{{clip.name}}</span><small>{{clip.duration_frames}} f</small></div></div><i v-for="(key,index) in clip.keys" :key="index" class="lf-cine-source-key" :style="{left:(key*size)+'px'}"></i>
+                        <div class="lf-cine-trim left" title="${cinematicUI("trim_source_in")}" @pointerdown.prevent.stop="drag(clip,$event,'left')"></div><div class="lf-cine-trim right" title="${cinematicUI("trim_end")}" @pointerdown.prevent.stop="drag(clip,$event,'right')"></div></div>
+                    <div v-for="join in track.joins.filter(item=>item.kind==='blend')" :key="join.id" class="lf-cine-join is-blend" :style="{left:(8+join.at*size)+'px'}" aria-hidden="true">
+                        <dynamic-icon icon="join_inner" />
+                    </div></div></div>
                     <div v-if="!tracks.some(track=>track.clips.length)" class="lf-cine-sequence-empty" :style="{paddingLeft:(head+12)+'px'}">${cinematicUI("double_click_to_add_an_animation_shift_click_selects_several_cli")}</div></template><div v-if="snapFrame!==null" class="lf-cine-snap-guide" :style="{left:(head+8+(start+snapFrame*frameSeconds)*size)+'px'}"><span>{{snapFrame}} f</span></div></li>`
         };
         // Extend the native Vue render tree. Vue owns the rows and their lifecycle;
@@ -4527,9 +5349,11 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         const original=native.$options.render;
         const render=function(...args){
             const root=original.apply(this,args);
-            if(unloading)return root;
+            if(unloading||!cinematicSequencePreview)return root;
             const insert=node=>{
                 if(node?.data?.attrs?.id==='timeline_body_inner'){
+                    const active=getSequence(readDocumentView());
+                    if(active?.clips.some(clip=>clip.type==='sequence'))node.data.class=[node.data.class,'lf-cine-montage'];
                     node.children ||= [];
                     node.children.unshift(this.$createElement(component,{key:'lightflow-sequence-tracks'}));
                     return true;
@@ -4543,17 +5367,102 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         native.$forceUpdate();
     }
 
+    function openNativeCinemaCurves() {
+        const {sequence,camera}=getActiveSequenceAndCamera();
+        if(!sequence||!camera)return;
+        let cleanup,channel='position';
+        const es=String(window.Language?.code||'').startsWith('es'),t=(en,sp)=>es?sp:en;
+        const close=()=>{cleanup?.();cleanup=null;if(nativeCinemaCurvesDialog===dialog)nativeCinemaCurvesDialog=null;};
+        nativeCinemaCurvesDialog?.hide?.();
+        const dialog=nativeCinemaCurvesDialog=new Dialog({id:'lf_native_camera_curves',title:t('Camera curves','Curvas de cámara'),width:590,
+            lines:['<div class="lf-native-camera-curves"></div>'],buttons:[t('Done','Listo')],onConfirm:close,onCancel:close});
+        dialog.show();
+        const host=dialog.object?.querySelector?.('.lf-native-camera-curves')||window.document.querySelector('#lf_native_camera_curves .lf-native-camera-curves');
+        if(!host)return;
+        const label=window.document.createElement('label'),select=window.document.createElement('select'),plot=window.document.createElement('div');
+        label.textContent=t('Channel ','Canal ');label.append(select);host.append(label,plot);
+        for(const [value,name] of [['position',t('Position','Posición')],['rotation',t('Rotation','Rotación')],['lens','FOV'],['aim',t('Aim','Objetivo')],['exposure',t('Exposure','Exposición')]]){
+            const o=window.document.createElement('option');o.value=value;o.textContent=name;select.append(o);
+        }
+        const repaint=()=>{cleanup?.();const frame=timelineSecondsToFrame(sequence,Timeline.time);cleanup=mountCinemaMotionCurve(plot,{camera,sequence,channel,frame,onChange:()=>{evaluateFrame(sequence.id,frame,{settle_frames:0}).catch(showCinematicError);}});};
+        select.onchange=()=>{channel=select.value;repaint();};repaint();
+    }
+
+    // A settings popover, not a command menu: changes stay in the same keyboard/focus session.
+    // Native select keeps its option picker inside the control; no second Blockbench Menu is opened.
+    let cinematicToolsPopover=null;
+    function openCinematicTools(anchor,entries,title,findAnchor){
+        const D=window.document;
+        if(cinematicToolsPopover){const same=cinematicToolsPopover.anchor===anchor;cinematicToolsPopover.close();if(same)return;}
+        if(!anchor?.isConnected)return;
+        const node=D.createElement('div'),updates=[],buttons=[];
+        node.className='lf-cine-sequence-settings';node.id='lf-cine-tools';node.tabIndex=-1;node.setAttribute('role','dialog');node.setAttribute('aria-label',title);
+        const sync=()=>updates.forEach(fn=>fn());
+        const owns=n=>!!n&&(node.contains(n)||anchor.contains(n));
+        const outside=e=>{if(!owns(e.target))close(false);};
+        const keys=e=>{if(e.key==='Escape'){e.preventDefault();e.stopPropagation();close(true);}};
+        const align=()=>{
+            if(!anchor.isConnected){const replacement=findAnchor?.();if(!replacement?.isConnected){close(false);return;}anchor=replacement;cinematicToolsPopover.anchor=anchor;anchor.setAttribute('aria-haspopup','dialog');anchor.setAttribute('aria-expanded','true');anchor.setAttribute('aria-controls',node.id);}
+            const a=anchor.getBoundingClientRect(),h=node.offsetHeight,w=node.offsetWidth;
+            node.style.left=Math.max(4,Math.min(window.innerWidth-w-4,a.left))+'px';
+            node.style.top=(window.innerHeight-a.bottom>=h+5?a.bottom+4:Math.max(4,a.top-h-4))+'px';
+        };
+        const close=(restore=false)=>{
+            if(cinematicToolsPopover?.node!==node)return;
+            cinematicToolsPopover=null;
+            D.removeEventListener('pointerdown',outside,true);D.removeEventListener('focusin',outside,true);
+            D.removeEventListener('keydown',keys,true);D.removeEventListener('scroll',align,true);window.removeEventListener('resize',align);
+            window.removeEventListener('blur',blur);anchor.setAttribute('aria-expanded','false');anchor.removeAttribute('aria-controls');node.remove();
+            if(restore&&anchor.isConnected)anchor.focus?.({preventScroll:true});
+        };
+        const blur=()=>close(false);
+        for(const item of entries){
+            if(!item){const rule=D.createElement('hr');node.append(rule);continue;}
+            const row=D.createElement(item.options?'label':'button');row.className='lf-cine-tools-row';
+            if(!item.options)row.type='button';
+            if(item.dismiss||!item.options&&!item.value){const icon=Blockbench.getIconNode(item.icon);icon.setAttribute('aria-hidden','true');row.append(icon);}
+            const label=D.createElement('span');label.className='lf-cine-tools-label';label.textContent=item.label;row.append(label);
+            if(item.options){
+                const field=D.createElement('select');field.setAttribute('aria-label',item.label);
+                for(const [value,text] of item.options){const opt=D.createElement('option');opt.value=value;opt.textContent=text;field.append(opt);}
+                field.onchange=()=>{item.apply(field.value);sync();align();};
+                const wrap=D.createElement('span');wrap.className='lf-cine-tools-select';wrap.append(field);
+                const arrow=window.LightManagerUI?.menus?.caret?.()||Blockbench.getIconNode('fas fa-caret-down');arrow.classList.add('lf-menu-caret');arrow.setAttribute('aria-hidden','true');wrap.append(arrow);row.append(wrap);
+                buttons.push(field);updates.push(()=>{field.value=item.value();});
+            }else{
+                if(item.value){
+                    const track=D.createElement('span');track.className='lf-switch-track';track.setAttribute('aria-hidden','true');row.append(track);
+                    row.classList.add('lf-switch');row.setAttribute('role','switch');
+                    updates.push(()=>row.setAttribute('aria-checked',String(!!item.value())));
+                }
+                row.onclick=e=>{if(!row.disabled){if(item.dismiss)close(false);item.apply(e);if(!item.dismiss){sync();align();}}};
+                buttons.push(row);updates.push(()=>{row.disabled=!!item.disabled?.();});
+            }
+            node.append(row);
+        }
+        D.body.append(node);cinematicToolsPopover={node,anchor,close,sync};
+        anchor.setAttribute('aria-haspopup','dialog');anchor.setAttribute('aria-expanded','true');anchor.setAttribute('aria-controls',node.id);
+        sync();align();node.focus({preventScroll:true});
+        D.addEventListener('pointerdown',outside,true);D.addEventListener('focusin',outside,true);D.addEventListener('keydown',keys,true);
+        D.addEventListener('scroll',align,true);window.addEventListener('resize',align);window.addEventListener('blur',blur);
+    }
+
     function installCinematicSequencer() {
         if (!window.document?.addEventListener) return;
         const enabled=()=>!!getActiveProject()&&Project.mode==='animate'&&!activeRenderJob&&!AnimationController.selected;
         cinematicSequenceModeSelect=new BarSelect('lightflow_cinematic_timeline_mode',{
             name:cinematicUI("timeline_editor"),width:112,condition:enabled,value:'animation',
             options:{animation:{name:cinematicUI("animation"),icon:'movie'},sequence:{name:cinematicUI("sequence"),icon:'theaters'}},
-            onChange(select){setCinematicSequencePreview(select.get()==='sequence');}
+            onChange(select){if(cinemaDesk&&select.get()==='sequence'){select.set?.('animation');cinemaDesk.open();return;}setCinematicSequencePreview(select.get()==='sequence');}
         });
+        if(cinemaDesk){removeCinematicTimelineActions();cinematicSequenceModeSelect.delete?.();cinematicSequenceModeSelect=null;
+            cinematicWorkspaceAction=new Action('lightflow_cinematic_workspace',{name:cinematicUI("sequence"),description:cinematicUI("cinematic_workspace"),icon:'movie',condition:enabled,click:()=>cinemaDesk.open()});
+            Toolbars.timeline.add(cinematicWorkspaceAction,6);return;}
         cinematicSequenceAddAction=new Action('lightflow_cinematic_add_clip',{name:cinematicUI("add_clip"),icon:'playlist_add',condition:()=>enabled()&&cinematicSequencePreview&&!!getSequence(readDocumentView()),
-            click(event){const seq=getSequence(readDocumentView()),firstEmpty=Array.from({length:64},(_,index)=>index).find(index=>!seq.clips.some(clip=>clip.track===index));sequenceAddClipMenu(firstEmpty??0,event);}});
-        cinematicWorkspaceAction=new Action('lightflow_cinematic_workspace',{name:cinematicUI("cinematic_workspace"),icon:'view_quilt',condition:enabled,click:event=>new Menu([
+            click(event){const seq=getSequence(readDocumentView()),selected=seq.clips.find(c=>c.id===cinematicSequencerVue?.selected);const track=preferredSequenceAddTrack(seq,selected?.track??0);
+                if(track===null){Blockbench.showQuickMessage(cinematicUI("unlock_a_track_to_add_clip"));return;}
+                sequenceAddClipMenu(track,event);}});
+        cinematicWorkspaceAction=new Action('lightflow_cinematic_workspace',{name:cinematicUI("cinematic_workspace"),icon:'view_quilt',condition:()=>enabled()&&cinematicSequencePreview,click:event=>cinemaDesk?cinemaDesk.open():new Menu([
             {name:cinematicUI("compose_sources_and_camera"),icon:'view_quilt',click:()=>setCinematicWorkspace('compose')},
             {name:cinematicUI("focus_viewport"),icon:'panorama',click:()=>setCinematicWorkspace('viewport')},
             {name:cinematicUI("focus_timeline"),icon:'theaters',click:()=>setCinematicWorkspace('timeline')},
@@ -4566,9 +5475,60 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             else showCinematicRecordingFrame();
         }});
         removeCinematicTimelineActions();
-        Toolbars.timeline.add(cinematicSequenceModeSelect,6).add(cinematicSequenceAddAction,7).add(cinematicWorkspaceAction,8).add(cinematicRecordFrameAction,9);
+        const es=String(window.Language?.code||'').startsWith('es');
+        mountNativeSequenceInspector();
+        const fit=new Action('lightflow_cinematic_native_fit',{name:es?'Encuadrar secuencia':'Frame sequence',icon:'fit_screen',condition:()=>enabled()&&cinematicSequencePreview&&!!getSequence(readDocumentView()),click:()=>fitSequenceTimeline(getSequence(readDocumentView())?.id)});
+        const enter=new Action('lightflow_cinematic_native_enter',{name:es?'Secuencias':'Sequences',icon:'theaters',condition:()=>enabled()&&!cinematicSequencePreview,click:()=>setCinematicSequencePreview(true)});
+        const exit=new Action('lightflow_cinematic_native_exit',{name:es?'Volver a Animaciones':'Back to Animations',icon:'arrow_back',condition:()=>enabled()&&cinematicSequencePreview,click:()=>setCinematicSequencePreview(false)});
+        const curves=new Action('lightflow_cinematic_native_curves',{name:es?'Curvas de cámara':'Camera curves',icon:'show_chart',condition:()=>enabled()&&cinematicSequencePreview&&!!getActiveSequenceAndCamera().camera,click:openNativeCinemaCurves});
+        const thumbnails=new Toggle('lightflow_cinematic_native_thumbnails',{
+            name:es?'Miniaturas de planos':'Shot thumbnails',icon:'image',default:false,save_on_restart:true,
+            condition:()=>enabled()&&cinematicSequencePreview&&!!getSequence(readDocumentView())?.clips.some(clip=>clip.type==='sequence'),
+            onChange:value=>{
+                cinematicTimelineThumbnails=value;cinematicSequencerVue?.sync();
+                if(!value)return;
+                const doc=readDocumentView(),seq=getSequence(doc);
+                if(!seq?.clips.some(clip=>clip.type==='sequence'&&getSequence(doc,clip.source_id)?.thumbnail)){
+                    Blockbench.showQuickMessage(es?'Clic derecho en un plano → Capturar miniatura':'Right-click a shot → Capture thumbnail');
+                }
+            }
+        });
+        cinematicTimelineThumbnails=thumbnails.value;
         cinematicSnapAction=new Toggle('lightflow_cinematic_snap',{name:cinematicUI("snap_clips_alt_bypass"),icon:'fa-magnet',default:true,save_on_restart:true,condition:()=>enabled()&&cinematicSequencePreview,onChange:value=>{cinematicSnapEnabled=value;}});
-        cinematicSnapEnabled=cinematicSnapAction.value;Toolbars.timeline.add(cinematicSnapAction,11);
+        cinematicSnapEnabled=cinematicSnapAction.value;
+        const t=(en,sp)=>es?sp:en,caption=t('Sequence tools','Herramientas de secuencia');
+        const style=Blockbench.addCSS(`
+            .lf-cine-sequence-settings{--lf-on-accent:var(--color-accent_text,#fff);position:fixed;z-index:1000;width:min(216px,calc(100vw - 12px));max-height:calc(100vh - 12px);overflow:auto;box-sizing:border-box;display:flex;flex-direction:column;gap:1px;padding:4px;background:var(--color-ui);color:var(--color-text);border:0;border-radius:var(--lf-radius-control,8px);font-size:12px}
+            .lf-cine-sequence-settings .lf-cine-tools-row{box-shadow:none;min-height:24px;width:100%;padding:2px 6px;box-sizing:border-box;display:flex;align-items:center;gap:6px;border:0;border-radius:5px;background:transparent;text-align:start;color:inherit;font:inherit;line-height:1.2;text-decoration:none}
+            .lf-cine-sequence-settings button:not(:disabled):hover{background:var(--color-button)}
+            .lf-cine-sequence-settings :is(button,select):focus-visible{outline-offset:-1px;outline:1px solid var(--color-subtle_text);text-decoration:none}
+            .lf-cine-sequence-settings button:disabled{opacity:.48}.lf-cine-sequence-settings .lf-cine-tools-row>i{width:16px;font-size:15px;text-align:center;flex:none}
+            .lf-cine-tools-label{flex:1;min-width:0}.lf-cine-sequence-settings .lf-switch-track{flex:none;transform:scale(.85);transform-origin:right center}
+            .lf-cine-tools-select{display:inline-flex;align-items:center;position:relative;min-width:0}
+            .lf-cine-tools-select>select{box-shadow:none;appearance:none;width:106px;max-width:100%;padding:0 22px 0 7px;border:0;border-radius:var(--lf-radius-input,5px);height:23px;background:var(--color-button);color:var(--color-text);font:inherit}
+            .lf-cine-tools-select>.lf-menu-caret{position:absolute;display:grid;place-items:center;box-sizing:border-box;width:16px;height:100%;right:3px;top:0;pointer-events:none;font-size:12px}
+            .lf-cine-sequence-settings hr{width:100%;margin:2px 0;border:0;border-top:1px solid var(--color-grid)}
+            .lf-cine-sequence-settings:focus{outline:none}
+        `);
+        const options=new Action('lightflow_cinematic_sequence_tools',{name:caption,icon:'tune',condition:()=>enabled()&&cinematicSequencePreview,click(event){
+            const findAnchor=()=>options.nodes?.find(n=>n.isConnected)||options.node,anchor=event?.target?.closest?.('.tool,button,[role="button"]')||findAnchor();
+            const hasSeq=()=>!!getSequence(readDocumentView());
+            openCinematicTools(anchor,[
+                {label:t('Snap clips','Ajustar clips'),icon:'fa-magnet',value:()=>cinematicSnapAction.value,apply:event=>cinematicSnapAction.trigger(event)},
+                {label:t('Shot thumbnails','Miniaturas de planos'),icon:'image',value:()=>thumbnails.value,disabled:()=>!getSequence(readDocumentView())?.clips.some(c=>c.type==='sequence'),apply:event=>thumbnails.trigger(event)},
+                {label:t('Recording frame','Marco de grabación'),icon:'crop_free',value:()=>window.StudioRender?.frameOwner==='lightflow_cinematic',apply:event=>cinematicRecordFrameAction.trigger(event)},
+                null,
+                {label:t('Workspace','Espacio'),icon:'view_quilt',options:[['custom',t('Current','Actual')],['compose',t('Compose','Montaje')],['timeline',t('Timeline','Cronología')],['viewport',t('Viewport','Visor')]],value:()=>cinematicWorkspaceSnapshot?.layout||'custom',apply:key=>{if(key==='custom')restoreCinematicWorkspace();else setCinematicWorkspace(key);}},
+                {label:t('Left sidebar','Panel izquierdo'),icon:'view_sidebar',value:()=>Prop.show_left_bar,apply:()=>Interface.toggleSidebar('left')},
+                {label:t('Right sidebar','Panel derecho'),icon:'view_sidebar',value:()=>Prop.show_right_bar,apply:()=>Interface.toggleSidebar('right')},
+                null,
+                {label:fit.name,icon:'fit_screen',disabled:()=>!hasSeq(),apply:event=>fit.trigger(event)},
+                {label:curves.name,icon:'show_chart',disabled:()=>!getActiveSequenceAndCamera().camera,apply:event=>curves.trigger(event),dismiss:true}
+            ],caption,findAnchor);
+        }});
+        cinematicNativeTimelinePatches.push({delete(){cinematicToolsPopover?.close();style?.delete();for(const item of [enter,exit,curves,fit,thumbnails,options]){Toolbars.timeline?.remove?.(item);item.delete();}}});
+        // Keep primary navigation/creation on the bar. Original actions remain registered for custom bars and keybinds.
+        Toolbars.timeline.add(enter,6).add(exit,6).add(cinematicSequenceAddAction,7).add(options,8);
         MenuBar.addAction(cinematicWorkspaceAction,'view');MenuBar.addAction(cinematicRecordFrameAction,'animation');
         const animationModule=window.TransformerModule?.modules?.animation;
         if(animationModule){
@@ -4598,6 +5558,16 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             };
             owner[key]=wrapped;
             cinematicNativeTimelinePatches.push({delete(){if(owner[key]===wrapped)owner[key]=original;}});
+        }
+        if(typeof Timeline.loop==='function'){
+            const original=Timeline.loop,wrapped=function(...args){
+                // The standalone Sequence clock still publishes Timeline.playing for
+                // the native transport, but must not advance Native Animator twice.
+                if(!unloading&&playbackState.running&&playbackState.ownsStandaloneTransport)return;
+                return original.apply(this,args);
+            };
+            Timeline.loop=wrapped;
+            cinematicNativeTimelinePatches.push({delete(){if(Timeline.loop===wrapped)Timeline.loop=original;}});
         }
         if(typeof Timeline.pause==='function'){
             const original=Timeline.pause,wrapped=function(...args){
@@ -4655,14 +5625,16 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             }else if(drag.edge==='right')patch.duration_frames=Math.max(1,clip.duration_frames+delta);
             else{
                 delta=Math.max(delta,-Math.min(...drag.clips.map(item=>item.start_frame)));
-                const vertical=clamp(Math.round((event.clientY-drag.y)/24),-Math.min(...drag.clips.map(item=>item.track)),63-Math.max(...drag.clips.map(item=>item.track)));
-                const changes=drag.clips.map(item=>({id:item.id,start_frame:item.start_frame+delta,track:item.track+vertical}));
+                const vertical=clamp(Math.round((event.clientY-drag.y)/drag.trackHeight),-Math.min(...drag.clips.map(item=>item.track)),63-Math.max(...drag.clips.map(item=>item.track)));
+                const changes=drag.clips.map(item=>({id:item.id,start_frame:item.start_frame+delta,track:item.track+vertical,mix_track:vertical?item.track+vertical:(item.mix_track??item.track)}));
                 if(changes.some(item=>sequenceTrackState(seq,item.track).locked))return;
                 const changed=updateSequenceClips(seq.id,changes,{undo:false});if(!changed)return;
                 drag.changed=true;cinematicSequencerVue?.sync();Animator.preview();event.preventDefault();return;
             }
             const current=seq.clips.find(item=>item.id===clip.id);
-            if(Object.entries(patch).every(([key,value])=>current?.[key]===value))return;
+            // Re-evaluate from the original lane on every move, including a trim dragged back.
+            patch.track=clip.track;patch.mix_track=clip.mix_track??clip.track;
+            if(Object.entries(patch).every(([key,value])=>(key==='mix_track'?(current.mix_track??current.track):current?.[key])===value))return;
             drag.changed=true;updateSequenceClips(seq.id,[{id:clip.id,...patch}],{undo:false});cinematicSequencerVue?.sync();Animator.preview();event.preventDefault();
         };
         cinematicSequencerPointerUp=event=>{if(event.type==='keydown'){if(event.key==='Escape'&&cinematicSequencerDrag){event.preventDefault?.();event.stopPropagation?.();finish(true);}return;}if(cinematicSequencerDrag&&event.pointerId===cinematicSequencerDrag.pointerId)finish(event.type==='pointercancel');};
@@ -4674,6 +5646,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
     }
 
     function ensureCameraInspectorOrder() {
+        if(!cinematicSequencePreview)return;
         const camera=cinematicCameraPanel,outliner=window.Panels?.outliner;
         if(!camera||!outliner||camera.slot!=='right_bar'||outliner.slot!=='right_bar'||camera.attached_to)return;
         if(camera.position_data.sidebar_index>=outliner.position_data.sidebar_index)camera.moveTo('right_bar',outliner,true);
@@ -4713,7 +5686,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
 
     let cinematicComposeInitialized=false;
     function initializeCinematicComposeLayout() {
-        if(cinematicComposeInitialized||Project?.mode!=='animate'||Blockbench.isMobile||activeRenderJob)return;
+        if(!cinematicSequencePreview||cinematicComposeInitialized||Project?.mode!=='animate'||Blockbench.isMobile||activeRenderJob)return;
         if(!getSelectedCameraElement()&&!readDocumentView().sequences?.length)return;
         cinematicComposeInitialized=true;
         try {
@@ -4726,7 +5699,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
     function setCinematicWorkspace(layout) {
         if(Project?.mode!=='animate'||activeRenderJob)return;
         if(!cinematicWorkspaceSnapshot)cinematicWorkspaceSnapshot={project:getActiveProject(),left:Prop.show_left_bar,right:Prop.show_right_bar,height:Timeline.panel.position_data.height,fixedHeight:Timeline.panel.position_data.fixed_height,panels:new Map(),sourcePanels:new Map(),widths:{...Interface.getModeData('animate')}};
-        const saved=cinematicWorkspaceSnapshot;
+        const saved=cinematicWorkspaceSnapshot;saved.layout=layout;
         const height=clamp(Math.round(Interface.work_screen.clientHeight*(layout==='timeline'?.65:layout==='viewport'?.30:.34)),180,Math.max(180,innerHeight-220));
         saved.appliedHeight=height;Timeline.panel.customizePosition({height,fixed_height:true});Timeline.panel.update();
         Interface.toggleSidebar('left',layout==='compose');Interface.toggleSidebar('right',layout==='compose');
@@ -4873,20 +5846,62 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             .lf-cine-clip.locked{cursor:default;}.lf-cine-clip.locked .lf-cine-trim{display:none;}
             .lf-cine-snap-guide{position:absolute;top:24px;bottom:0;border-left:1px dashed var(--color-warning);pointer-events:none;z-index:2;}.lf-cine-snap-guide span{font-size:10px;white-space:nowrap;background:var(--color-ui);color:var(--color-text);padding:0 3px;}
             .lf-cine-clip:focus-visible,.lf-cine-sequencer button:focus-visible{outline:2px solid var(--color-text);outline-offset:-2px;}
+            #timeline_body_inner .lf-cine-track{height:${CINEMATIC_CLIP_TRACK_HEIGHT}px;min-height:${CINEMATIC_CLIP_TRACK_HEIGHT}px;}
+            #timeline_body_inner .lf-cine-track>.channel_head,#timeline_body_inner .lf-cine-track>.keyframe_section{height:100%;}
+            #timeline_body_inner .lf-cine-track>.channel_head{align-items:center;}
             .lf-cine-track>.keyframe_section{overflow:hidden;}
-            .lf-cine-clip{position:absolute;top:1px;height:22px;background:color-mix(in srgb,var(--lf-clip-color) 12%,var(--color-ui));border:1px solid color-mix(in srgb,var(--lf-clip-color) 55%,var(--color-border));border-radius:8px;cursor:grab;overflow:hidden;touch-action:none;}
-            .lf-cine-clip.selected{border-color:var(--lf-clip-color);box-shadow:inset 0 0 0 1px var(--lf-clip-color);background:color-mix(in srgb,var(--lf-clip-color) 22%,var(--color-ui));}.lf-cine-clip.muted{opacity:.45;}.lf-cine-clip.missing{border-color:var(--color-error);}
-            .lf-cine-clip-label{position:relative;color:var(--color-text);font-weight:600;display:flex;align-items:center;gap:4px;padding:0 14px;height:20px;pointer-events:none;}.lf-cine-clip-label span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}.lf-cine-clip-label i{font-size:16px;flex:none;color:var(--lf-clip-color);}
-            .lf-cine-source-key{position:absolute;bottom:2px;width:4px;height:4px;transform:rotate(45deg);background:var(--color-text);opacity:.6;pointer-events:none;}
-            .lf-cine-trim{position:absolute;top:0;bottom:0;width:7px;max-width:25%;cursor:ew-resize;display:grid;place-items:center;background:var(--lf-clip-color);z-index:2;}.lf-cine-trim.left{left:0;}.lf-cine-trim.right{right:0;}.lf-cine-trim::after{content:'';width:2px;height:10px;border-radius:2px;background:var(--color-back);}.lf-cine-trim:hover{filter:brightness(1.12);}.lf-cine-trim:active{cursor:ew-resize;}
+            #timeline_body_inner .lf-cine-thumbnails .lf-cine-track{height:${CINEMATIC_THUMB_TRACK_HEIGHT}px;min-height:${CINEMATIC_THUMB_TRACK_HEIGHT}px;}
+            .lf-cine-thumbnails .lf-cine-clip{top:12px;}
+            .lf-cine-thumbnails .lf-cine-clip.has-thumbnail{top:4px;height:56px;}
+            .lf-cine-thumbnail{position:absolute;inset:0 0 17px;width:100%;height:calc(100% - 17px);object-fit:cover;object-position:center;pointer-events:none;}
+            .lf-cine-clip.has-thumbnail .lf-cine-clip-label{position:absolute;inset:auto 0 0;height:17px;background:var(--color-ui);padding-inline:10px;font-size:11px;}
+            .lf-cine-clip.has-thumbnail.selected .lf-cine-clip-label{background:var(--color-accent);}
+            .lf-cine-clip.has-thumbnail .lf-cine-clip-copy small{display:none;}
+            #panel_lightflow_cinematic_selection .lf-cine-inspector-heading{display:flex;align-items:center;gap:4px;padding-inline-end:6px;}
+            #panel_lightflow_cinematic_selection .lf-cine-inspector-heading>div:first-child{flex:1 1 auto;min-width:0;width:0;}
+            #panel_lightflow_cinematic_selection .lf-cine-inspector-heading>div:not(:first-child){flex:0 0 auto;padding-inline:0;margin-inline:0;}
+            .lf-cine-clip{--lf-clip-edge:2px;--lf-clip-radius:var(--lf-radius-control,8px);--lf-clip-inner-radius:calc(var(--lf-clip-radius) - var(--lf-clip-edge));--lf-clip-ink:var(--color-text);--lf-clip-detail:var(--color-subtle_text,var(--color-text));position:absolute;top:4px;height:40px;box-sizing:border-box;background:color-mix(in srgb,var(--color-text) 8%,var(--color-ui));border:var(--lf-clip-edge) solid color-mix(in srgb,var(--color-text) 9%,var(--color-ui));border-radius:var(--lf-clip-radius);cursor:grab;overflow:hidden;touch-action:none;color:var(--lf-clip-ink);}
+            .lf-cine-clip:not(.selected):hover{background:color-mix(in srgb,var(--color-text) 13%,var(--color-ui));}
+            .lf-cine-clip:not(.selected)::before{content:'';position:absolute;inset:auto 8px 0;height:2px;border-radius:2px;background:var(--lf-clip-marker,transparent);pointer-events:none;}
+            .lf-cine-clip.selected{--lf-clip-ink:var(--color-accent_text);--lf-clip-detail:var(--color-accent_text);background:var(--color-accent);border-color:color-mix(in srgb,var(--color-accent) 86%,var(--color-accent_text));}
+            .lf-cine-clip.selected:focus-visible{outline:2px solid var(--color-accent_text);outline-offset:-3px;}
+            .lf-cine-clip.muted:not(.selected){opacity:.45;}
+            .lf-cine-clip.muted.selected .lf-cine-clip-copy>span{text-decoration:line-through;}
+            .lf-cine-clip.missing:not(.selected){border-color:var(--color-error);}
+            .lf-cine-clip-label{position:relative;color:inherit;font-weight:600;display:flex;align-items:center;gap:5px;padding:0 11px;height:100%;pointer-events:none;}.lf-cine-clip-label span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+            .lf-cine-clip-copy{display:grid;min-width:0;line-height:1.15;flex:1;} .lf-cine-clip-copy small{color:var(--lf-clip-detail);font-weight:400;font-size:10px;white-space:nowrap;}
+            .lf-cine-source-key{position:absolute;bottom:2px;width:4px;height:4px;transform:rotate(45deg);background:currentColor;opacity:.48;pointer-events:none;}
+            .lf-cine-trim{position:absolute;top:0;bottom:0;width:10px;max-width:25%;cursor:ew-resize;display:grid;place-items:center;background:transparent;z-index:2;color:inherit;}
+            .lf-cine-trim.left{left:0;border-radius:var(--lf-clip-inner-radius) 0 0 var(--lf-clip-inner-radius);}.lf-cine-trim.right{right:0;border-radius:0 var(--lf-clip-inner-radius) var(--lf-clip-inner-radius) 0;}
+            .lf-cine-trim::after{content:'';width:2px;height:12px;border-radius:1px;background:currentColor;pointer-events:none;}
+            .lf-cine-clip:not(:hover):not(.selected):not(:focus-within) .lf-cine-trim{opacity:0;}
+            .lf-cine-trim:hover{background:color-mix(in srgb,currentColor 12%,transparent);}
+            .lf-cine-join{position:absolute;top:50%;transform:translate(-50%,-50%);z-index:3;pointer-events:none;display:grid;place-items:center;width:18px;height:18px;box-sizing:border-box;border:2px solid var(--color-ui);border-radius:6px;background:var(--color-button);color:var(--color-text);}
+            .lf-cine-join i{font-size:12px;line-height:1;color:inherit;}
+            /* Feedback only: never tween left, width, scroll or the cut position. */
+            .lf-cine-sequencer{--cine-feedback:var(--lf-control-motion,120ms);}
+            .lf-cine-sequencer .lf-cine-clip{transition:background-color var(--cine-feedback) ease-out,border-color var(--cine-feedback) ease-out,color var(--cine-feedback) ease-out,opacity var(--cine-feedback) ease-out;}
+            .lf-cine-sequencer .lf-cine-trim{transition:opacity var(--cine-feedback) ease-out,background-color var(--cine-feedback) ease-out;}
+            .lf-cine-sequencer .channel_head>button.text_button{transition:background-color var(--cine-feedback) ease-out,color var(--cine-feedback) ease-out;}
+            .lf-cine-sequencer .lf-cine-join{animation:lf-cine-join-enter var(--cine-feedback) ease-out both;}
+            @keyframes lf-cine-join-enter{
+                from{opacity:0;transform:translate(-50%,-50%) scale(.92);}
+                to{opacity:1;transform:translate(-50%,-50%) scale(1);}
+            }
+            @media(prefers-reduced-motion:reduce){
+                .lf-cine-sequencer :is(.lf-cine-clip,.lf-cine-trim,.channel_head>button.text_button){transition:none;}
+                .lf-cine-sequencer .lf-cine-join{animation:none;}
+            }
             .lf-cine-blend{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;}
-            .lf-cine-blend polygon{fill:var(--lf-clip-color);fill-opacity:.18;}
-            .lf-cine-blend polyline{fill:none;stroke:var(--lf-clip-color);stroke-width:1.5;stroke-opacity:.95;stroke-linejoin:round;}
+            .lf-cine-blend polygon{fill:currentColor;fill-opacity:.09;}
+            .lf-cine-blend polyline{fill:none;stroke:currentColor;stroke-width:1.5;stroke-opacity:.54;stroke-linejoin:round;}
             .lf-cine-clip{container-type:inline-size;}
-            @container (max-width:55px){.lf-cine-clip-label>i{display:none;}.lf-cine-clip-label{padding:0 12px;}}
-            @container (max-width:30px){.lf-cine-clip-label{visibility:hidden;}}
+            @container (max-width:55px){.lf-cine-clip-label{padding:0 8px;}}
+            @container (max-width:36px){.lf-cine-clip-copy small{display:none;}}
+            @container (max-width:18px){.lf-cine-clip-label{visibility:hidden;}}
             .lf-cine-sequence-empty{font-size:11px;color:var(--color-subtle_text);padding-top:5px;padding-bottom:8px;}
             #timeline_body_inner.lf-cine-composing>.animator:not(.lf-cine-camera-keys):not(.lf-cine-sequencer){opacity:.45;pointer-events:none;}
+            #timeline_body_inner.lf-cine-montage>.animator:not(.lf-cine-sequencer){display:none;}
             #panel_animations{container-type:inline-size;}
             @container(max-width:260px){
                 #panel_animations.lf-cine-library-sequences [toolbar_item="lightflow_cinematic_library_render"]{display:none!important;}
@@ -4917,12 +5932,32 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             .lf-cine-library button:disabled {opacity:.4;cursor:default;}
             .lf-cine-library button i {font-size:19px;margin:0!important;}
             #panel_animations .lf-cine-list {flex:1;overflow:auto;min-height:0;margin:0;background-color:var(--color-back)!important;}
-            .lf-cine-shot {display:flex;align-items:center;gap:7px;min-height:38px;padding:4px 10px;border-radius:0;cursor:pointer;}
-            .lf-cine-shot:hover {background:var(--color-button);}.lf-cine-shot.selected {background:var(--color-selected);}
-            .lf-cine-shot>i {color:var(--color-accent);font-size:22px;flex:none;}
-            .lf-cine-shot>div {flex:1;min-width:0;}.lf-cine-shot strong {display:block;font-size:16px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
-            .lf-cine-shot small {display:block;color:var(--color-subtle_text);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-variant-numeric:tabular-nums;}
-            .lf-cine-shot.selected strong {color:var(--color-accent);}
+            .lf-cine-list {container:lf-sequences / inline-size;}
+            .lf-cine-shot {display:flex;align-items:center;gap:2px;min-height:28px;padding:0 3px 0 calc(4px + 10px * var(--lf-cine-branch,0));border-radius:4px;}
+            #panel_animations .lf-cine-shot-select {height:28px;padding:2px 3px;background:none;box-shadow:none;}
+            #panel_animations .lf-cine-shot:hover:not(.selected) {background:var(--color-button);}
+            #panel_animations .lf-cine-film .lf-cine-shot-select strong {font-weight:600;}
+            #panel_animations .lf-cine-shot-select>span {display:flex;align-items:center;gap:5px;}
+            #panel_animations .lf-cine-shot strong {flex:1;font-size:12px;line-height:1.2;}
+            #panel_animations .lf-cine-shot small {flex:none;font-size:10px;}
+            #panel_animations .lf-cine-shot small>span {display:none;}
+            #panel_animations .lf-cine-shot-select img {width:29px;height:18px;}
+            #panel_animations .lf-cine-shot>button:last-child {width:24px;height:24px;min-width:24px;min-height:24px;padding:0;display:grid;place-items:center;background:none;box-shadow:none;}
+            #panel_animations .lf-cine-shot>button:last-child:hover {background:var(--color-button);}
+            .lf-cine-shot.selected {background:var(--color-selected);}
+            .lf-cine-shot .lf-cine-shot-select {display:flex;align-items:center;gap:7px;flex:1;min-width:0;text-align:left;border:0;padding:2px 4px;height:38px;border-radius:6px;}
+            .lf-cine-shot .lf-cine-shot-select>i {font-size:18px;flex:none;}
+            .lf-cine-shot-select img {width:45px;height:28px;object-fit:contain;background:var(--color-dark);border-radius:4px;flex:none;}
+            .lf-cine-shot-select>span {flex:1;min-width:0;}
+            .lf-cine-shot strong {display:block;font-size:14px;line-height:18px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+            .lf-cine-shot small {display:flex;align-items:center;gap:5px;font-size:11px;line-height:15px;white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--color-subtle_text);}
+            .lf-cine-shot small span:first-child {overflow:hidden;text-overflow:ellipsis;min-width:0;}
+            .lf-cine-shot small time {flex:none;margin-left:auto;}
+            .lf-cine-shot.selected strong {font-weight:650;}
+            .lf-cine-shot.selected small {color:var(--color-text);}
+            .lf-cine-shot>button:last-child {border-radius:6px;flex:none;}
+            @container lf-sequences (max-width:310px){.lf-cine-shot .lf-shot-resolution{display:none;}.lf-cine-shot-select img{width:31px;height:26px;}}
+            @container lf-sequences (max-width:195px){.lf-cine-shot .lf-cine-shot-select>i{display:none;}}
             .lf-cine-empty {font-size:12px;line-height:1.45;color:var(--color-subtle_text);padding:5px 2px;}
             .lf-cine-transport {border-top:1px solid var(--color-border);padding-top:5px;}
             .lf-cine-transport input {width:52px;min-width:0;height:26px;padding:0 3px;border:0;background:var(--color-back);color:var(--color-text);font-variant-numeric:tabular-nums;text-align:right;}
@@ -4933,6 +5968,33 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             :is(#lightflow_cinematic_manager,#lightflow_cinematic_physical_camera,#lightflow_cinematic_montage) .form_row_group {margin:6px 0;}
             :is(#lightflow_cinematic_manager,#lightflow_cinematic_physical_camera,#lightflow_cinematic_montage) .dialog_bar>.button {border-radius:3px;}
             :is(#lightflow_cinematic_manager,#lightflow_cinematic_physical_camera,#lightflow_cinematic_montage) .dialog_bar button {border-radius:3px;}
+            :is(#lightflow_cinematic_manager,#lightflow_cinematic_viewport_capture) .dialog_content {height:auto;max-height:min(72vh,calc(100vh - 150px));overflow-y:auto;overscroll-behavior:contain;}
+            :is(#lightflow_cinematic_manager,#lightflow_cinematic_viewport_capture) {max-width:calc(100vw - 24px);}
+            :is(#lightflow_cinematic_manager,#lightflow_cinematic_viewport_capture) .form {--max_label_width:clamp(96px,20vw,150px)!important;}
+            :is(#lightflow_cinematic_manager,#lightflow_cinematic_viewport_capture) .form_bar[form_type] {padding-inline:4px;}
+            :is(#lightflow_cinematic_manager,#lightflow_cinematic_viewport_capture) .form_bar:has(.compact_dropdown_select) > div > span {flex:0 0 var(--max_label_width);white-space:normal!important;line-height:1.25;}
+            :is(#lightflow_cinematic_manager,#lightflow_cinematic_viewport_capture) .form_bar[form_type] > .name_space_left {width:var(--max_label_width);flex:0 0 var(--max_label_width);}
+            :is(#lightflow_cinematic_manager,#lightflow_cinematic_viewport_capture) .form_bar[form_type] > .half {width:auto;flex:1 1 0;min-width:0;}
+            #lightflow_cinematic_manager .lf-tab-content > .lf-disclosure-card {
+                display: flex; flex-direction: column; min-width: 0;
+                margin: 5px 0; padding: 2px 4px;
+                border: 1px solid var(--color-border); border-radius: var(--lf-radius-control, 8px);
+                background: color-mix(in srgb,var(--color-back) 52%,var(--color-ui));
+            }
+            #lightflow_cinematic_manager .lf-tab-content > .lf-disclosure-card:has(.lf-disclosure-card-heading .custom_checkbox[aria-expanded="true"]) {
+                background: var(--color-back); padding-bottom: 5px;
+            }
+            #lightflow_cinematic_manager .lf-tab-content > .lf-disclosure-card:not(:has(> .lf-disclosure-card-heading:not([hidden],[style*="display: none"]))) {
+                display: none;
+            }
+            #lightflow_cinematic_manager .lf-tab-content > .lf-disclosure-card > .lf-disclosure-card-heading {
+                border-bottom: 0 !important; background: transparent !important;
+            }
+            :is(#lightflow_cinematic_manager,#lightflow_cinematic_viewport_capture) .lf-disclosure-card {min-width:0;}
+            #lightflow_cinematic_montage :is(.form_bar_summary,.form_bar_trim_note) .bar_display {font-size:12px;line-height:1.4;color:var(--color-subtle_text);}
+            #lightflow_cinematic_montage .form_bar_summary .bar_display {font-weight:600;color:var(--color-text);font-variant-numeric:tabular-nums;}
+            #lightflow_cinematic_montage .form_bar_summary.lf-cine-invalid .bar_display {color:var(--color-error);}
+            #lightflow_cinematic_montage .dialog_bar .light_manager_action_button {border-radius:8px;}
             #lightflow_cinematic_render_progress .dialog_content,#lightflow_cinematic_render_result .dialog_content {overflow-wrap:anywhere;}
             #lightflow_cinematic_render_result .dialog_form_buttons button {border-radius:3px!important;}
             #lightflow-cinematic-render-progress{padding:4px 4px 12px!important;}
@@ -4948,8 +6010,33 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                 mounted(){cinematicLibraryVue=this;this.sync();},
                 beforeDestroy(){if(cinematicLibraryVue===this)cinematicLibraryVue=null;},
                 methods:{
-                    sync(){this.renderMode=Project.mode==='render';const doc=readDocumentView(),seq=getSequence(doc);this.active=seq?.id||'';this.shots=doc.sequences.map(shot=>({id:shot.id,name:shot.name,camera:doc.cameras.find(camera=>camera.id===shot.camera_id)?.name||cinematicUI("no_camera"),duration:formatDurationSeconds(sequenceDurationSeconds(shot))}));this.frame=seq?clamp(timelineSecondsToFrame(seq,typeof Timeline!=='undefined'?Timeline.time:0),seq.start_frame,seq.end_frame-1):0;this.last=(seq?.end_frame||1)-1;this.playing=playbackState.running||!!window.Timeline?.playing;this.loop=seq?.loop_preview!==false;this.busy=!!activeRenderJob;},
-                    select(id){if(this.busy||activeRenderJob)return;pauseCinematicPlayback();setActiveSequence(id);const seq=getSequence(readDocument());if(seq?.camera_id)selectCameraElement(seq.camera_id);showActiveCameraTimelineTrack({select:false});jumpToSequenceStart(id);setCinematicSequencePreview(true);syncFpsToolbar();this.sync();},
+                    sync(){
+                        this.renderMode=Project.mode==='render';const doc=readDocumentView(),seq=getSequence(doc);
+                        this.active=seq?.id||'';
+                                                const byId=new Map(doc.sequences.map(item=>[item.id,item])), seen=new Set(), ordered=[];
+                        const children=q=>q.clips.filter(c=>c.type==='sequence').sort((a,b)=>a.start_frame-b.start_frame).map(c=>byId.get(c.source_id)).filter(Boolean);
+                        const nested=new Set(doc.sequences.flatMap(q=>children(q).map(item=>item.id)));
+                        const walk=(q,depth=0)=>{if(seen.has(q.id))return;seen.add(q.id);const child=children(q);ordered.push({q,depth,film:child.length>0});child.forEach(n=>walk(n,depth+1));};
+                        doc.sequences.filter(q=>!nested.has(q.id)).forEach(q=>walk(q));doc.sequences.forEach(q=>walk(q));
+                        this.shots=ordered.map(({q:shot,depth,film})=>({id:shot.id,name:shot.name,depth,film,thumbnail:shot.thumbnail,resolution:shot.resolution.join(' × '),
+                            camera:doc.cameras.find(camera=>camera.id===shot.camera_id)?.name||cinematicUI("no_camera"),duration:formatDurationSeconds(sequenceDurationSeconds(shot))}));
+                        this.frame=seq?clamp(timelineSecondsToFrame(seq,typeof Timeline!=='undefined'?Timeline.time:0),seq.start_frame,seq.end_frame-1):0;
+                        this.last=(seq?.end_frame||1)-1;this.playing=playbackState.running||!!window.Timeline?.playing;this.loop=seq?.loop_preview!==false;this.busy=!!activeRenderJob;
+                    },
+                    select(id){
+                        if(this.busy||activeRenderJob)return;
+                        pauseCinematicPlayback();if(!setActiveSequence(id,{transient:true}))return;
+                        const seq=getSequence(readDocumentView());if(seq.camera_id)selectCameraElement(seq.camera_id);
+                        showActiveCameraTimelineTrack({select:false});setCinematicSequencePreview(true);syncFpsToolbar();
+                        evaluateFrame(id,seq.review_frame).then(()=>this.sync()).catch(showCinematicError);this.sync();
+                    },
+                    async updateThumbnail(id){
+                        if(this.busy||activeRenderJob)return;
+                        this.busy=true;
+                        try{await updateShotThumbnail(id,id===this.active?this.frame:undefined);}
+                        catch(error){showCinematicError(error);}
+                        finally{if(cinematicLibraryVue===this)this.sync();}
+                    },
                     create(){
                         if(this.busy||activeRenderJob)return;
                         runCinematicUndo(cinematicUI("create_sequence"),()=>{
@@ -4976,7 +6063,19 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                     toggleLoop(){if(activeRenderJob)return;const seq=getSequence(readDocument());if(seq)updateSequence(seq.id,{loop_preview:!seq.loop_preview});this.sync();}
                 },
                 computed:{filtered(){const query=(this.searchTerm||'').toLowerCase().trim();return this.shots.filter(shot=>shot.name.toLowerCase().includes(query));}},
-                template:`<div class="lf-cine-library"><div class="lf-cine-list list mobile_scrollbar"><div v-for="shot in filtered" :key="shot.id" class="lf-cine-shot" :class="{selected:active===shot.id}" role="button" tabindex="0" @click="select(shot.id)" @keydown.enter.prevent="select(shot.id)" @keydown.space.prevent="select(shot.id)" @contextmenu.prevent="menu(shot,$event)"><i class="material-icons">theaters</i><div><strong>{{shot.name}}</strong><small>{{shot.camera}} · {{shot.duration}}</small></div><button :disabled="busy" @click.stop="menu(shot,$event)" aria-label="${cinematicUI("sequence_actions")}" title="${cinematicUI("sequence_actions")}"><i class="material-icons">more_horiz</i></button></div><div v-if="!filtered.length" class="lf-cine-empty">${cinematicUI("no_matching_sequences")}</div></div><div v-if="renderMode" class="lf-cine-transport"><button :disabled="busy" @click="seek(0)" title="${cinematicUI("first_frame")}" aria-label="${cinematicUI("first_frame")}"><i class="material-icons">first_page</i></button><button :disabled="busy" @click="step(-1)" title="${cinematicUI("previous_frame")}" aria-label="${cinematicUI("previous_frame")}"><i class="material-icons">navigate_before</i></button><button :disabled="busy" @click="play" title="${cinematicUI("play_pause")}" aria-label="${cinematicUI("play_pause")}"><i class="material-icons">{{playing?'pause':'play_arrow'}}</i></button><button :disabled="busy" @click="step(1)" title="${cinematicUI("next_frame")}" aria-label="${cinematicUI("next_frame")}"><i class="material-icons">navigate_next</i></button><button :disabled="busy" :class="{active:loop}" :aria-pressed="loop" @click="toggleLoop" title="${cinematicUI("loop_preview")}" aria-label="${cinematicUI("loop_preview")}"><i class="material-icons">repeat</i></button><input type="number" :value="frame" :disabled="busy" @change="seek($event.target.value)" aria-label="${cinematicUI("current_frame")}"><span class="lf-cine-frame">/ {{last}}</span></div></div>`
+                template:`<div class="lf-cine-library">
+                    <div class="lf-cine-list list mobile_scrollbar">
+                        <div v-for="shot in filtered" :key="shot.id" class="lf-cine-shot" :class="{selected:active===shot.id,'lf-cine-film':shot.film}" :style="{'--lf-cine-branch':Math.min(shot.depth,3)}" @contextmenu.prevent="menu(shot,$event)">
+                            <button class="lf-cine-shot-select" :disabled="busy" :aria-pressed="active===shot.id" :title="[shot.name,shot.camera,shot.resolution,shot.duration].join(' · ')" @click="select(shot.id)">
+                                <img v-if="shot.thumbnail" :src="shot.thumbnail" alt=""><i v-else class="material-icons" aria-hidden="true">{{shot.film?'movie':'videocam'}}</i>
+                                <span><strong>{{shot.name}}</strong><small><span>{{shot.camera}}</span><span class="lf-shot-resolution">· {{shot.resolution}}</span><time>{{shot.duration}}</time></small></span>
+                            </button>
+                            <button :disabled="busy" @click="menu(shot,$event)" aria-label="${cinematicUI("sequence_actions")}" title="${cinematicUI("sequence_actions")}">
+                                <i class="material-icons" aria-hidden="true">more_horiz</i>
+                            </button>
+                        </div>
+                        <div v-if="!filtered.length" class="lf-cine-empty">${cinematicUI("no_matching_sequences")}</div>
+                    </div><div v-if="renderMode" class="lf-cine-transport"><button :disabled="busy" @click="seek(0)" title="${cinematicUI("first_frame")}" aria-label="${cinematicUI("first_frame")}"><i class="material-icons">first_page</i></button><button :disabled="busy" @click="step(-1)" title="${cinematicUI("previous_frame")}" aria-label="${cinematicUI("previous_frame")}"><i class="material-icons">navigate_before</i></button><button :disabled="busy" @click="play" title="${cinematicUI("play_pause")}" aria-label="${cinematicUI("play_pause")}"><i class="material-icons">{{playing?'pause':'play_arrow'}}</i></button><button :disabled="busy" @click="step(1)" title="${cinematicUI("next_frame")}" aria-label="${cinematicUI("next_frame")}"><i class="material-icons">navigate_next</i></button><button :disabled="busy" :class="{active:loop}" :aria-pressed="loop" @click="toggleLoop" title="${cinematicUI("loop_preview")}" aria-label="${cinematicUI("loop_preview")}"><i class="material-icons">repeat</i></button><input type="number" :value="frame" :disabled="busy" @change="seek($event.target.value)" aria-label="${cinematicUI("current_frame")}"><span class="lf-cine-frame">/ {{last}}</span></div></div>`
             };
         mountCinematicAnimationLibrary();
         cinematicUXTimer=setInterval(()=>{
@@ -4984,9 +6083,9 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             mountCinematicAnimationLibrary();
             if(Project.mode==='animate'&&!Panels.animations?.folded)cinematicLibraryVue?.sync?.();
             cinematicLibraryRenderPatch?.sync?.();
-            if(cinematicWorkspaceProject!==getActiveProject()){cinematicWorkspaceProject=getActiveProject();cinematicSequencePreview=false;cinematicCompositionFrame=null;cinematicCompositionPlan=null;cinematicCameraPathSignature='';}
+            if(cinematicWorkspaceProject!==getActiveProject()){cinematicWorkspaceProject=getActiveProject();nativeCinemaReturn=null;cinematicSequencePreview=false;cinematicCompositionFrame=null;cinematicCompositionPlan=null;cinematicCameraPathSignature='';}
             cinematicOutlinerColors?.sync();
-            ensureCameraInspectorOrder();initializeCinematicComposeLayout();
+            // Respect the user's existing dimensions and panel positions in Animate.
             installCinematicRecordingWorkflow();window.StudioRender?.refreshFrameWorkflow?.('lightflow_cinematic');
             cinematicCameraPanel?.inside_vue?.sync?.();
             syncCinematicCameraMonitor();syncCinematicLookFrame();
@@ -5006,6 +6105,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
 
     // Compose the current native render function, including other plugins' animation libraries.
     function mountCinematicAnimationLibrary() {
+        if(cinemaDesk)return; // Keep the user's native Animation library and its existing edit tools.
         const panel=window.Panels?.animations, native=panel?.inside_vue;
         if(!native?.$options?.render||!cinematicLibraryComponent||unloading)return;
         if(cinematicLibraryRenderPatch?.owner===native)return;
@@ -5574,14 +6674,21 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                 : physicalStateFromShot(shot, camera.base);
             const channels=options.channel&&CAMERA_KEY_CHANNELS.includes(options.channel)?[options.channel]:CAMERA_KEY_CHANNELS;
             const existing = camera.keyframes.find(entry => entry.frame === keyframeFrame&&JSON.stringify(cameraKeyChannels(entry))===JSON.stringify(channels));
+            const motionCurves={};
+            for(const channel of channels){
+                const owner=camera.keyframes.find(key=>key.frame===keyframeFrame&&cameraKeyChannels(key).includes(channel));
+                if(owner?.motion_curves?.[channel]&&!options.interpolation)motionCurves[channel]=owner.motion_curves[channel];
+            }
             const keyframe = normalizeCameraKeyframe({
+                spatial_continuity:channels.includes('position')&&camera.keyframes.some(k=>k.frame===keyframeFrame&&k.spatial_continuity&&cameraKeyChannels(k).includes('position')),
+                motion_curves:options.motion_curves??motionCurves,
                 id: existing?.id,
                 frame: keyframeFrame,
                 interpolation: options.interpolation || existing?.interpolation || 'smooth',
                 ...(options.channel?{channels}:{}),
                 state
             }, camera.base);
-            if (existing) Object.assign(existing, keyframe);
+            if (existing) {if(!keyframe.motion_curves)delete existing.motion_curves;Object.assign(existing, keyframe);}
             else camera.keyframes.push(keyframe);
             // One value per channel and time, while preserving other channels at that frame.
             camera.keyframes=camera.keyframes.filter(entry=>{
@@ -5593,9 +6700,11 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                 camera.name = cleanName(options.camera_name, camera.name);
             }
             camera.updated_at = Date.now();
-            document.active_sequence_id = sequence.id;
-            document.active_camera_id = camera.id;
-            sequence.camera_id = camera.id;
+            if (options.assign_to_sequence !== false) {
+                document.active_sequence_id = sequence.id;
+                document.active_camera_id = camera.id;
+                sequence.camera_id = camera.id;
+            }
             return deepClone(keyframe);
         }, { syncElements: options.syncElements !== false });
         return runCinematicUndo(options.undo_label || translate(
@@ -5628,6 +6737,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             const camera = getCamera(document, cameraId, sequence);
             const keyframe = camera?.keyframes.find(entry => entry.id === keyframeId);
             if (!sequence || !camera || !keyframe) return null;
+            if(['step','linear','smooth','ease_in','ease_out'].includes(interpolation))delete keyframe.motion_curves;
             keyframe.interpolation = ['step', 'linear', 'smooth', 'ease_in', 'ease_out'].includes(interpolation)
                 ? interpolation
                 : keyframe.interpolation;
@@ -6355,6 +7465,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                         camera.keyframes.push(separated);keyframe=separated;marker.cinematic_keyframe_id=separated.id;
                     }
                     keyframe.frame = nextFrame;
+                    if(keyframe.interpolation!==nextInterpolation && keyframe.motion_curves)delete keyframe.motion_curves[marker.channel];
                     keyframe.interpolation = nextInterpolation;
                     camera.keyframes = camera.keyframes.filter(entry=>{
                         if(entry.id===keyframe.id||entry.frame!==nextFrame)return true;
@@ -6370,14 +7481,22 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
     }
 
     function sampleCamera(cameraValue, frameValue) {
-        const camera = normalizeCamera(cameraValue);
-        if (!camera) return null;
+        let input = cameraSampleInputs.get(cameraValue);
+        if (!input) {
+            const camera = normalizeCamera(cameraValue);
+            if (!camera) return null;
+            const tracks = camera.keyframes.some(key=>key.channels||key.motion_curves||key.spatial_continuity)
+                ? CAMERA_KEY_CHANNELS.map(channel=>[channel,camera.keyframes.filter(key=>cameraKeyChannels(key).includes(channel))])
+                : null;
+            if (input === null) cameraSampleInputs.set(cameraValue, input = {camera, tracks});
+            else input = {camera, tracks};
+        }
+        const {camera, tracks} = input;
         const frame = finite(frameValue, 0);
-        if(camera.keyframes.some(key=>key.channels)){
+        if(tracks){
             const result=deepClone(camera.base);
-            for(const channel of CAMERA_KEY_CHANNELS){
-                const keys=camera.keyframes.filter(key=>cameraKeyChannels(key).includes(channel));
-                const sampled=sampleCameraKeyStates({base:camera.base,keyframes:keys},frame);
+            for(const [channel,keys] of tracks){
+                const sampled=sampleCameraKeyStates({base:camera.base,keyframes:keys},frame,channel);
                 for(const field of cameraChannelFields(channel))result[field]=deepClone(sampled[field]);
             }
             return normalizePhysicalCameraState(result,camera.base);
@@ -6385,7 +7504,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         return sampleCameraKeyStates(camera,frame);
     }
 
-    function sampleCameraKeyStates(camera,frame) {
+    function sampleCameraKeyStates(camera,frame,channel) {
         if (!camera.keyframes.length) return deepClone(camera.base);
         const exact = camera.keyframes.find(keyframe => Math.abs(frame - keyframe.frame) < 1e-8);
         if (exact) return deepClone(exact.state);
@@ -6397,12 +7516,13 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             const right = camera.keyframes[index + 1];
             if (frame < left.frame || frame > right.frame) continue;
             const span = Math.max(1e-8, right.frame - left.frame);
-            return interpolatePhysicalCameraState(
-                left.state,
-                right.state,
-                (frame - left.frame) / span,
-                left.interpolation
-            );
+            const amount=(frame-left.frame)/span, curve=left.motion_curves?.[channel];
+            const t=curve?cinemaBezierY(curve,amount):easeAmount(amount,left.interpolation);
+            const result=interpolatePhysicalCameraState(left.state,right.state,curve?t:amount,curve?'linear':left.interpolation);
+            if(channel==='position'&&(left.spatial_continuity||right.spatial_continuity)&&(curve||left.interpolation!=='step')){
+                result.position=cinemaRoundedPosition(camera.keyframes,index,t);
+            }
+            return result;
         }
         return deepClone(last.state);
     }
@@ -6411,7 +7531,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         if (previousFrame == null) return true;
         const low = Math.min(previousFrame, currentFrame), high = Math.max(previousFrame, currentFrame);
         // Interpolation belongs to the outgoing key. Montage sampling may skip the exact cut frame.
-        return CAMERA_KEY_CHANNELS.some(channel=>camera?.keyframes.filter(key=>cameraKeyChannels(key).includes(channel)).some((key,index,keys)=>index>0&&keys[index-1].interpolation==='step'&&low<key.frame-1e-8&&high>=key.frame-1e-8));
+        return CAMERA_KEY_CHANNELS.some(channel=>camera?.keyframes.filter(key=>cameraKeyChannels(key).includes(channel)).some((key,index,keys)=>index>0&&keys[index-1].interpolation==='step'&&!keys[index-1].motion_curves?.[channel]&&low<key.frame-1e-8&&high>=key.frame-1e-8));
     }
 
     function dispatchCinematicEvent(name, detail) {
@@ -6449,7 +7569,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
     }
 
     async function evaluateFrame(sequenceId, frameValue, options = {}) {
-        const document = options.render_document || readDocument();
+        const document = options.render_document || readDocumentView();
         const sequence = options.sequence_override || getSequence(document, sequenceId);
         const camera = getCamera(document, options.camera_id, sequence);
         if (!sequence) throw new Error('Cinematic sequence not found.');
@@ -6480,18 +7600,27 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         if (typeof Timeline !== 'undefined' && typeof Timeline.setTime === 'function') {
             Timeline.setTime(timeSeconds);
         }
-        if (camera) applyCameraTimelineStateToElement(getCameraElementById(camera.id), sampleCamera(camera, frame), sequence);
+        const baseCameraState = camera ? sampleCamera(camera, frame) : null;
+        if (camera) applyCameraTimelineStateToElement(getCameraElementById(camera.id), baseCameraState, sequence);
         if (typeof Animator !== 'undefined' && typeof Animator.preview === 'function') {
             const previousScope=cinematicFrameEvaluationScope;
             cinematicFrameEvaluationScope={document,sequence,frame};
-            try{Animator.preview(false);}finally{cinematicFrameEvaluationScope=previousScope;}
+            // Native animation and Scene Links gate transform replay on Modes.animate;
+            // outside Animate their own display-frame refresh resets actors to bind pose.
+            // Borrow only the synchronous evaluator flags. Do not select Animate, move
+            // panels, start transports or leave these flags set across a promise/frame.
+            const deskFrame=typeof Modes!=='undefined'&&getActiveProject()?.mode==='lf_cinema';
+            const hadMode=deskFrame&&Object.prototype.hasOwnProperty.call(Modes,'animate');
+            const modeFlag=deskFrame&&Modes.animate;
+            try{if(deskFrame)Modes.animate=true;Animator.preview(false);}
+            finally{if(deskFrame){if(hadMode)Modes.animate=modeFlag;else delete Modes.animate;}cinematicFrameEvaluationScope=previousScope;}
         }
         if (options.source === 'lightflow_cinematic_render' && typeof TextureAnimator !== 'undefined') {
             TextureAnimator.playAnimationFrame?.(timeSeconds);
         }
         let cameraState = null;
         if (camera && options.apply_camera !== false) {
-            cameraState = evaluatedCameraState(camera, sequence, frame);
+            cameraState = evaluatedCameraState(camera, sequence, frame, baseCameraState);
             applyPhysicalState(cameraState, sequence);
             applyCameraStateToElement(getCameraElementById(camera.id), cameraState, {sequence});
         }
@@ -6520,7 +7649,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             match_frame_ratio: sequence.match_frame_ratio,
             show_gizmos: false,
             destination: 'preview',
-            file_name: cleanFileComponent(sequence.name)
+            file_name: cleanFileComponent(sequence.delivery_name || sequence.name)
         };
         if (sequence.export_background === 'transparent') settings.background_mode = 'transparent';
         return settings;
@@ -6784,6 +7913,8 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                 sequence = getSequence(document, options.sequence_id);
             }
         }
+        // This job uses its own document copy, not the live editor's mutable draft.
+        cacheCameraSampleInputs(document);
         const camera = getCamera(document, options.camera_id, sequence);
         const sink = options.sink;
         if (!sequence) throw new Error('Cinematic sequence not found.');
@@ -6900,6 +8031,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                     job.cameraId = shot.camera.id;
                 }
                 const frameSequence = shot ? shot.renderSequence : sequence;
+                cinemaLayerRender={project,shot:frameSequence};
                 const sourceFrame = shot ? Math.min(shot.clip.out_frame - 1e-8,
                     shot.clip.in_frame + (frame - shot.start) / frameRateValue(sequence.frame_rate) *
                     frameRateValue(shot.sequence.frame_rate) * shot.clip.speed) : frame;
@@ -6918,6 +8050,12 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                 particleSession?.evaluate(evaluated.timeSeconds);
                 job.timings.evaluationMs += nowMs() - evaluationStart;
                 if (job.cancelled) break;
+                if (sink.reuseFrame && await sink.reuseFrame(frame)) {
+                    job.completedFrames++;
+                    updateRenderProgressDialog(job);
+                    await yieldForProgress();
+                    continue;
+                }
                 const progressNow = nowMs();
                 if (progressNow - lastProgressUpdate >= 100 || frame === firstFrame || frame === endFrame - 1) {
                     Blockbench.setStatusBarText(
@@ -6958,6 +8096,10 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                     },
                     {
                         silent: true,
+                        preserveSettings: true,
+                        lightVisibility:frameSequence.light_visibility,
+                        textLayerIds:frameSequence.text_layer_ids,
+                        cinemaLayerOptions:frameSequence.cinema_layers||null,
                         cinematicOffline: true,
                         cinematicSession,
                         yieldForProgress,
@@ -7012,6 +8154,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                 try { await sink.abort({ job: snapshotRenderJob(job), reason: error?.message || String(error), error }); } catch (abortError) {}
             }
         } finally {
+            cinemaLayerRender=null;
             try { controllerClock?.dispose(); } catch (clockError) { failure = failure || clockError; }
             try {
                 temporalSession?.dispose();
@@ -7092,7 +8235,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             String(date.getMinutes()).padStart(2, '0'),
             String(date.getSeconds()).padStart(2, '0')
         ].join('');
-        return cleanFileComponent(sequence.name) + '_' + stamp + '_' + Math.random().toString(36).slice(2, 6);
+        return cleanFileComponent(sequence.delivery_name || sequence.name) + '_' + stamp + '_' + Math.random().toString(36).slice(2, 6);
     }
 
     function formatFrameNumber(frame, digits) {
@@ -7102,9 +8245,37 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             : String(rounded).padStart(digits, '0');
     }
 
+    async function cinematicDigest(value) {
+        const bytes = typeof value === 'string' ? new TextEncoder().encode(value) : value;
+        const hash = await crypto.subtle.digest('SHA-256', bytes);
+        return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
+    }
+
+    async function recoverableProjectRevision(project) {
+        if (project !== getActiveProject() || !window.Codecs?.project?.compile) throw new Error('No active .bbmodel project.');
+        const model = window.Codecs.project.compile({raw:true, bitmaps:true});
+        delete model[PROJECT_PROPERTY];
+        delete model.editor_state;
+        const plugins=(window.Plugins?.all || []).filter(plugin=>plugin.installed&&
+            /^(?:lightflow_|light_manager$|studio_render$|shader_architect$|bedrock_structure_studio$)/.test(plugin.id));
+        const modules=(await Promise.all(plugins.map(async plugin=>{
+            const entry=window.Plugins?.installed?.find(item=>item.id===plugin.id);
+            const file=plugin.path||entry?.path||'';
+            let revision=entry?.lightflowPinnedPath||entry?.lightflowRef||file;
+            if(file&&typeof require==='function'&&!/^https?:/i.test(file)){
+                try{
+                    const fs=require('node:fs',{scope:file,optional:true,show_permission_dialog:false});
+                    if(fs?.promises?.readFile)revision=await cinematicDigest(await fs.promises.readFile(file));
+                }catch(_){/* The host may only expose the installed module origin and version. */}
+            }
+            return `${plugin.id}@${plugin.version}:${revision}`;
+        }))).sort();
+        return cinematicDigest(JSON.stringify([model, modules, Blockbench.version]));
+    }
+
     function createPngSequenceSink(target, options = {}) {
         const sequence = normalizeSequence(options.sequence || {});
-        const prefix = options.prefix || renderJobPrefix(sequence);
+        let prefix = options.prefix || renderJobPrefix(sequence);
         const digits = Math.max(4, String(Math.max(Math.abs(sequence.start_frame), Math.abs(sequence.end_frame - 1))).length);
         const manifest = {
             schema: 1,
@@ -7115,9 +8286,32 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         };
         const isDesktop = target?.kind === 'desktop_directory';
         const isWeb = target?.kind === 'web_directory';
-        const checkpointInterval = Math.max(1, Math.round(finite(options.checkpoint_interval, 24)));
+        const recoverable = !!options.projectRevision;
+        const checkpointInterval = recoverable ? 1 : Math.max(1, Math.round(finite(options.checkpoint_interval, 24)));
         if (!isDesktop && !isWeb) throw new Error('Unsupported PNG sequence target.');
+        const native = recoverable && isDesktop ? desktopFileModules(target.path) : null;
+        const records = new Map();
+        const frameFile = frame => prefix + '_' + formatFrameNumber(options.zero_based ? frame - manifest.first_frame : frame, digits) + '.png';
+        async function readNamedFile(fileName) {
+            try {
+                if (native) return await native.fs.readFile(native.path.join(target.path, fileName));
+                const handle = await target.handle.getFileHandle(fileName);
+                return new Uint8Array(await (await handle.getFile()).arrayBuffer());
+            } catch (error) {
+                if (error?.code === 'ENOENT' || error?.name === 'NotFoundError') return null;
+                throw error;
+            }
+        }
         async function writeNamedFile(fileName, content) {
+            if (native) {
+                const destination = native.path.join(target.path, fileName);
+                const staging = destination + '.tmp-' + createId('write');
+                try {
+                    await native.fs.writeFile(staging, new Uint8Array(await content.arrayBuffer()), {flag:'wx'});
+                    await native.fs.rename(staging, destination);
+                } finally { await native.fs.unlink(staging).catch(() => {}); }
+                return fileName;
+            }
             if (isDesktop) {
                 const data = content instanceof Blob ? await content.arrayBuffer() : content;
                 return writeDesktopFile(joinFilesystemPath(target.path, fileName), data, data instanceof ArrayBuffer ? 'binary' : 'text');
@@ -7126,12 +8320,15 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             const writable = await handle.createWritable();
             try {
                 await writable.write(content);
-            } finally {
                 await writable.close();
+            } catch (error) {
+                await writable.abort().catch(() => {});
+                throw error;
             }
             return fileName;
         }
         async function checkpoint() {
+            if (recoverable) manifest.frames = [...records.values()].sort((a,b) => a.frame - b.frame);
             manifest.completed_frames = manifest.frames.length;
             manifest.checkpoint_at = new Date().toISOString();
             await writeNamedFile(prefix + '_manifest.partial.json',
@@ -7139,10 +8336,29 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         }
         return {
             kind: 'png_sequence',
-            prefix,
+            get prefix() { return prefix; },
             async begin(context) {
+                manifest.first_frame = context.job.firstFrame;
+                manifest.end_frame = context.job.endFrame;
+                if (recoverable) {
+                    const {thumbnail, review_frame, updated_at, created_at, ...settingsSequence} = context.sequence;
+                    manifest.revision = await cinematicDigest(JSON.stringify([1, options.projectRevision, settingsSequence,
+                        context.camera, context.settings, context.outputResolution, manifest.first_frame, manifest.end_frame]));
+                    prefix = cleanFileComponent(context.sequence.delivery_name || context.sequence.name) + '_' + manifest.revision.slice(0,24);
+                    manifest.prefix = prefix;
+                    const priorBytes = await readNamedFile(prefix + '_manifest.partial.json');
+                    if (priorBytes) {
+                        let prior;
+                        try { prior = JSON.parse(new TextDecoder().decode(priorBytes)); } catch (_) {}
+                        if (prior?.revision === manifest.revision && Array.isArray(prior.frames)) for (const entry of prior.frames) {
+                            if (Number.isInteger(entry?.frame) && entry.frame >= manifest.first_frame && entry.frame < manifest.end_frame &&
+                                entry.file === frameFile(entry.frame) && /^[a-f0-9]{64}$/.test(entry.sha256)) records.set(entry.frame, entry);
+                        }
+                    }
+                }
                 manifest.job = context.job;
                 manifest.camera = context.camera;
+                manifest.resolution = context.outputResolution;
                 if (context.montage) manifest.montage = deepClone(context.montage);
                 manifest.sequence = deepClone(context.sequence);
                 manifest.settings = deepClone(context.settings);
@@ -7150,18 +8366,32 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                 manifest.status = 'rendering';
                 await checkpoint();
             },
+            async reuseFrame(frame) {
+                const record = records.get(frame);
+                if (!record) return false;
+                const bytes = await readNamedFile(record.file);
+                if (bytes?.byteLength === record.bytes && await cinematicDigest(bytes) === record.sha256) return true;
+                records.delete(frame);
+                return false;
+            },
             async writeFrame(payload) {
-                const outputFrame = options.zero_based ? manifest.frames.length : payload.frame;
-                const fileName = prefix + '_' + formatFrameNumber(outputFrame, digits) + '.png';
+                const fileName = frameFile(payload.frame);
                 const blob = await canvasToPngBlob(payload.canvas);
                 await writeNamedFile(fileName, blob);
-                manifest.frames.push({
+                const record = {
                     frame: payload.frame,
                     file: fileName,
                     timestamp_microseconds: payload.timestampMicroseconds,
                     duration_microseconds: payload.durationMicroseconds,
                     bytes: blob.size
-                });
+                };
+                if (recoverable) {
+                    record.sha256 = await cinematicDigest(await blob.arrayBuffer());
+                    records.set(payload.frame, record);
+                    await checkpoint();
+                    return;
+                }
+                manifest.frames.push(record);
                 if (manifest.frames.length % checkpointInterval === 0) await checkpoint();
             },
             async end(context) {
@@ -7179,10 +8409,13 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                 manifest.status = 'aborted';
                 manifest.abort_reason = context.reason || 'cancelled';
                 manifest.completed_frames = context.job?.completedFrames || manifest.frames.length;
-                await writeNamedFile(
-                    prefix + '_manifest.partial.json',
-                    new Blob([JSON.stringify(manifest, null, 2)], { type: 'application/json' })
-                );
+                if (manifest.started_at) await checkpoint();
+            },
+            get manifest() { return deepClone(manifest); },
+            async readVerifiedFrame(record) {
+                const bytes = await readNamedFile(record.file);
+                if (bytes?.byteLength !== record.bytes || await cinematicDigest(bytes) !== record.sha256) throw Error(`Frame ${record.frame} changed after rendering.`);
+                return new Blob([bytes], {type:'image/png'});
             }
         };
     }
@@ -7208,18 +8441,98 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
     }
 
     async function renderPngSequence(sequenceId, options = {}) {
-        const document = options.render_document || readDocument();
+        if(activeRenderJob)throw Error('A Lightflow Cinematic render is already active.');
+        const project = getActiveProject();
+        const document = options.render_document || readDocument(project);
         const sequence = getSequence(document, sequenceId);
         if (!sequence) throw new Error('Cinematic sequence not found.');
         const target = options.target || await choosePngSequenceTarget();
         if (!target) return { ok: false, cancelled: true, pickerCancelled: true, completedFrames: 0, totalFrames: 0 };
+        if (project !== getActiveProject()) throw new Error('The active Blockbench project changed before export.');
+        if (options.recover && /^temporal_/.test(sequence.samples)) throw new Error(cinematicUI('recovery_spatial_samples'));
+        const projectRevision = options.recover ? await recoverableProjectRevision(project) : '';
+        if(project!==getActiveProject()||activeRenderJob)throw Error('The originating project or render job changed.');
         if (options.progress) openRenderProgressDialog(sequence, 'png');
-        const sink = createPngSequenceSink(target, { sequence });
+        const sink = createPngSequenceSink(target, { sequence, projectRevision });
         const ownedProgressDialog = options.progress ? renderProgressDialog : null;
         try {
-            return await renderSequence({ ...options, sequence_id: sequence.id, sink });
+            const result = await renderSequence({ ...options, sequence_id: sequence.id, sink });
+            if (result.ok && projectRevision) {
+                result.outputPath = target.path || target.handle.name;
+                result.recoverySink = sink;
+            }
+            return result;
         } finally {
             if (ownedProgressDialog && renderProgressDialog === ownedProgressDialog) closeRenderProgressDialog();
+        }
+    }
+
+    function reportRecoverableRender(result) {
+        if (!result.recoverySink) return reportRenderResult(result);
+        const project = getActiveProject();
+        const encode = cinematicUI('encode_recovered_video');
+        Blockbench.showMessageBox({title:cinematicUI('recover_render'), message:cinematicUI('recovery_ready'),
+            icon:'video_file',buttons:[encode,'dialog.close'],confirm:0,cancel:1}, choice => {
+            if ((choice === 0 || choice === encode) && project === getActiveProject()) {
+                muxRecoveredFrames(result.recoverySink).then(reportRenderResult).catch(showCinematicError);
+            }
+        });
+    }
+
+    async function muxRecoveredFrames(source) {
+        if (activeRenderJob) throw Error('A Lightflow Cinematic render is already active.');
+        const manifest = source.manifest;
+        const {sequence, resolution, frames} = manifest;
+        if (manifest.status !== 'complete' || frames.length !== manifest.end_frame - manifest.first_frame ||
+            frames.some((record,index) => record.frame !== manifest.first_frame + index)) throw Error('The PNG sequence is incomplete.');
+        const format = CINEMATIC_VIDEO_FORMAT_IDS.includes(sequence.output_format) ? sequence.output_format
+            : sequence.export_background === 'transparent' ? 'webm' : 'mp4';
+        const target = await chooseBinaryExportTarget(format, sequence.delivery_name || sequence.name);
+        if (!target) return {pickerCancelled:true};
+        const job = {id:createId('cinematic_encode'),phase:'preparing',totalFrames:frames.length,completedFrames:0,startedAt:performance.now()};
+        let sink;
+        try {
+            if (activeRenderJob) throw Error('A Lightflow Cinematic render is already active.');
+            activeRenderJob = job;
+            openRenderProgressDialog(sequence, format);
+            const audioProvider = await resolveCinematicAudioProvider(sequence);
+            sink = createIntegratedVideoSink(target, {format,audioProvider});
+            activeSinkCancellation = () => sink.cancel();
+            await sink.begin({sequence,outputResolution:resolution});
+            const canvas = document.createElement('canvas');
+            [canvas.width, canvas.height] = resolution;
+            const ctx = canvas.getContext('2d');
+            const fps = frameRateValue(sequence.frame_rate);
+            job.phase = 'rendering';
+            for (const record of frames) {
+                if (job.cancelled) throw Error('Video encoding cancelled.');
+                const bitmap = await createImageBitmap(await source.readVerifiedFrame(record));
+                try {
+                    if (bitmap.width !== canvas.width || bitmap.height !== canvas.height) throw Error(`Unexpected size for frame ${record.frame}.`);
+                    ctx.clearRect(0,0,canvas.width,canvas.height);
+                    ctx.drawImage(bitmap,0,0);
+                } finally { bitmap.close(); }
+                const time = Math.round(job.completedFrames * 1e6 / fps);
+                await sink.writeFrame({canvas,sequence,frame:record.frame,sourceFrame:record.frame,keyFrame:job.completedFrames===0,
+                    timestampMicroseconds:time,durationMicroseconds:Math.round((job.completedFrames+1) * 1e6 / fps) - time});
+                job.completedFrames++;
+                updateRenderProgressDialog(job);
+            }
+            job.phase = 'finalizing';
+            updateRenderProgressDialog(job);
+            await sink.end();
+            return {ok:true,completedFrames:job.completedFrames,outputPath:target.outputPath};
+        } catch (error) {
+            try { if (sink) await sink.abort(); else await target.abort?.(); } catch (_) {}
+            if (!job.cancelled) throw error;
+            return {cancelled:true,completedFrames:job.completedFrames};
+        } finally {
+            if (activeRenderJob === job) {
+                activeRenderJob = null;
+                activeSinkCancellation = null;
+                closeRenderProgressDialog();
+                cinematicLibraryVue?.sync();
+            }
         }
     }
 
@@ -7251,50 +8564,139 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         } catch (error) { try { await target.abort?.(); } catch (_) {} throw error; }
     }
 
-    function openMontageDialog(selectedClipId = '') {
-        if (!getActiveProject()) return;
-        if(montageDraftProject!==getActiveProject()){montageClipDrafts.clear();montageCommonDraft=null;montageDraftProject=getActiveProject();}
+    function describeMontageDraft(document, montage, clipId) {
+        if (!montage.clips.length) return { valid: false, empty: true, text: cinematicUI('montage_empty') };
+        const error = (index, key) => ({
+            valid: false, text: cinematicUI('montage_shot') + ' ' + (index + 1) + ' · ' + cinematicUI(key)
+        });
+        for (let i = 0; i < montage.clips.length; i++) {
+            const clip = montage.clips[i], source = document.sequences.find(s => s.id === clip.sequence_id);
+            if (!source) return error(i, 'montage_lost');
+            if (!document.cameras.some(camera => camera.id === source.camera_id)) return error(i, 'montage_camera_required');
+            if (clip.in_frame < source.start_frame || clip.out_frame > source.end_frame || clip.out_frame <= clip.in_frame) {
+                return { valid: false, text: error(i, 'montage_bad_trim').text + ' ' + source.start_frame + '–' + source.end_frame + '.' };
+            }
+        }
+        // Report the same rounded boundary at mixed frame rates as the exporter.
+        try {
+            const plan = buildMontagePlan({ ...document, montage });
+            const chosen = plan.shots.find(shot => shot.clip.id === clipId);
+            const scope = chosen ? cinematicUI('montage_shot') + ' ' + (plan.shots.indexOf(chosen) + 1) +
+                ': ' + chosen.start + '–' + (chosen.end - 1) + ' · ' : '';
+            return { valid: true, text: scope + cinematicUI('montage_total') + ': ' +
+                sequenceDurationFrames(plan.sequence) + cinematicUI('frames') +
+                formatDurationSeconds(sequenceDurationSeconds(plan.sequence)) };
+        } catch (_) {
+            return { valid: false, text: cinematicUI('montage_too_short') };
+        }
+    }
+
+    function openMontageDialog(selectedClipId = '', draft = null) {
+        const project = getActiveProject();
+        if (!project || draft && draft.project !== project) return;
         montageDialog?.hide?.();
         const document = readDocument();
-        const montage = document.montage;
-        const clip = montage.clips.find(item => item.id === selectedClipId) || montage.clips[0];
-        const clipId = clip?.id || '';
-        let summary;
-        try {
-            const plan = buildMontagePlan(document);
-            summary = plan.shots.length + cinematicUI("shots") + sequenceDurationFrames(plan.sequence) + cinematicUI("frames") +
-                formatDurationSeconds(sequenceDurationSeconds(plan.sequence));
-        } catch (error) { summary = montage.clips.length?error.message:cinematicUI("choose_a_source_shot_and_add_it_to_the_montage"); }
+        // All operations, including list changes, stay in the same detached draft.
+        // Cancel discards them; Apply or Render commits the whole montage once.
+        const session = draft || { project, montage: deepClone(document.montage), tab: 'shots' };
+        const montage = session.montage, clips = montage.clips;
+        const clip = clips.find(item => item.id === selectedClipId) || clips[0];
+        const clipId = clip?.id || '', selectedIndex = clip ? clips.indexOf(clip) : -1;
+        const selectedSource = document.sequences.find(s => s.id === clip?.sequence_id);
+        const summary = describeMontageDraft(document, montage, clipId);
+        let dialog, ready = false;
+        const isCurrent = () => dialog && montageDialog === dialog && getActiveProject() === project;
         const remember = form => {
-            montageClipDrafts.set(clipId,deepClone(form));
-            // Output and audio belong to the whole montage; clip trims belong to one shot.
-            const {clip_id,source_sequence,in_frame,out_frame,speed,...common}=form;
-            montageCommonDraft=deepClone(common);
-        };
-        const save = form => {
-            remember(form);
-            const clips = readDocument().montage.clips.map(item => {
-                const draft=montageClipDrafts.get(item.id);return draft?{...item,sequence_id:draft.source_sequence||item.sequence_id,in_frame:draft.in_frame,out_frame:draft.out_frame,speed:draft.speed}:item;
+            if (!isCurrent()) return;
+            if (clip) {
+                clip.in_frame = Math.round(finite(form.in_frame, clip.in_frame));
+                clip.out_frame = Math.round(finite(form.out_frame, clip.out_frame));
+                clip.speed = clamp(finite(form.speed, clip.speed), .01, 100);
+            }
+            session.tab = form._montage_tab || session.tab;
+            const transparent = ['webm', 'mkv'].includes(form.output_format) && form.export_background === 'transparent';
+            Object.assign(montage, {
+                name: form.name ?? montage.name, frame_rate: normalizeFrameRate(form.frame_rate || montage.frame_rate),
+                resolution: form.resolution?.slice() || montage.resolution, samples: form.samples ?? montage.samples,
+                output_format: form.output_format || montage.output_format, video_codec: form.video_codec || montage.video_codec,
+                video_quality: form.video_quality || montage.video_quality, video_acceleration: form.video_acceleration || montage.video_acceleration,
+                export_background: form.export_background == null ? montage.export_background : transparent ? 'transparent' : 'scene',
+                keyframe_interval_seconds: form.keyframe_interval_seconds ?? montage.keyframe_interval_seconds,
+                audio_enabled: form.audio_enabled ?? montage.audio_enabled, audio_codec: form.audio_codec || montage.audio_codec,
+                audio_quality: form.audio_quality || montage.audio_quality, audio_sample_rate: form.audio_sample_rate || montage.audio_sample_rate,
+                audio_channels: form.audio_channels || montage.audio_channels
             });
-            return updateMontage({ name: form.name, frame_rate: normalizeFrameRate(form.frame_rate),
-                resolution: form.resolution, samples: form.samples, video_quality: form.video_quality,
-                output_format: form.output_format, video_codec: form.video_codec || 'auto',
-                video_acceleration: form.video_acceleration,
-                export_background: ['webm', 'mkv'].includes(form.output_format) && form.export_background === 'transparent'
-                    ? 'transparent' : 'scene',
-                keyframe_interval_seconds: form.keyframe_interval_seconds,
-                audio_enabled: form.audio_enabled !== false,
-                audio_codec: form.audio_codec || 'auto',
-                audio_quality: form.audio_quality || montage.audio_quality,
-                audio_sample_rate: form.audio_sample_rate || montage.audio_sample_rate,
-                audio_channels: form.audio_channels || montage.audio_channels,
-                clips });
         };
-        montageDialog = new Dialog({
+        const refresh = () => {
+            const state = describeMontageDraft(document, montage, clipId);
+            const fields = dialog.form?.form_data, info = fields?.summary;
+            info?.setValue?.(state.text);
+            info?.bar?.classList.toggle('lf-cine-invalid', !state.valid && !state.empty);
+            const render = fields?.render_tools?.bar?.querySelector('button');
+            if (render) render.disabled = !state.valid;
+            return state;
+        };
+        const commit = (form, render = false) => {
+            if (!isCurrent() || activeRenderJob) return false;
+            remember(form);
+            const state = refresh();
+            if (!state.valid && (render || !state.empty)) {
+                Blockbench.showQuickMessage(state.text); return false;
+            }
+            const current = readDocumentView().montage;
+            const normalized = normalizeMontage(montage);
+            if (JSON.stringify(current) !== JSON.stringify(normalized)) {
+                runCinematicUndo(cinematicUI('apply_montage_settings'), () => updateMontage(normalized, { undo: false }));
+            }
+            montageDialog = null;
+            return true;
+        };
+        const change = (mutate) => {
+            if (!isCurrent()) return;
+            remember(dialog.getFormResult());
+            const next = mutate();
+            openMontageDialog(next, session);
+        };
+        const chooseSource = (anchor, replacing) => {
+            const options = document.sequences.map((source, index) => ({
+                id: 'montage_source_' + index, name: source.name, icon: 'theaters',
+                description: source.start_frame + '–' + (source.end_frame - 1) + ' · ' + formatDurationSeconds(sequenceDurationSeconds(source)),
+                click: () => change(() => {
+                    if (replacing && source.id === clip?.sequence_id) return clip.id;
+                    const entry = { id: replacing ? clip.id : createId('clip'), sequence_id: source.id,
+                        in_frame: source.start_frame, out_frame: source.end_frame, speed: 1 };
+                    if (replacing) clips[selectedIndex] = entry;
+                    else clips.push(entry);
+                    return entry.id;
+                })
+            }));
+            openViewportLibraryMenu(options, [], anchor, { placeholder: cinematicUI('search_clip_sources') });
+        };
+        const shotActions = event => {
+            if (!clip || !isCurrent()) return;
+            const anchor = event.currentTarget;
+            const move = offset => change(() => {
+                clips.splice(selectedIndex, 1); clips.splice(selectedIndex + offset, 0, clip); return clip.id;
+            });
+            new Menu([
+                { name: cinematicUI('replace_shot_source'), icon: 'swap_horiz', click: () => Vue.nextTick(() => {
+                    if (isCurrent()) chooseSource(anchor, true);
+                }) },
+                { name: translate('lightflow_cinematic.montage.duplicate', 'Duplicate'), icon: 'content_copy', click: () => change(() => {
+                    const copy = { ...clip, id: createId('clip') }; clips.splice(selectedIndex + 1, 0, copy); return copy.id;
+                }) },
+                { name: translate('lightflow_cinematic.montage.earlier', 'Earlier'), icon: 'arrow_upward', condition: () => selectedIndex > 0, click: () => move(-1) },
+                { name: translate('lightflow_cinematic.montage.later', 'Later'), icon: 'arrow_downward', condition: () => selectedIndex < clips.length - 1, click: () => move(1) },
+                '_', { name: translate('lightflow_cinematic.montage.remove', 'Remove'), icon: 'remove', click: () => change(() => {
+                    clips.splice(selectedIndex, 1); return clips[Math.min(selectedIndex, clips.length - 1)]?.id || '';
+                }) }
+            ]).open(anchor);
+        };
+        dialog = montageDialog = new Dialog({
             id: 'lightflow_cinematic_montage', title: 'lightflow_cinematic.montage.title', width: 720,
             form: (window.LightManagerUI?.prepareForm || (form => form))(cinematicTabbedForm({
                 name: cinematicText({ label: 'generic.name', value: montage.name }),
-                summary: { type: 'info', text: summary },
+                summary: { type: 'info', text: summary.text },
                 frame_rate: cinematicSelect({ label: 'lightflow_cinematic.field.frame_rate', value: frameRateKey(montage.frame_rate), options: frameRateOptions(montage.frame_rate) }),
                 resolution: cinematicVector({ label: 'lightflow_cinematic.field.resolution', dimensions: 2, value: montage.resolution, integer: true, min: 1 }, [1920, 1080]),
                 samples: cinematicSelect({ label: 'lightflow_cinematic.field.samples', value: montage.samples,
@@ -7305,22 +8707,22 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                     options: { png: translate('lightflow_cinematic.option.png_sequence', 'PNG image sequence'), mp4: 'MP4', mov: 'MOV', webm: 'WebM', mkv: 'Matroska / MKV',
                         mpegts: 'MPEG-TS', gif: 'GIF' } }),
                 preview_note: { type: 'info', text: translate('lightflow_cinematic.output.preview_note',
-                    'Render & Preview keeps the finished clip in Blockbench first. Save it wherever you want after reviewing it; saving does not render again.'),
+                    'Review the finished video in Blockbench. Save As copies it without rendering again.'),
                     condition: form => form.output_format !== 'png' },
                 png_note: { type: 'info', text: translate('lightflow_cinematic.output.png_note',
-                    'PNG sequence exports individual frames. Choose a dedicated folder to keep the images together.'),
+                    'Review the frames, then choose Save ZIP to keep the numbered PNG files.'),
                     condition: form => form.output_format === 'png' },
-                video_codec: cinematicSelect({ label: 'lightflow_cinematic.field.codec', value: montage.video_codec || 'auto', options: { auto: 'Auto · runtime compatible' },
+                video_codec: cinematicSelect({ label: 'lightflow_cinematic.field.codec', value: montage.video_codec || 'auto', options: { auto: cinematicUI('montage_auto'), ...(montage.video_codec && montage.video_codec !== 'auto' ? { [montage.video_codec]: montage.video_codec } : {}) },
                     condition: form => CINEMATIC_VIDEO_FORMAT_IDS.includes(form.output_format) }),
                 video_quality: cinematicSelect({ label: 'lightflow_cinematic.field.video_quality', value: montage.video_quality,
-                    options: { low: 'Draft', medium: 'Standard', high: 'High', 'very-high': 'Cinematic / Very High' },
+                    options: { low: 'lightflow_cinematic.quality.low', medium: 'lightflow_cinematic.quality.medium', high: 'lightflow_cinematic.quality.high', 'very-high': 'lightflow_cinematic.quality.very_high' },
                     condition: form => CINEMATIC_VIDEO_FORMAT_IDS.includes(form.output_format) }),
                 video_acceleration: cinematicSelect({ label: 'lightflow_cinematic.field.encoder_acceleration', value: montage.video_acceleration,
                     options: { 'no-preference': 'lightflow_cinematic.acceleration.auto', 'prefer-hardware': 'lightflow_cinematic.acceleration.hardware',
                         'prefer-software': 'lightflow_cinematic.acceleration.software' },
                     condition: form => CINEMATIC_VIDEO_FORMAT_IDS.includes(form.output_format) }),
                 export_background: cinematicSelect({ label: 'lightflow_cinematic.field.background', value: montage.export_background,
-                    options: { scene: 'lightflow_cinematic.background.scene', transparent: 'Transparent · WebM/MKV VP9 only' },
+                    options: { scene: 'lightflow_cinematic.background.scene', transparent: cinematicUI('transparent_vp9') },
                     condition: form => ['webm', 'mkv'].includes(form.output_format) }),
                 keyframe_interval_seconds: cinematicNumber({ label: 'lightflow_cinematic.field.keyframe_interval',
                     value: montage.keyframe_interval_seconds, min: 0, max: 60, step: 0.25,
@@ -7341,60 +8743,46 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                 audio_channels: cinematicNumber({ label: 'lightflow_cinematic.field.audio_channels', value: montage.audio_channels,
                     integer: true, min: 1, max: 8,
                     condition: form => CINEMATIC_VIDEO_FORMAT_IDS.includes(form.output_format) && !!cinematicAudioProviderFactory && form.audio_enabled }, 2),
-                _shots: cinematicSection('lightflow_cinematic.montage.shots', 'Shots', 'view_list'),
-                clip_id: cinematicSelect({ label: 'lightflow_cinematic.montage.shot', value: clipId || '__empty__',
-                    options: montage.clips.length ? Object.fromEntries(montage.clips.map((item, index) => [item.id,
-                        (index + 1) + ' · ' + (document.sequences.find(sequence => sequence.id === item.sequence_id)?.name || cinematicUI("missing_shot"))])) : { __empty__: '—' } }),
-                in_frame: cinematicNumber({ label: 'lightflow_cinematic.montage.in', value: clip?.in_frame || 0, integer: true, condition: () => !!clip }, 0),
-                out_frame: cinematicNumber({ label: 'lightflow_cinematic.montage.out', value: clip?.out_frame || 1, integer: true, condition: () => !!clip }, 1),
+                _add_shot: { type: 'action_button', semantic_button: true, text: translate('lightflow_cinematic.montage.add', 'Add shot'),
+                    icon: 'add', click: event => chooseSource(event.currentTarget, false) },
+                clip_id: cinematicSelect({ label: 'lightflow_cinematic.montage.shot', value: clipId || '__empty__', condition: () => !!clip,
+                    options: clips.length ? Object.fromEntries(clips.map((item, index) => [item.id,
+                        (index + 1) + ' · ' + (document.sequences.find(sequence => sequence.id === item.sequence_id)?.name || cinematicUI('missing_shot'))])) : { __empty__: '—' } }),
+                trim_note: { type: 'info', condition: () => !!selectedSource, text: selectedSource
+                    ? cinematicUI('montage_source') + ' ' + selectedSource.start_frame + '–' + (selectedSource.end_frame - 1) + ' · ' +
+                        Number(frameRateValue(selectedSource.frame_rate).toFixed(3)) + ' fps. ' + cinematicUI('montage_scope') : '' },
+                in_frame: cinematicNumber({ label: 'lightflow_cinematic.montage.in', value: clip?.in_frame ?? 0, integer: true, condition: () => !!clip }, selectedSource?.start_frame ?? 0),
+                out_frame: cinematicNumber({ label: 'lightflow_cinematic.montage.out', value: clip?.out_frame ?? 1, integer: true, condition: () => !!clip }, selectedSource?.end_frame ?? 1),
                 speed: cinematicNumber({ label: 'lightflow_cinematic.field.playback_rate', value: clip?.speed || 1, min: 0.01, max: 100, condition: () => !!clip }, 1),
-                source_sequence: cinematicSelect({ label: 'lightflow_cinematic.group.sequence', value: clip?.sequence_id || document.active_sequence_id, options: sequenceOptions(document) }),
-                shot_tools: { type: 'buttons', buttons: ['lightflow_cinematic.montage.add', 'lightflow_cinematic.montage.duplicate',
-                    'lightflow_cinematic.montage.earlier', 'lightflow_cinematic.montage.later', 'lightflow_cinematic.montage.remove'],
-                    click(index) {
-                        const form = montageDialog.getFormResult();
-                        if(index!==0&&!clipId)return;
-                        const selectedIndex=readDocument().montage.clips.findIndex(item=>item.id===clipId);
-                        if((index===2&&selectedIndex<=0)||(index===3&&selectedIndex>=readDocument().montage.clips.length-1))return;
-                        let nextId = clipId;
-                        runCinematicUndo('Edit Cinematic Montage', () => {
-                            remember(form);
-                            if (index === 0) nextId = addMontageClip(form.source_sequence).id;
-                            else if (clipId && index === 1) {
-                                const current = readDocument().montage;
-                                const selectedIndex = current.clips.findIndex(item => item.id === clipId);
-                                const duplicate = { ...current.clips[selectedIndex], id: createId('clip'),
-                                    sequence_id: form.source_sequence || current.clips[selectedIndex].sequence_id,
-                                    in_frame: form.in_frame, out_frame: form.out_frame, speed: form.speed };
-                                current.clips.splice(selectedIndex + 1, 0, duplicate); updateMontage(current); nextId = duplicate.id;
-                            } else if (clipId && index === 2) moveMontageClip(clipId, -1);
-                            else if (clipId && index === 3) moveMontageClip(clipId, 1);
-                            else if (clipId && index === 4) { deleteMontageClip(clipId); nextId = ''; }
-                        });
-                        openMontageDialog(nextId);
-                    } },
-                render_tools: { type: 'buttons', buttons: [translate('lightflow_cinematic.button.render_export', 'Render / Export')],
+                shot_tools: { type: 'action_button', semantic_button: true, text: cinematicUI('shot_actions'), icon: 'more_horiz',
+                    condition: () => !!clip, click: shotActions },
+                render_tools: { type: 'action_button', semantic_button: true,
+                    text: isCinematicDesktop() ? cinematicUI('montage_preview') : translate('lightflow_cinematic.button.render_export', 'Render / Export'),
+                    icon: 'video_file', condition: () => !!clip,
                     click() {
-                        save(montageDialog.getFormResult());
-                        montageDialog.hide(); montageDialog = null;
+                        if (!commit(dialog.getFormResult(), true)) return;
+                        dialog.hide();
                         renderConfiguredMontage().then(reportRenderResult).catch(showCinematicError);
-                    } }
-            },[['shots',cinematicUI("shots_2"),'view_list'],['output',cinematicUI("output"),'video_file'],['audio',cinematicUI("audio"),'volume_up']], '_montage_tab', montageWorkflowTab,
-                key=>['name','summary'].includes(key)?null:key.startsWith('audio_')?'audio':['_shots','clip_id','in_frame','out_frame','speed','source_sequence','shot_tools'].includes(key)?'shots':'output')),
+                    }
+                }
+            }, [['shots', cinematicUI('shots_2'), 'view_list'], ['output', cinematicUI('output'), 'video_file'], ['audio', cinematicUI('audio'), 'volume_up']],
+                '_montage_tab', session.tab, key => ['name', 'summary'].includes(key) ? null : key.startsWith('audio_') ? 'audio' :
+                    ['_add_shot', 'clip_id', 'trim_note', 'in_frame', 'out_frame', 'speed', 'shot_tools'].includes(key) ? 'shots' : 'output')),
             onFormChange(form) {
-                applyCinematicResolutionPreset(form,montageDialog);
-                montageWorkflowTab=form._montage_tab||montageWorkflowTab;
+                if (!ready || !isCurrent()) return;
+                applyCinematicResolutionPreset(form, dialog);
+                remember(form);
                 if (form.clip_id && form.clip_id !== '__empty__' && form.clip_id !== clipId) {
-                    remember({...form,clip_id:clipId});openMontageDialog(form.clip_id);
-                }else remember(form);
+                    openMontageDialog(form.clip_id, session);
+                } else refresh();
             },
-            buttons:[cinematicUI("apply"),'dialog.cancel'],
-            onConfirm(form) { runCinematicUndo(cinematicUI("apply_montage_settings"),()=>save(form));montageClipDrafts.clear();montageCommonDraft=null;montageDraftProject=null;montageDialog = null; },
-            onCancel() { montageClipDrafts.clear();montageCommonDraft=null;montageDraftProject=null;montageDialog = null; }
+            buttons: [cinematicUI('apply'), 'dialog.cancel'],
+            onConfirm(form) { return commit(form); },
+            onCancel() { if (montageDialog === dialog) montageDialog = null; }
         });
-        montageDialog.show();
-        const draft=montageClipDrafts.get(clipId);
-        if(draft||montageCommonDraft)montageDialog.setFormValues?.({...draft,...montageCommonDraft,clip_id:clipId||'__empty__',_montage_tab:montageWorkflowTab},false);
+        dialog.show();
+        ready = true;
+        refresh();
     }
 
     function desktopFileModules(scope, options = {}) {
@@ -7777,6 +9165,73 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
 
     function createCinematicGifQuantizer() {
         let exactColors = null, previousPalette = null;
+        let remapManyColors = null;
+
+        // Search the existing palette exactly, without scanning every color
+        // for every previously unseen RGB565 cell. The tree is built only for
+        // frames that exceed the 255 opaque colors in the exact path.
+        function makeManyColorRemapper() {
+            const cache = new Int16Array(65536);
+            const indices = new Uint8Array(255), red = new Uint8Array(255);
+            const green = new Uint8Array(255), blue = new Uint8Array(255);
+            const axes = new Uint8Array(255), left = new Int16Array(255), right = new Int16Array(255);
+            let size, r, g, b, nearestDistance, nearestIndex;
+
+            function build(palette, entries) {
+                if (!entries.length) return -1;
+                let minR = 255, minG = 255, minB = 255, maxR = 0, maxG = 0, maxB = 0;
+                for (const i of entries) {
+                    const c = palette[i];
+                    minR = Math.min(minR, c[0]); maxR = Math.max(maxR, c[0]);
+                    minG = Math.min(minG, c[1]); maxG = Math.max(maxG, c[1]);
+                    minB = Math.min(minB, c[2]); maxB = Math.max(maxB, c[2]);
+                }
+                const spanR = maxR - minR, spanG = maxG - minG, spanB = maxB - minB;
+                const axis = spanR >= spanG && spanR >= spanB ? 0 : spanG >= spanB ? 1 : 2;
+                entries.sort((a, b) => palette[a][axis] - palette[b][axis]);
+                const middle = entries.length >>> 1, i = entries[middle], node = size++;
+                const c = palette[i];
+                indices[node] = i; red[node] = c[0]; green[node] = c[1]; blue[node] = c[2]; axes[node] = axis;
+                left[node] = build(palette, entries.slice(0, middle));
+                right[node] = build(palette, entries.slice(middle + 1));
+                return node;
+            }
+
+            function search(node) {
+                if (node < 0) return;
+                const dr = red[node] - r, dg = green[node] - g, db = blue[node] - b;
+                const error = dr * dr + dg * dg + db * db, index = indices[node];
+                // The linear scan chose the first palette entry on ties. A
+                // branch at exactly the best bound can still improve the tie.
+                if (error < nearestDistance || (error === nearestDistance && index < nearestIndex)) {
+                    nearestDistance = error;
+                    nearestIndex = index;
+                }
+                const axis = axes[node], delta = axis === 0 ? dr : axis === 1 ? dg : db;
+                const near = delta > 0 ? left[node] : right[node], far = delta > 0 ? right[node] : left[node];
+                search(near);
+                if (delta * delta <= nearestDistance) search(far);
+            }
+
+            return (data, indexed, palette) => {
+                size = 0;
+                const root = build(palette, Array.from(palette, (_, i) => i));
+                cache.fill(-1);
+                for (let p = 0, i = 0; p < indexed.length; p++, i += 4) {
+                    if (data[i + 3] < 128) { indexed[p] = 0; continue; }
+                    const key = ((data[i] >> 3) << 11) | ((data[i + 1] >> 2) << 5) | (data[i + 2] >> 3);
+                    let index = cache[key];
+                    if (index < 0) {
+                        r = ((key >> 11) << 3) + 4; g = (((key >> 5) & 63) << 2) + 2; b = ((key & 31) << 3) + 4;
+                        nearestDistance = Infinity; nearestIndex = -1;
+                        search(root);
+                        index = nearestIndex;
+                        cache[key] = index;
+                    }
+                    indexed[p] = index + 1;
+                }
+            };
+        }
         return data => {
             const indexed = new Uint8Array(data.length / 4);
             // Reuse an exact palette only when every visible RGB still belongs
@@ -7832,27 +9287,8 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             const opaquePalette = cinematicGifCodec.quantize(samples, 255, { format: 'rgb444' });
             // Deterministic RGB565 cell centers avoid making an entire color bin
             // depend on whichever edge pixel was visited first in this frame.
-            const cache = new Int16Array(65536); cache.fill(-1);
-            for (let p = 0, i = 0; p < indexed.length; p++, i += 4) {
-                if (data[i + 3] < 128) { indexed[p] = 0; continue; }
-                const key = ((data[i] >> 3) << 11) | ((data[i + 1] >> 2) << 5) | (data[i + 2] >> 3);
-                let index = cache[key];
-                if (index < 0) {
-                    const r = ((key >> 11) << 3) + 4, g = (((key >> 5) & 63) << 2) + 2, b = ((key & 31) << 3) + 4;
-                    let distance = Infinity;
-                    for (let c = 0; c < opaquePalette.length; c++) {
-                        const color = opaquePalette[c];
-                        let delta = color[0] - r, error = delta * delta;
-                        if (error >= distance) continue;
-                        delta = color[1] - g; error += delta * delta;
-                        if (error >= distance) continue;
-                        delta = color[2] - b; error += delta * delta;
-                        if (error < distance) { distance = error; index = c; }
-                    }
-                    cache[key] = index;
-                }
-                indexed[p] = index + 1;
-            }
+            if (!remapManyColors) remapManyColors = makeManyColorRemapper();
+            remapManyColors(data, indexed, opaquePalette);
             return { indexed, palette: [[0, 0, 0], ...opaquePalette] };
         };
     }
@@ -8653,7 +10089,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             id: createId('cinematic_artifact'),
             project: getActiveProject(),
             sequenceId: sequence?.id || '',
-            sequenceName: cleanName(options.name || sequence?.name, options.montage ? 'Montage' : 'Cinematic'),
+            sequenceName: cleanName(options.name || sequence?.delivery_name || sequence?.name, options.montage ? 'Montage' : 'Cinematic'),
             montage: options.montage === true,
             format,
             extension: cinematicFileExtension(format),
@@ -8674,6 +10110,16 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         };
     }
 
+    function updateClipSaveStatus(artifact, message) {
+        if (artifact !== lastRenderedArtifact || !renderedClipDialog?.object || artifact.format === 'png') return;
+        const dialog = renderedClipDialog.object;
+        const status = dialog.querySelector('[data-result-feedback]');
+        if (status) status.title = status.textContent = message;
+        const buttons = dialog.querySelectorAll('.button_bar>button');
+        if (buttons[0]) buttons[0].disabled = !!artifact.saving;
+        if (buttons[1]) buttons[1].disabled = !!artifact.saving || artifact.project !== getActiveProject();
+    }
+
     async function saveRenderedArtifact(artifact = lastRenderedArtifact) {
         if (!artifact) throw new Error(translate('lightflow_cinematic.message.no_render', 'Render a clip first.'));
         if(artifact.format==='png')return saveSequenceArchive(artifact);
@@ -8681,7 +10127,13 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         if (!extension) throw new Error('The rendered clip has no writable file extension.');
 
         if (artifact.managedTarget?.getFile && typeof window !== 'undefined' && typeof window.showSaveFilePicker === 'function') {
-            const sourceFile = await artifact.managedTarget.getFile();
+            // PNG archives already own an exclusive save operation and a chosen handle.
+            if (!artifact.saveHandle && artifact.saving) return null;
+            if (!artifact.saveHandle) {
+                artifact.saving = true;
+                updateClipSaveStatus(artifact, cinematicUI('pick_save_location'));
+            }
+            let completed = false, cancelled = false;
             try {
                 const handle = artifact.saveHandle || await window.showSaveFilePicker({
                     suggestedName: cleanFileComponent(artifact.sequenceName || 'Cinematic') + '.' + extension,
@@ -8690,13 +10142,26 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                         accept: { [artifact.mimeType || cinematicMimeType(artifact.format)]: ['.' + extension] }
                     }]
                 });
+                if (!artifact.saveHandle) updateClipSaveStatus(artifact, cinematicUI('clip_writing'));
+                const sourceFile = await artifact.managedTarget.getFile();
                 const writable = await handle.createWritable();
                 await sourceFile.stream().pipeTo(writable);
                 artifact.savedPath = handle.name || cleanFileComponent(artifact.sequenceName || 'Cinematic') + '.' + extension;
+                completed = true;
                 return artifact.savedPath;
             } catch (error) {
-                if (error?.name === 'AbortError') return null;
-                throw error;
+                if (error?.name === 'AbortError') { cancelled = true; return null; }
+                if (artifact.saveHandle) throw error;
+                console.warn('[Lightflow Cinematic] Could not save the recording.', error);
+                if (artifact === lastRenderedArtifact && renderedClipDialog?.object?.isConnected) return null;
+                throw new Error(cinematicUI('clip_retry_save'));
+            } finally {
+                if (!artifact.saveHandle) {
+                    artifact.saving = false;
+                    const previous = artifact.savedPath ? cinematicUI('saved') + artifact.savedPath : cinematicUI('temporary_preview_save_to_keep_it');
+                    updateClipSaveStatus(artifact, completed || cancelled ? previous : cinematicUI('clip_retry_save'));
+                    if (artifact.discarded) await disposeRenderedArtifact(artifact);
+                }
             }
         }
 
@@ -8743,7 +10208,8 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         const dimensions = Array.isArray(artifact?.resolution) ? artifact.resolution.join(' × ') : '';
         const fps = artifact?.frameRate ? Number(frameRateValue(artifact.frameRate).toFixed(3)) + ' fps' : '';
         const frames = artifact?.totalFrames ? artifact.totalFrames + ' ' + translate('lightflow_cinematic.unit.frames', 'frames') : '';
-        const parts = [String(artifact?.format || '').toUpperCase(), dimensions, fps, frames].filter(Boolean);
+        const duration = artifact?.totalFrames && artifact?.frameRate ? formatDurationSeconds(artifact.totalFrames / frameRateValue(artifact.frameRate)) : '';
+        const parts = [String(artifact?.format || '').toUpperCase(), dimensions, fps, frames, duration].filter(Boolean);
         return parts.join('  ·  ');
     }
 
@@ -8800,7 +10266,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                 '</style><div class="lf-result-header"><span class="lf-result-name">' + escapeCinematicHtml(artifact.sequenceName) +
                 '</span><span class="lf-result-meta">' + escapeCinematicHtml(renderedArtifactSummary(artifact)) + '</span></div>' + media +
                 (artifact.format==='png' ? '<div class="lf-result-status"><progress data-sequence-progress aria-label="'+cinematicUI("generation_progress")+'" max="1" value="0"></progress><span data-sequence-status role="status"></span></div>' : '') +
-                '<div data-result-feedback title="' + escapeCinematicHtml(saved) + '">' + escapeCinematicHtml(artifact.savedPath || cinematicUI("temporary_preview_save_to_keep_it")) + '</div>'
+                '<div data-result-feedback role="status" title="' + escapeCinematicHtml(saved) + '">' + escapeCinematicHtml(artifact.savedPath || cinematicUI("temporary_preview_save_to_keep_it")) + '</div>'
             ],
             buttons: [artifact.format==='png'?cinematicUI("save_zip"):'lightflow_cinematic.button.save_as', 'lightflow_cinematic.button.render_again', 'dialog.close'],
             confirmIndex: 2,
@@ -8811,7 +10277,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                 if(index===0){
                     saveRenderedArtifact(artifact).then(savedPath=>{
                         if (savedPath) {
-                            const feedback=renderedClipDialog?.object?.querySelector('[data-result-feedback]');
+                            const feedback=artifact===lastRenderedArtifact && renderedClipDialog?.object?.querySelector('[data-result-feedback]');
                             if(feedback)feedback.textContent=cinematicUI("saved")+savedPath;
                             Blockbench.showQuickMessage(translate('lightflow_cinematic.message.saved','Cinematic clip saved.'));
                         }
@@ -8838,6 +10304,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         }
         const again=renderedClipDialog.object?.querySelectorAll('.button_bar>button')[1];
         if(again)again.disabled=artifact.project!==getActiveProject();
+        if (artifact.saving && artifact.format !== 'png') updateClipSaveStatus(artifact,cinematicUI('clip_writing'));
         const renderedMedia = renderedClipDialog.object?.querySelector('video,img');
         if (renderedMedia && window.LightManagerUI?.mediaViewer?.mount) {
             const host = document.createElement('div'); renderedMedia.before(host);
@@ -8986,6 +10453,20 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         const sequence = getSequence(document, sequenceId);
         if (!sequence) throw new Error('Cinematic sequence not found.');
         const format = options.format || 'mp4';
+        // Match Record in the UI. A directory is a destination, not consent to
+        // launch a process. Keep the PNG-master pipeline for explicit callers.
+        if (options.backend !== 'ffmpeg' && !options.ffmpeg_path) {
+            const encode = format === 'gif' ? renderGifSequence : renderIntegratedVideoSequence;
+            if (options.target?.kind !== 'desktop_directory') {
+                return encode(sequenceId, { ...options, format });
+            }
+            const target = await createDesktopExportTarget(options.target.path, format, 'delivery');
+            if (getActiveProject() !== project || !getSequence(options.render_document || readDocument(), sequenceId)) {
+                await target.abort();
+                throw new Error('The active project or sequence changed before export.');
+            }
+            return encode(sequenceId, { ...options, format, target });
+        }
         const executable = options.ffmpeg_path || 'ffmpeg';
         // Validate configuration and actual encoder availability before rendering any frames.
         videoEncodingArguments(sequence, 'frames_%04d.png', 'delivery.' + format, { ...options, format });
@@ -9698,6 +11179,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         playbackState.startClock = typeof performance !== 'undefined' ? performance.now() : Date.now();
         playbackState.inFlight = false;
         playbackState.ownsStandaloneTransport = cinematicSequencePreview && typeof Timeline !== 'undefined';
+        let lastSequenceFrame = null;
         if(playbackState.ownsStandaloneTransport){
             Timeline.playing=true;
             BarItems.play_animation?.setIcon?.('pause');
@@ -9716,9 +11198,11 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                 playbackState.startFrame = sequence.start_frame;
                 playbackState.startClock = now;
                 frame = sequence.start_frame;
+                lastSequenceFrame = null;
             }
-            if (!playbackState.inFlight) {
+            if (!playbackState.inFlight && (!playbackState.ownsStandaloneTransport || frame !== lastSequenceFrame)) {
                 playbackState.inFlight = true;
+                if (playbackState.ownsStandaloneTransport) lastSequenceFrame = frame;
                 try {
                     await evaluateFrame(sequence.id, frame, {
                         source: 'lightflow_cinematic_preview',
@@ -9853,6 +11337,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         const save = () => mutateDocument(nextDocument => {
             const next = getSequence(nextDocument, sequence.id);
             next.name = cleanName(form.sequence_name, next.name);
+            if (typeof form.delivery_name === 'string') next.delivery_name = cleanName(form.delivery_name, '', 60);
             retimeSequenceFrames(next, form.frame_rate ?? next.frame_rate, nextDocument);
             next.duration_mode = ['frames', 'seconds', 'active_animation'].includes(form.duration_mode)
                 ? form.duration_mode
@@ -10042,6 +11527,10 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                     condition:form=>form.projection!=='orthographic'
                 }, 50),
                 ortho_world_height: cinematicNumber({label:cinematicUI("view_height_units"),value:state.ortho_world_height,min:.001,max:128,allow_higher:true,step:.1,condition:form=>form.projection==='orthographic'},16),
+                physical_status: {
+                    type: 'info',
+                    text: translate('lightflow_cinematic.info.physical_pending', '')
+                },
                 aperture_f_stop: cinematicNumber({
                     label: 'lightflow_cinematic.field.aperture',
                     value: state.aperture_f_stop,
@@ -10118,14 +11607,10 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                         ease_in: cinematicUI("ease_in"),
                         ease_out: cinematicUI("ease_out")
                     }
-                }),
-                physical_status: {
-                    type: 'info',
-                    text: translate('lightflow_cinematic.info.physical_pending', '')
-                }
+                })
             },[['lens',cinematicUI("lens_focus"),'camera'],['exposure',cinematicUI("exposure"),'exposure'],['sensor',cinematicUI("sensor_framing"),'crop']], '_physical_tab', physicalCameraTab,
                 key=>['sensor_aspect','sensor_size','lens_shift','anamorphic_squeeze','clipping'].includes(key)?'sensor':['aperture_f_stop','shutter_angle','iso','exposure_compensation_ev','blade_count','physical_status'].includes(key)?'exposure':key==='name'?null:'lens')),
-            buttons: ['dialog.confirm', 'dialog.cancel'],
+            buttons: [cinematicUI("save_camera_key_at") + ' ' + frame, 'dialog.cancel'],
             onFormChange(form){
                 physicalCameraTab=form._physical_tab||physicalCameraTab;
                 const ratio=(window.StudioRender?.aspectRatioPresets||[]).find(p=>p.label===form.sensor_aspect);
@@ -10508,6 +11993,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                 }
             },
             _output: cinematicSection('lightflow_cinematic.group.output', 'Output', 'video_file'),
+            delivery_name: cinematicText({label: cinematicUI('shot_delivery_name'), value: sequence.delivery_name}),
             resolution: cinematicVector({
                 dimensions: 2,
                 label: 'lightflow_cinematic.field.resolution',
@@ -10552,13 +12038,13 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             clip_workflow_note: {
                 type: 'info',
                 text: translate('lightflow_cinematic.output.preview_note',
-                    'Render & Preview keeps the finished clip in Blockbench first. Save it wherever you want after reviewing it; saving does not render again.'),
+                    'Review the finished video in Blockbench. Save As copies it without rendering again.'),
                 condition: form => form.output_format !== 'png'
             },
             png_workflow_note: {
                 type: 'info',
                 text: translate('lightflow_cinematic.output.png_note',
-                    'PNG sequence exports individual frames. Choose a dedicated folder to keep the images together.'),
+                    'Review the frames, then choose Save ZIP to keep the numbered PNG files.'),
                 condition: form => form.output_format === 'png'
             },
             video_codec: cinematicSelect({
@@ -10805,7 +12291,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         managerDialog?.hide?.();
         viewportCaptureDialog = true;
         managerDialog = new Dialog({id:'lightflow_cinematic_viewport_capture',title:cinematicUI("record_viewport"),width:680,
-            form:(window.LightManagerUI?.prepareForm || (value=>value))(form),
+            form:(window.LightManagerUI?.prepareForm || (value=>value))(groupCinematicRecordFields(form, true)),
             buttons:[cinematicUI("record"),cinematicUI("apply"),'dialog.cancel'],confirmIndex:1,cancelIndex:2,
             onFormChange(result) {
                 applyViewportResolutionPreset(result, managerDialog, resolutionState);
@@ -10826,6 +12312,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             }
         });
         managerDialog.show();
+        window.LightManagerUI?.installDisclosureCards?.(managerDialog.form, '_');
         if(viewportCaptureDraft)managerDialog.setFormValues(viewportCaptureDraft,false);
         viewportCaptureDraft=deepClone(managerDialog.getFormResult());
         requestManagerMediaProbe(viewportCaptureDraft,sequence);
@@ -10863,9 +12350,56 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         if (!savedSequence) return;
         managerDialog?.hide?.();
         managerDialog = null;
+        shotCastDialog?.delete?.();shotCastDialog=null;
+        shotLayersDialog?.delete?.();shotLayersDialog=null;
         const options = useCurrentView && !savedSequence.camera_id
             ? {render_document: createViewportRenderDocument(savedSequence)} : {};
         renderConfiguredSequence(savedSequence.id, options).then(reportRenderResult).catch(showCinematicError);
+    }
+
+    // Keep a single FormElement per editable value even when Shot and Output show
+    // the same recording settings. Folding only affects presentation.
+    function groupCinematicRecordFields(fields, quick = false) {
+        const result = {};
+        const folder = (id, title, icon, keys, open = true) => {
+            const members = keys.filter(key => fields[key]);
+            if (!members.length) return;
+            const conditions = members.map(key => fields[key].condition);
+            const config = {label: cinematicUI(title), label_icon: icon, quiet_disclosure: true, value: open,
+                condition: data => conditions.some(condition => !condition || Condition(condition, data))};
+            const design = window.LightManagerUI?.formDesign;
+            result[id] = design?.group ? design.group(config) : {type: 'checkbox', ...config};
+            for (const key of members) {
+                const field = fields[key], original = field.condition;
+                result[key] = {...field, condition: data => (data[id] ?? open) &&
+                    (!original || Condition(original, data))};
+            }
+        };
+        const root = key => { if (fields[key]) result[key] = {...fields[key], ends_group: true}; };
+        root('_cinematic_workflow');
+        root('sequence_id');
+        folder('_cine_timing','folder_timing','schedule',
+            ['duration_mode','duration_frames','duration_seconds','frame_rate','loop_preview','_quick_camera_note']);
+        folder('_cine_picture','folder_format_size','aspect_ratio',
+            ['output_format','_resolution_preset','_resolution_factor','resolution','samples','output_backend_note']);
+        if (quick) {
+            root('_capture_note'); root('_advanced');
+            return result;
+        }
+        folder('_shot_details','shot_details','movie_edit',['sequence_name','start_frame','timing_summary'],false);
+        folder('_cine_camera','folder_camera_assignment','videocam',['camera_id','camera_tools']);
+        folder('_cine_region','folder_framing','crop_free',['capture_area','match_frame_ratio','capture_summary','capture_tools']);
+        folder('_cine_animation','folder_animation_source','animation',['source_animation_id','source_start_seconds','playback_rate']);
+        folder('_cine_scene','folder_preview_tools','visibility',['preview_camera','timing_tools','sequence_tools']);
+        folder('_cine_delivery','folder_delivery','video_file',['delivery_name','video_codec','video_quality','export_background']);
+        folder('_encoding_details','encoding_details','tune',['video_acceleration','video_bitrate','video_bitrate_mode','keyframe_interval_seconds'],false);
+        folder('_cine_audio','audio','audiotrack',['audio_enabled','audio_codec','audio_quality','audio_bitrate','audio_sample_rate','audio_channels'],false);
+        // Record in the footer already uses the assigned camera, or the current viewport.
+        root('camera_required_note'); root('camera_required_tools');
+        folder('_cine_review','folder_review','video_library',
+            ['clip_workflow_note','png_workflow_note','gif_output_note','download_limit_note'],false);
+        folder('_cine_last','folder_last_recording','play_circle',['last_render_info','last_render_tools']);
+        return result;
     }
 
     function createManagerWorkflowForm(sequenceOverride = null) {
@@ -10874,7 +12408,8 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         const tabs = {sequence: {name:cinematicUI("shot"),icon:'lightflow:clapperboard'},camera:{name:cinematicUI("camera"),icon:'videocam'},scene:{name:cinematicUI("scene"),icon:'animation'},output:{name:'lightflow_cinematic.group.output',icon:'video_file'}};
         const form = {
             _cinematic_workflow: window.LightManagerUI?.formDesign?.tabs
-                ? window.LightManagerUI.formDesign.tabs({presentation:'flat',value: managerWorkflowTab, options: tabs})
+                ? {...window.LightManagerUI.formDesign.tabs({value: managerWorkflowTab, options: tabs}),
+                    ...(hasLightflowFormType('tab_select') ? {type:'tab_select', presentation:'connected', label:false} : {})}
                 : {type: 'select', value: managerWorkflowTab, options: Object.fromEntries(Object.entries(tabs).map(([id, tab]) => [id, tab.name]))}
         };
         const inShot = result => (result._cinematic_workflow || managerWorkflowTab) === 'sequence';
@@ -10900,7 +12435,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                 min:key==='duration_seconds'?0.001:1,
                 max:Math.max(key==='duration_frames'?Math.round(frameRateValue(sequence.frame_rate)*30):30,value.value),
                 label:key==='duration_frames'?cinematicUI("frames_3"):cinematicUI("seconds")};
-            if(key==='samples'&&hasLightflowFormType('horizontal_select'))value={...value,type:'horizontal_select',allow_empty:false,multi_select:false,
+            if(key==='samples'&&hasLightflowFormType('compact_select'))value={...value,label:cinematicUI('sampling_quality'),type:'compact_select',expand:true,show_value_text:true,
                 options:{'1':{name:cinematicUI("fast_1"),icon:'speed'},'2':{name:'AA · 2',icon:'photo'},'4':{name:'AA · 4',icon:'photo'},'8':{name:'AA · 8',icon:'high_quality'},
                     temporal_2:{name:cinematicUI("adaptive_2"),icon:'movie'},temporal_4:{name:cinematicUI("adaptive_4"),icon:'movie'},
                     ...(!['1','2','4','8','temporal_2','temporal_4'].includes(sequence.samples)?{[sequence.samples]:{name:sequence.samples.startsWith('temporal_')?'Temporal · '+sequence.samples.slice(-1):'AA · '+sequence.samples,icon:'movie'}}:{})}};
@@ -10910,17 +12445,10 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             if(key==='resolution')form._resolution_preset=cinematicSelect({label:cinematicUI("size_preset"),value:'custom',options:cinematicResolutionPresetOptions(),condition:result=>['sequence','output'].includes(result._cinematic_workflow||'sequence')});
             if(key==='resolution')form._resolution_factor={...cinematicResolutionFactorField(),condition:result=>['sequence','output'].includes(result._cinematic_workflow||'sequence')&&result._resolution_preset==='factor'};
             const condition = value.condition;
-            const advanced=['_media_advanced','video_acceleration','video_bitrate','video_bitrate_mode','keyframe_interval_seconds','audio_codec','audio_quality','audio_bitrate','audio_sample_rate','audio_channels'].includes(key);
-            const details=['sequence_name','start_frame','timing_summary'].includes(key);
-            if(key==='_media_advanced')form._encoding_details={type:'checkbox',label:cinematicUI("encoding_details"),value:false,condition:result=>result._cinematic_workflow==='output'&&CINEMATIC_VIDEO_FORMAT_IDS.includes(result.output_format)};
-            form[key] = {...value, condition: result => (Array.isArray(tab)?tab.includes(result._cinematic_workflow||managerWorkflowTab):(result._cinematic_workflow||managerWorkflowTab)===tab) && (!details||result._shot_details===true) && (!advanced||result._encoding_details===true) && (!condition || Condition(condition, result))};
+            form[key] = {...value, condition: result => (Array.isArray(tab)?tab.includes(result._cinematic_workflow||managerWorkflowTab):(result._cinematic_workflow||managerWorkflowTab)===tab) && (!condition || Condition(condition, result))};
         });
         form._quick_camera_note={type:'info',text:cinematicUI("no_camera_assigned_record_uses_the_current_view"),condition:result=>inShot(result)&&!document.cameras.some(camera=>camera.id===result.camera_id)};
-        form._shot_details=window.LightManagerUI?.formDesign?.group
-            ? window.LightManagerUI.formDesign.group({label:cinematicUI("shot_details"),value:false,condition:inShot})
-            : {type:'checkbox',label:cinematicUI("shot_details"),value:false,condition:inShot};
-        const quickOrder=['_cinematic_workflow','sequence_id','output_format','duration_mode','duration_frames','duration_seconds','frame_rate','_resolution_preset','_resolution_factor','resolution','samples','output_backend_note','_quick_camera_note','_shot_details','sequence_name','start_frame','timing_summary'];
-        return Object.fromEntries([...quickOrder.map(key=>[key,form[key]]),...Object.entries(form).filter(([key])=>!quickOrder.includes(key))]);
+        return form;
     }
 
     function openManagerDialog() {
@@ -10936,7 +12464,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             id: 'lightflow_cinematic_manager',
             title: 'lightflow_cinematic.plugin.title',
             width: 680,
-            form: (window.LightManagerUI?.prepareForm || (form => form))(createManagerWorkflowForm()),
+            form: (window.LightManagerUI?.prepareForm || (form => form))(groupCinematicRecordFields(createManagerWorkflowForm())),
             buttons: [cinematicUI("record"), cinematicUI("apply"), 'dialog.cancel'],
             confirmIndex: 1, cancelIndex: 2,
             onButton(index) { if (index === 0) { recordManagerSequence(true); return false; } },
@@ -10975,6 +12503,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             }
         });
         managerDialog.show();
+        window.LightManagerUI?.installDisclosureCards?.(managerDialog.form, '_');
         if (managerDraftForm) managerDialog.setFormValues?.(managerDraftForm, false);
         managerDraftForm = deepClone(currentManagerForm());
         requestManagerMediaProbe(managerDraftForm);
@@ -11028,7 +12557,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
     function removeCinematicTimelineActions() {
         const toolbar = window.Toolbars?.timeline;
         if (!toolbar) return;
-        const ids = new Set(['lightflow_cinematic_timeline_mode','lightflow_cinematic_add_clip','lightflow_cinematic_sequence_settings','lightflow_cinematic_workspace','lightflow_cinematic_record_frame','lightflow_cinematic_snap']);
+        const ids = new Set(['lightflow_cinematic_timeline_mode','lightflow_cinematic_add_clip','lightflow_cinematic_sequence_settings','lightflow_cinematic_workspace','lightflow_cinematic_record_frame','lightflow_cinematic_snap','lightflow_cinematic_native_fit','lightflow_cinematic_native_enter','lightflow_cinematic_native_exit','lightflow_cinematic_native_curves','lightflow_cinematic_native_thumbnails','lightflow_cinematic_sequence_tools']);
         for (let index=toolbar.children.length-1;index>=0;index--) {
             const item=toolbar.children[index],id=typeof item==='string'?item:item?.id;
             if (!ids.has(id)) continue;
@@ -11039,7 +12568,186 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         toolbar.update(true);
     }
 
+
+    // Shot Editor uses the parent clock when a nested shot shares a performance track.
+    // Isolate just this camera clip; never duplicate or mutate the shared animation.
+    function cinemaSoloEvaluation(film,clip,source,frame){
+        if(!film||!source||!clip||film.id===source.id)return null;
+        const fps=frameRateValue(film.frame_rate), relative=((frame-source.start_frame)/frameRateValue(source.frame_rate)-clip.source_start_seconds)*fps/clip.speed;
+        if(relative < -1e-7 || relative >= clip.duration_frames)return null;
+        const local=film.start_frame+clip.start_frame+Math.max(0,relative);
+        const own=film.clips.filter(n=>n.type!=='sequence'||n.id===clip.id).map(n=>n.id===clip.id?{...n,weight:1,fade_in_frames:0,fade_out_frames:0,enabled:true}:n);
+        // Audition a muted shot without unmuting its track in the actual film.
+        const tracks=(film.tracks||[]).map(t=>t.id===clip.track?{...t,muted:false,solo:film.tracks.some(n=>n.solo)}:t);
+        return {frame:local,sequence:{...film,clips:own,tracks,camera_id:film.camera_id||source.camera_id}};
+    }
+    let cinemaDesk=null;
+    function createCinemaDesk(){
+        const W=window,D=W.document;if(typeof Mode==='undefined'||typeof Panel==='undefined'||!D?.createElement)return null;
+        const s={film:'',pick:'',selected:new Set(),tab:'Shot',level:'montage',curves:false,frame:0,key:'',channel:'position',play:false,raf:0,restore:null,project:null,cleanup:[],drag:null};
+        const bookmarks=new WeakMap(),panels=[],owned=[],mounted={},doc=()=>readDocumentView(),current=()=>!!mode.selected&&!unloading;
+        const es=String(window.Language?.code||'').startsWith('es'),t=(en,sp)=>es?sp:en;
+        const tags=['Shot','Camera','Cast','Lighting','Text'],tagName=k=>({Shot:t('Shot','Plano'),Camera:t('Camera','Cámara'),Cast:t('Cast','Reparto'),Lighting:t('Lighting','Luz'),Text:t('Text','Texto')})[k];
+        const movie=d=>d.sequences.find(q=>q.id===s.film)||d.sequences.find(q=>q.clips.some(c=>c.type==='sequence'))||d.sequences[0];
+        const clips=q=>(q?.clips||[]).filter(c=>c.type==='sequence').sort((a,b)=>a.start_frame-b.start_frame||a.track-b.track);
+        const selectedClip=q=>clips(q).find(c=>c.id===s.pick);
+        const shot=(d,q=movie(d))=>d.sequences.find(n=>n.id===selectedClip(q)?.source_id)||q;
+        const editing=d=>s.level==='shot'?shot(d):movie(d);
+        const make=(p,tag,cls,txt)=>{const n=D.createElement(tag);if(cls)n.className=cls;if(txt!=null)n.textContent=txt;p?.append(n);return n;};
+        const icon=(p,id)=>make(p,'i','material-icons notranslate',id);
+        const button=(p,label,ic,fn,active=false)=>{const b=make(p,'button','lfcd-button'+(active?' active':''));b.type='button';b.title=label;b.setAttribute('aria-label',label);if(ic)icon(b,ic);else b.textContent=label;b.onclick=fn;return b;};
+        const field=(p,label,type,value,fn,options)=>{const w=make(p,'label','lfcd-field');make(w,'span','',label);const wrap=options?make(w,'span','lfcd-select'):w;const x=make(wrap,options?'select':'input');if(options){const caret=make(wrap,'i','fas fa-caret-down lf-menu-caret');caret.setAttribute('aria-hidden','true');for(const [k,n] of options){const o=make(x,'option','',n);o.value=k;} }else{x.type=type;if(type==='number')x.step='any';}x.value=value??'';x.onchange=()=>{if(type==='number'&&(!x.value.trim()||!Number.isFinite(x.valueAsNumber)))return redraw();fn(type==='number'?x.valueAsNumber:x.value);};return x;};
+        const note=(p,txt)=>make(p,'p','lfcd-note',txt);
+        const heading=(p,txt)=>make(p,'h4','lfcd-heading',txt);
+        const role=(p,id)=>{const n=make(p,'div','lfcd-'+id);return n;};
+        const stop=()=>{s.play=false;cancelAnimationFrame(s.raf);s.raf=0;};
+        const changed=(preview=false)=>{if(!current())return;if(preview)seek(s.frame);redraw();};
+        const commit=(label,fn)=>{const r=runCinematicUndo(label,()=>mutateDocument(fn));changed(true);return r;};
+        const patch=(id,data)=>{updateSequence(id,data);changed(true);};
+        function seek(frame){const d=doc(),q=editing(d);if(!q)return;s.frame=clamp(Math.round(frame),q.start_frame,q.end_frame-1);
+            const n=mounted.timeline;if(n){const ph=n.querySelector('.lfcd-head');if(ph)ph.style.left=((s.frame-q.start_frame)/Math.max(1,q.end_frame-q.start_frame)*100)+'%';const counter=n.querySelector('.lfcd-time');if(counter)counter.textContent=stamp(s.frame,frameRateValue(q.frame_rate));}
+            if(typeof setCinemaLayerPreview==='function'){const activeCut=s.level==='shot'?null:clips(q).filter(c=>c.enabled&&!sequenceTrackState(q,c.track).muted&&s.frame>=q.start_frame+c.start_frame&&s.frame<q.start_frame+c.start_frame+c.duration_frames).sort((a,b)=>(a.mix_track??a.track)-(b.mix_track??b.track)||a.start_frame-b.start_frame).pop();setCinemaLayerPreview(getActiveProject(),activeCut?d.sequences.find(n=>n.id===activeCut.source_id)||q:q);}
+            const film=movie(d),solo=s.level==='shot'?cinemaSoloEvaluation(film,selectedClip(film),q,s.frame):null;
+            evaluateFrame(solo?.sequence.id||q.id,solo?.frame??s.frame,{source:'lightflow_cinema_workspace',settle_frames:0,subframe:!!solo,sequence_override:solo?.sequence}).catch(e=>{stop();showCinematicError(e);});
+        }
+        function stamp(f,rate){const fps=Math.max(1,Math.round(rate)),v=Math.max(0,Math.floor(f));return [Math.floor(v/(60*fps)),Math.floor(v/fps)%60,v%fps].map(n=>String(n).padStart(2,'0')).join(':');}
+        function play(){if(s.play){stop();return redraw();}const q=editing(doc());if(!q)return;if(s.frame>=q.end_frame-1)s.frame=q.start_frame;let start=performance.now(),first=s.frame;s.play=true;redraw();const run=now=>{if(!current()||!s.play)return;const f=first+Math.floor((now-start)*frameRateValue(q.frame_rate)*q.playback_rate/1000);if(f>=q.end_frame){stop();seek(q.end_frame-1);redraw();return;}if(f!==s.frame)seek(f);s.raf=requestAnimationFrame(run);};s.raf=requestAnimationFrame(run);}
+        function tap(id,event){const now=performance.now(),dbl=!event.ctrlKey&&!event.shiftKey&&id===s.lastTap&&now-(s.lastAt||0)<350;s.lastTap=id;s.lastAt=now;choose(id,event,dbl);}
+        function choose(id,event,open=false){s.performance='';const q=movie(doc()),all=clips(q);if(!q)return;stop();if(event?.shiftKey&&s.pick){let x=all.findIndex(c=>c.id===s.pick),y=all.findIndex(c=>c.id===id);s.selected=new Set(all.slice(Math.min(x,y),Math.max(x,y)+1).map(c=>c.id));}else if(event?.ctrlKey||event?.metaKey){if(s.selected.has(id))s.selected.delete(id);else s.selected.add(id);}else{s.selected=new Set(id?[id]:[]);}s.pick=id;s.key='';if(open)s.level='shot';if(!id)s.level='montage';const c=all.find(c=>c.id===id),a=shot(doc());seek(s.level==='shot'?a.start_frame:q.start_frame+(c?.start_frame||0));redraw();}
+        function setLevel(v){stop();const d=doc(),q=movie(d);if(!q)return;if(v==='shot'&&!s.pick&&clips(q).length){s.pick=clips(q)[0].id;s.selected=new Set([s.pick]);}s.level=v;const a=shot(d),c=selectedClip(q);seek(v==='shot'?a.start_frame:q.start_frame+(c?.start_frame||0));redraw();}
+        function createShot(){const d=doc(),q=movie(d);if(!q){createSequence({name:t('Film','Película'),end_frame:48});return changed();}const at=clips(q).reduce((result,c)=>Math.max(result,c.start_frame+c.duration_frames),0);
+            const result=runCinematicUndo(t('Add shot','Añadir plano'),()=>{const child=createSequence({name:t('Shot ','Plano ')+String(clips(q).length+1).padStart(2,'0'),frame_rate:q.frame_rate,resolution:q.resolution,end_frame:48},{undo:false});if(!child)return null;const c=addSequenceClip(q.id,child.id,'sequence',{start_frame:at,track:0,undo:false});if(!c)return null;if(q.end_frame<q.start_frame+at+48)updateSequence(q.id,{end_frame:q.start_frame+at+48},{undo:false});return c;});if(result){s.film=q.id;choose(result.id);}else changed();}
+        function reorder(targetId,after,ids){const q=movie(doc()),cs=clips(q),sel=new Set(ids);const anchor=cs.find(n=>n.id===targetId);if(!anchor||sel.has(targetId))return;const across=cs.filter(c=>sel.has(c.id));if(across.some(c=>c.track!==anchor.track)||sequenceTrackState(q,anchor.track).locked)return;const same=cs.filter(c=>c.track===anchor.track),rest=same.filter(c=>!sel.has(c.id)),at=rest.findIndex(c=>c.id===targetId);if(at<0)return;const next=rest.slice();next.splice(at+(after?1:0),0,...across);const offsets=same.slice(1).map((c,i)=>c.start_frame-same[i].start_frame-same[i].duration_frames);
+            let pos=same[0].start_frame;const patches=next.map((c,i)=>{const o={id:c.id,start_frame:pos};pos+=c.duration_frames+(offsets[i]||0);return o;});if(patches.some(p=>p.start_frame<0))return;updateSequenceClips(q.id,patches);changed(true);}
+        function draggable(n,c){n.draggable=true;n.ondragstart=e=>{if(!s.selected.has(c.id)){s.selected=new Set([c.id]);s.pick=c.id;}s.drag={film:s.film,ids:[...s.selected]};e.dataTransfer.setData('application/x-lightflow-shot',JSON.stringify(s.drag));e.dataTransfer.effectAllowed='move';};
+            n.ondragover=e=>{if(!s.drag)return;e.preventDefault();e.dataTransfer.dropEffect='move';n.classList.add('lfcd-over');};
+            n.ondragleave=()=>n.classList.remove('lfcd-over');n.ondragend=()=>{s.drag=null;n.classList.remove('lfcd-over');};n.ondrop=e=>{e.preventDefault();n.classList.remove('lfcd-over');if(s.drag?.film!==s.film)return;const r=n.getBoundingClientRect(),after=n.classList.contains('lfcd-row')?e.clientY>r.top+r.height/2:e.clientX>r.left+r.width/2;reorder(c.id,after,s.drag.ids);s.drag=null;};}
+        function bindDrag(e,onMove,onEnd){if(e.button!==0)return;e.stopPropagation();e.preventDefault();const node=e.currentTarget,pid=e.pointerId;node.setPointerCapture?.(pid);let live=true;
+            const off=()=>{if(!live)return;live=false;node.removeEventListener('pointermove',move);node.removeEventListener('pointerup',up);node.removeEventListener('pointercancel',cancel);D.removeEventListener('keydown',esc,true);s.cancelDrag=null;};const move=v=>{if(v.pointerId===pid)onMove(v);},up=v=>{if(v.pointerId!==pid)return;off();onEnd(v,false);},cancel=()=>{off();onEnd(e,true);},esc=v=>{if(v.key==='Escape'){v.preventDefault();cancel();}};s.cancelDrag?.();s.cancelDrag=cancel;node.addEventListener('pointermove',move);node.addEventListener('pointerup',up);node.addEventListener('pointercancel',cancel);D.addEventListener('keydown',esc,true);}
+        function trim(e,q,c,side,track,el){if(sequenceTrackState(q,c.track).locked)return;const rect=track.getBoundingClientRect(),span=q.end_frame-q.start_frame,fps=frameRateValue(q.frame_rate),child=doc().sequences.find(v=>v.id===c.source_id),sourceFrames=child?Math.ceil(sequenceDurationSeconds(child)*fps/c.speed):Infinity;
+            const dn=side==='left'?Math.max(-c.start_frame,-Math.floor(c.source_start_seconds*fps/c.speed)):1-c.duration_frames,dx=side==='left'?c.duration_frames-1:Math.min(span-c.start_frame-c.duration_frames,c.loop?Infinity:sourceFrames-Math.round(c.source_start_seconds*fps/c.speed)-c.duration_frames);
+            const delta=x=>clamp(Math.round((x-e.clientX)*span/Math.max(1,rect.width)),dn,Math.max(dn,dx));const preview=d=>{el.style.left=(100*(c.start_frame+(side==='left'?d:0))/span)+'%';el.style.width=(100*(c.duration_frames+(side==='left'?-d:d))/span)+'%';};bindDrag(e,v=>preview(delta(v.clientX)),(v,cancel)=>{const d=cancel?0:delta(v.clientX);if(d)updateSequenceClip(q.id,c.id,side==='left'?{start_frame:c.start_frame+d,duration_frames:c.duration_frames-d,source_start_seconds:c.source_start_seconds+d*c.speed/fps}:{duration_frames:c.duration_frames+d});changed(true);});}
+
+
+
+        function setTransition(q,c,frames){const lane=clips(q).filter(v=>v.track===c.track),i=lane.findIndex(v=>v.id===c.id);if(i<1||sequenceTrackState(q,c.track).locked)return;const left=lane[i-1],cross=clamp(Math.round(frames),0,Math.min(left.duration_frames,c.duration_frames)-1),target=left.start_frame+left.duration_frames-cross,delta=target-c.start_frame;
+            commit(t('Adjust shot transition','Ajustar transición'),d=>{const f=getSequence(d,q.id);for(const n of f.clips){if(n.track===c.track&&lane.slice(i).some(v=>v.id===n.id))n.start_frame+=delta;if(n.id===c.id)n.fade_in_frames=cross;if(n.id===left.id)n.fade_out_frames=0;}
+                const before=Math.max(...q.clips.map(n=>n.start_frame+n.duration_frames));if(q.end_frame-q.start_frame===before)f.end_frame=f.start_frame+Math.max(...f.clips.map(n=>n.start_frame+n.duration_frames));return true;});}
+        function paintLeft(root,d,q){const bar=role(root,'bar');heading(bar,t('Film','Película'));button(bar,t('Add shot','Añadir plano'),'add',createShot);
+            if(!q){note(root,t('Create a film to start editing.','Crea una película para empezar.'));return;}
+            const contained=new Set(d.sequences.flatMap(a=>clips(a).map(c=>c.source_id))),roots=d.sequences.filter(a=>!contained.has(a.id));
+            if(roots.length>1)field(root,t('Film','Película'),'text',q.id,id=>{s.film=id;choose('');},roots.map(a=>[a.id,a.name]));
+            const list=role(root,'list'),film=make(list,'button','lfcd-film'+(!s.pick?' active':''));film.type='button';icon(film,'movie');make(film,'strong','',q.name);film.onclick=()=>choose('');
+            const shots=clips(q);shots.forEach((c,i)=>{const a=d.sequences.find(v=>v.id===c.source_id),n=make(list,'button','lfcd-row'+(s.selected.has(c.id)?' active':''));n.type='button';n.title=a?.name||c.name;n.setAttribute('aria-pressed',String(s.selected.has(c.id)));make(n,'small','',String(i+1).padStart(2,'0'));if(a?.thumbnail){const img=make(n,'img');img.src=a.thumbnail;img.alt='';}else icon(n,'movie_filter');make(n,'span','lfcd-name',a?.name||c.name);make(n,'small','',String(c.duration_frames)+'f');n.onclick=e=>tap(c.id,e);n.ondblclick=()=>setLevel('shot');n.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();e.stopPropagation();choose(c.id,null,true);}};draggable(n,c);});
+            if(!shots.length)note(root,t('Add a shot, or open Shot Editor to animate this sequence.','Añade un plano o abre el editor de plano para animar esta secuencia.'));
+            const addable=d.sequences.filter(a=>a.id!==q.id&&!a.clips.some(c=>c.type==='sequence')&&!shots.some(c=>c.source_id===a.id));
+            if(addable.length){field(root,t('Insert existing','Insertar existente'),'text','',id=>{if(!id)return;const end=shots.reduce((m,c)=>Math.max(m,c.start_frame+c.duration_frames),0);const c=addSequenceClip(q.id,id,'sequence',{start_frame:end});if(c)choose(c.id);},[['',t('Choose a shot…','Elegir plano…')],...addable.map(a=>[a.id,a.name])]);}
+        }
+        function cameraFrame(d,a){if(s.level==='shot'||movie(d)?.id===a.id)return clamp(s.frame,a.start_frame,a.end_frame-1);const q=movie(d),c=selectedClip(q);return clamp(Math.round(a.start_frame+(c.source_start_seconds+Math.max(0,s.frame-q.start_frame-c.start_frame)/frameRateValue(q.frame_rate)*c.speed)*frameRateValue(a.frame_rate)),a.start_frame,a.end_frame-1);}
+        function cameraEdit(camera,a,f,channel,apply){const state=sampleCamera(camera,f);apply(state);const key=addOrUpdateCameraKeyframe(camera.id,f,{state,channel,sequence_id:a.id,assign_to_sequence:false});if(key)s.key=key.id;changed(true);}
+        function paintInspector(root,d,q){if(!q)return;const a=shot(d),cam=getCamera(d,a.camera_id,a),header=role(root,'bar');heading(header,s.pick||s.level==='shot'?a.name:q.name);
+            const tabs=role(root,'tabs');tabs.setAttribute('role','tablist');for(const [i,k] of tags.entries()){const b=button(tabs,tagName(k),null,()=>{s.tab=k;redraw();},s.tab===k);b.setAttribute('role','tab');b.setAttribute('aria-selected',String(s.tab===k));}
+            const content=role(root,'section');heading(content,tagName(s.tab));
+            if(s.tab==='Shot'){field(content,t('Name','Nombre'),'text',a.name,name=>patch(a.id,{name}));const dimensions=role(content,'pair');field(dimensions,t('Width','Ancho'),'number',a.resolution[0],x=>patch(a.id,{resolution:[x,a.resolution[1]]}));field(dimensions,t('Height','Alto'),'number',a.resolution[1],y=>patch(a.id,{resolution:[a.resolution[0],y]}));
+                field(content,t('Source frames','Fotogramas fuente'),'number',a.end_frame-a.start_frame,n=>patch(a.id,{end_frame:a.start_frame+Math.max(1,Math.round(n)),duration_mode:'frames'}));
+                const c=selectedClip(q);if(c){heading(content,t('In montage','En montaje'));field(content,t('Start frame','Inicio'),'number',c.start_frame,n=>{if(!sequenceTrackState(q,c.track).locked)updateSequenceClip(q.id,c.id,{start_frame:clamp(Math.round(n),0,q.end_frame-q.start_frame-1)});changed();});field(content,t('Clip frames','Duración del clip'),'number',c.duration_frames,n=>{if(!sequenceTrackState(q,c.track).locked)updateSequenceClip(q.id,c.id,{duration_frames:clamp(Math.round(n),1,q.end_frame-q.start_frame-c.start_frame)});changed();});
+                const lane=clips(q).filter(v=>v.track===c.track),i=lane.findIndex(v=>v.id===c.id);if(i>0)field(content,t('Camera blend · frames','Mezcla de cámara · fotogramas'),'number',Math.max(0,Math.min(c.fade_in_frames,lane[i-1].start_frame+lane[i-1].duration_frames-c.start_frame)),n=>setTransition(q,c,n)).dataset.transition='1';}
+                button(content,t('Capture camera thumbnail','Capturar miniatura de cámara'),null,()=>{stop();updateShotThumbnail(a.id,cameraFrame(d,a)).then(()=>changed(true)).catch(showCinematicError);});return;}
+            if(s.tab==='Lighting'||s.tab==='Text'){if(typeof mountCinemaLayerInspector!=='function')return;mountCinemaLayerInspector(content,{project:getActiveProject(),shot:a,tab:s.tab,onChange:()=>changed(true)});return;}
+            if(s.tab==='Cast'){const performance=(q.clips||[]).find(v=>v.id===s.performance&&v.type!=='sequence');if(performance&&s.level==='montage'){heading(content,performance.name);field(content,t('Clip speed','Velocidad del clip'),'number',performance.speed,v=>{if(!sequenceTrackState(q,performance.track).locked)updateSequenceClip(q.id,performance.id,{speed:clamp(v,.01,100)});changed(true);});field(content,t('Weight','Influencia'),'number',performance.weight,v=>{if(!sequenceTrackState(q,performance.track).locked)updateSequenceClip(q.id,performance.id,{weight:clamp(v,0,1)});changed(true);});}const nodes=(getActiveProject()?.elements||[]).filter(n=>n.type==='lightflow_scene_instance'),ids=a.actor_ids??nodes.filter(n=>n.source_model_format==='skin'||/\bplayer\b/i.test(n.name)).map(n=>n.uuid);
+                if(!nodes.length)note(content,t('No Scene Links in this project.','Este proyecto no tiene Scene Links.'));for(const n of nodes){const row=make(content,'label','lfcd-check'),box=make(row,'input');box.type='checkbox';box.checked=ids.includes(n.uuid);make(row,'span','',n.name);box.onchange=()=>patch(a.id,{actor_ids:box.checked?[...new Set([...ids,n.uuid])]:ids.filter(id=>id!==n.uuid)});}
+                heading(content,t('Animation clips','Clips de animación'));for(const c of a.clips.filter(c=>c.type!=='sequence')){const line=role(content,'bar');make(line,'span','lfcd-name',c.name||resolveSequenceClipSource(c,d)?.name||c.source_id);button(line,c.enabled?t('Mute clip','Silenciar clip'):t('Enable clip','Activar clip'),c.enabled?'visibility':'visibility_off',()=>{updateSequenceClip(a.id,c.id,{enabled:!c.enabled});changed(true);});}
+                const anims=getCinematicAnimations();if(anims.length)field(content,t('Add animation','Añadir animación'),'text','',id=>{if(id){addSequenceClip(a.id,id,'animation',{start_frame:Math.max(0,cameraFrame(d,a)-a.start_frame)});changed(true);}},[['','…'],...anims.map(n=>[n.uuid,n.name])]);
+                for(const n of nodes.filter(n=>ids.includes(n.uuid))){const acts=(window.LightflowSceneLinks?.listAnimationGroups?.()||[]).find(g=>g.id===n.uuid)?.animations||[];if(Array.isArray(acts)&&acts.length)field(content,n.name,'text','',id=>{if(id){addSequenceClip(a.id,id,'linked_animation',{source_instance_id:n.uuid,start_frame:Math.max(0,cameraFrame(d,a)-a.start_frame)});changed(true);}},[['','…'],...acts.map(v=>[v.uuid||v.id,v.name])]);}
+                return;}
+            field(content,t('Shot camera','Cámara de plano'),'text',a.camera_id,id=>patch(a.id,{camera_id:id}),[['',t('No camera','Sin cámara')],...d.cameras.map(n=>[n.id,n.name])]);
+            if(!a.camera_id||!cam){button(content,t('Create from view','Crear desde la vista'),null,()=>{createCameraFromView(null,a.id);changed(true);});return;}
+            const f=cameraFrame(d,a),state=sampleCamera(cam,f),edit=(channel,set)=>cameraEdit(cam,a,f,channel,set);heading(content,t('At frame ','Fotograma ')+f);
+            const axes=(title,values,fn)=>{const g=role(content,'axes');make(g,'strong','',title);for(let i=0;i<3;i++){const v=field(g,'XYZ'[i],'number',Number(values[i].toFixed(3)),n=>fn(i,n));v.step='.1';}};
+            axes(t('Position','Posición'),state.position,(i,n)=>edit('position',v=>v.position[i]=n));const eul=new THREE.Euler().setFromQuaternion(new THREE.Quaternion().fromArray(state.quaternion),'YXZ'),degrees=[eul.x,eul.y,eul.z].map(x=>x*180/Math.PI);
+            axes(t('Rotation','Rotación'),degrees,(i,n)=>edit('rotation',v=>{const x=degrees.slice();x[i]=n;v.quaternion=new THREE.Quaternion().setFromEuler(new THREE.Euler(...x.map(v=>v*Math.PI/180),'YXZ')).toArray();}));
+            field(content,t('Vertical FOV °','FOV vertical °'),'number',Number(focalLengthToVerticalFov(state.focal_length_mm,state.sensor_height_mm).toFixed(2)),n=>edit('lens',v=>v.focal_length_mm=verticalFovToFocalLength(clamp(n,.1,179),v.sensor_height_mm)));
+            field(content,t('Focus distance','Distancia de enfoque'),'number',state.focus_distance,n=>edit('lens',v=>v.focus_distance=Math.max(.001,n)));
+            button(content,t('Key camera from viewport','Capturar cámara del viewport'),null,()=>{addOrUpdateCameraKeyframe(cam.id,f,{sequence_id:a.id,assign_to_sequence:false});changed(true);});
+        }
+
+
+
+        function moveKey(camera,entry,channel,frame){frame=Math.round(frame);if(frame===entry.frame)return;const clash=camera.keyframes.find(k=>k.id!==entry.id&&k.frame===frame&&cameraKeyChannels(k).includes(channel));if(clash){Blockbench.showQuickMessage(t('This channel already has a key here.','Este canal ya tiene una clave aquí.'),1800);return;}
+            commit(t('Move camera key','Mover clave de cámara'),d=>{const cam=d.cameras.find(k=>k.id===camera.id),k=cam?.keyframes.find(n=>n.id===entry.id);if(!k)return false;const channels=cameraKeyChannels(k);if(channels.length===1){k.frame=frame;s.key=k.id;}else{const copy={...deepClone(k),id:createId('cinematic_keyframe'),frame,channels:[channel]};k.channels=channels.filter(v=>v!==channel);cam.keyframes.push(copy);s.key=copy.id;}return true;});}
+        function paintTimeline(root,d,q){if(!q)return;const a=editing(d),span=Math.max(1,a.end_frame-a.start_frame),fps=frameRateValue(a.frame_rate);
+            const top=role(root,'top');const back=button(top,t('Back to Animate','Volver a Animar'),'arrow_back',()=>{stop();const native=typeof Modes!=='undefined'&&(Modes.options?.animate||Modes.animate);if(native?.select)native.select();else if(typeof Mode!=='undefined')Mode.all?.find?.(m=>m.id==='animate')?.select?.();});back.classList.add('lfcd-back');make(back,'span','',t('Animate','Animar'));const switcher=role(top,'switch');button(switcher,t('Montage','Montaje'),null,()=>setLevel('montage'),s.level==='montage');button(switcher,t('Shot Editor','Editor de plano'),null,()=>setLevel('shot'),s.level==='shot');
+            if(s.level==='shot'&&getCamera(d,a.camera_id,a)){const graphBtn=button(switcher,t('Curves','Curvas'),null,()=>{s.curves=!s.curves;redraw();},s.curves);graphBtn.setAttribute('aria-pressed',String(s.curves));}
+            const actions=role(top,'actions');button(actions,t('Go to start','Ir al inicio'),'first_page',()=>{stop();seek(a.start_frame);redraw();});
+            button(actions,s.play?t('Pause','Pausa'):t('Play','Reproducir'),s.play?'pause':'play_arrow',play);make(actions,'output','lfcd-time',stamp(s.frame,fps));make(top,'span','lfcd-name',a.name);
+            const render=button(top,t('Render','Renderizar'),'movie_creation',()=>{stop();renderConfiguredSequence(a.id).then(reportRenderResult).catch(showCinematicError);});make(render,'span','',t('Render','Renderizar'));
+            const layout=role(root,'timelinebody');if(s.level==='shot'&&s.curves)layout.hidden=true;const labels=role(layout,'labels'),canvas=role(layout,'canvas'),ruler=role(canvas,'ruler');make(labels,'small','lfcd-trackname','FPS '+Number(fps.toFixed(2)));
+            const maxLabels=Math.max(2,Math.floor((root.clientWidth||640)/115)),raw=span/maxLabels,step=Math.max(1,Math.pow(10,Math.floor(Math.log10(raw)))),unit=[1,2,5,10].map(n=>n*step).find(n=>n>=raw)||step*10;
+            for(let i=0;i<span;i+=unit){const b=make(ruler,'small','',String(a.start_frame+i));b.style.left=(100*i/span)+'%';}
+            const seekAt=v=>{const rect=ruler.getBoundingClientRect();seek(a.start_frame+Math.floor((v.clientX-rect.left)*span/Math.max(1,rect.width)));};
+            ruler.onpointerdown=e=>{stop();seekAt(e);bindDrag(e,seekAt,(v,cancel)=>{if(!cancel)seekAt(v);redraw();});};
+            if(s.level==='montage'){const all=clips(q),lanes=[...new Set(all.map(c=>c.track))];if(!lanes.length)lanes.push(0);
+                for(const l of lanes){make(labels,'span','lfcd-trackname',q.tracks?.find(v=>v.id===l)?.name||t('Shots','Planos')+(lanes.length>1?' '+(l+1):''));const track=role(canvas,'track');
+                    for(const c of all.filter(c=>c.track===l)){const sh=d.sequences.find(v=>v.id===c.source_id);const n=make(track,'div','lfcd-clip'+(s.selected.has(c.id)?' active':''));n.role='button';n.tabIndex=0;n.title=sh?.name||c.name;n.style.left=(100*c.start_frame/span)+'%';n.style.width=(100*c.duration_frames/span)+'%';
+                        if(sh?.thumbnail){const img=make(n,'img');img.src=sh.thumbnail;img.alt='';img.draggable=false;}make(n,'span','lfcd-name',sh?.name||c.name);n.onclick=e=>tap(c.id,e);n.ondblclick=()=>setLevel('shot');n.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();choose(c.id,null,true);}};draggable(n,c);
+                        for(const side of ['left','right']){const handle=make(n,'i','lfcd-trim '+side);handle.title=t('Trim edge','Recortar extremo');handle.onpointerdown=e=>trim(e,q,c,side,track,n);handle.onclick=e=>e.stopPropagation();}
+                        const idx=all.filter(c=>c.track===l).findIndex(v=>v.id===c.id);if(idx>0){const blend=button(n,t('Edit transition','Editar transición'),'join_inner',e=>{e.stopPropagation();choose(c.id);s.tab='Shot';redraw();const node=mounted.inspector?.querySelector('input[data-transition]');node?.focus();node?.select();});blend.className='lfcd-join';blend.onpointerdown=e=>{
+                            if(sequenceTrackState(q,c.track).locked)return;
+                            const before=all.filter(node=>node.track===l)[idx-1],overlap=Math.max(0,before.start_frame+before.duration_frames-c.start_frame),x=e.clientX,width=track.getBoundingClientRect().width,amount=v=>clamp(overlap-Math.round((v.clientX-x)*span/Math.max(1,width)),0,Math.min(c.duration_frames,before.duration_frames)-1);
+                            bindDrag(e,v=>{const f=amount(v);blend.title=f+'f';n.style.left=(100*(before.start_frame+before.duration_frames-f)/span)+'%';},(v,cancel)=>{if(cancel){redraw();return;}if(Math.abs(v.clientX-x)>3){setTransition(q,c,amount(v));}else{choose(c.id);s.tab='Shot';redraw();const fld=mounted.inspector?.querySelector('input[data-transition]');fld?.focus();fld?.select();}});};}
+                    }
+                    if(!all.length)note(track,t('No shots in this film yet.','La película todavía no tiene planos.'));
+                }
+                // A shared performance is not a shot; keep its own timing and track identity.
+                const performances=(q.clips||[]).filter(c=>c.type!=='sequence');
+                for(const l of [...new Set(performances.map(c=>c.track))].sort((x,y)=>x-y)){
+                    const status=sequenceTrackState(q,l),row=make(labels,'div','lfcd-trackname lfcd-performance-label');
+                    const label=make(row,'span','lfcd-name',status.name||t('Performance','Actuación'));label.title=label.textContent;
+                    button(row,status.muted?t('Unmute track','Activar pista'):t('Mute track','Silenciar pista'),status.muted?'volume_off':'volume_up',()=>{updateSequenceTrack(q.id,l,{muted:!status.muted});changed(true);});
+                    const track=role(canvas,'track');for(const c of performances.filter(c=>c.track===l)){
+                        const n=make(track,'div','lfcd-clip lfcd-performance'+(s.performance===c.id?' active':''));n.title=c.name;n.tabIndex=0;n.setAttribute('role','button');n.style.left=(100*c.start_frame/span)+'%';n.style.width=(100*c.duration_frames/span)+'%';if(status.muted||!c.enabled)n.style.opacity='.5';icon(n,c.type==='linked_animation'?'link':'directions_walk');make(n,'span','lfcd-name',c.name||resolveSequenceClipSource(c,d)?.name);
+                        n.onpointerdown=e=>{if(status.locked||e.target.closest('.lfcd-trim'))return;stop();const start=e.clientX,r=track.getBoundingClientRect(),delta=v=>clamp(Math.round((v.clientX-start)*span/Math.max(1,r.width)),-c.start_frame,Math.max(0,span-c.start_frame-c.duration_frames));bindDrag(e,v=>{n.style.left=100*(c.start_frame+delta(v))/span+'%';},(v,cancel)=>{const x=cancel?0:delta(v);if(x)updateSequenceClip(q.id,c.id,{start_frame:c.start_frame+x});if(!cancel){s.performance=c.id;s.tab='Cast';seek(q.start_frame+c.start_frame+x);}redraw();});};
+                        n.onkeydown=e=>{if(e.key==='Enter'){s.performance=c.id;s.tab='Cast';seek(q.start_frame+c.start_frame);redraw();}};
+                        for(const side of ['left','right']){const handle=make(n,'i','lfcd-trim '+side);handle.title=t('Trim performance','Recortar actuación');handle.onpointerdown=e=>trim(e,q,c,side,track,n);}
+                    }
+                }
+            }else{const camera=getCamera(d,a.camera_id,a);if(!camera){note(canvas,t('Choose a camera in the inspector.','Elige una cámara en el inspector.'));}else{
+                    for(const [channel,name] of [['position',t('Position','Posición')],['rotation',t('Rotation','Rotación')],['lens','FOV'],['aim',t('Aim','Objetivo')],['exposure',t('Exposure','Exposición')]]){const line=role(labels,'keylabel');button(line,name,null,()=>{s.channel=channel;redraw();},s.channel===channel);
+                        button(line,t('Key this channel','Crear clave de canal'),'add',()=>{const key=addOrUpdateCameraKeyframe(camera.id,s.frame,{channel,sequence_id:a.id,assign_to_sequence:false});s.channel=channel;s.key=key?.id||'';changed(true);});const track=role(canvas,'keytrack');
+                        for(const k of camera.keyframes.filter(k=>cameraKeyChannels(k).includes(channel)&&k.frame>=a.start_frame&&k.frame<a.end_frame)){const dot=button(track,name+' · '+k.frame,null,()=>{},false);dot.className='lfcd-key'+(s.key===k.id&&s.channel===channel?' active':'');dot.textContent='';dot.style.left=(100*(k.frame-a.start_frame)/span)+'%';dot.onpointerdown=e=>{stop();const rect=track.getBoundingClientRect(),get=v=>clamp(k.frame+Math.round((v.clientX-e.clientX)/Math.max(rect.width,1)*span),a.start_frame,a.end_frame-1);bindDrag(e,v=>{dot.style.left=(100*(get(v)-a.start_frame)/span)+'%';},(v,cancel)=>{if(cancel){redraw();return;}s.key=k.id;s.channel=channel;const f=get(v);moveKey(camera,k,channel,f);seek(f);redraw();});};
+                            dot.onkeydown=e=>{if(e.key==='Enter'){s.key=k.id;s.channel=channel;seek(k.frame);redraw();}};
+                        }
+                    }
+                }}
+            const h=role(canvas,'head');h.style.left=(100*(s.frame-a.start_frame)/span)+'%';
+            if(s.level==='shot'&&s.curves){const c=getCamera(d,a.camera_id,a);if(c){const graph=role(root,'graph'),controls=role(graph,'curve-channel');field(controls,t('Channel','Canal'),'text',s.channel,id=>{s.channel=id;s.key='';redraw();},[['position',t('Position','Posición')],['rotation',t('Rotation','Rotación')],['lens','FOV'],['aim',t('Aim','Objetivo')],['exposure',t('Exposure','Exposición')]]);const clean=mountCinemaMotionCurve(graph,{camera:c,sequence:a,keyId:s.key,channel:s.channel,frame:s.frame,onChange:()=>changed(true)});if(typeof clean==='function')s.cleanup.push(clean);}}
+        }
+        function redraw(){if(!current())return;for(const f of s.cleanup.splice(0))f();const d=doc(),q=movie(d);if(q)s.film=q.id;
+            for(const [id,fn] of [['shots',paintLeft],['inspector',paintInspector],['timeline',paintTimeline]]){const root=mounted[id];if(!root?.isConnected)continue;const scroll=root.scrollTop;root.replaceChildren();fn(root,d,q);root.scrollTop=scroll;}}
+        let ticket=0;function soon(){cancelAnimationFrame(ticket);ticket=requestAnimationFrame(()=>{ticket=0;redraw();});}
+        function start(){const p=getActiveProject();try{if(!localStorage.getItem('lf_cinema_dock_widths_v1')){const settings=Interface.getModeData('lf_cinema');if(settings){settings.left_bar_width=204;settings.right_bar_width=258;localStorage.setItem('lf_cinema_dock_widths_v1','1');Vue.nextTick(()=>{if(current())Interface.updateInterface?.();if(current())window.resizeWindow?.();});}}}catch(_){} s.restore=captureRestoreState();s.project=p;const memory=p&&bookmarks.get(p),d=doc();s.film=memory?.film||'';const q=movie(d),valid=new Set(clips(q).map(c=>c.id));
+            s.film=q?.id||'';s.pick=valid.has(memory?.pick)?memory.pick:'';s.selected=new Set((memory?.selection||[]).filter(id=>valid.has(id)));
+            s.level=memory?.level==='shot'&&(!memory.pick||s.pick)?'shot':'montage';s.curves=s.level==='shot'&&!!memory?.curves;s.performance=memory?.performance||'';
+            s.key=memory?.key||'';s.channel=memory?.channel||'position';s.tab=tags.includes(memory?.tab)?memory.tab:'Shot';const target=editing(d);
+            s.frame=target?clamp(memory?.frame??target.start_frame,target.start_frame,target.end_frame-1):0;if(cinematicSequencePreview)setCinematicSequencePreview(false);Vue.nextTick(()=>{if(current()){redraw();if(q)seek(s.frame);}});}
+        function leave(){if(s.project)bookmarks.set(s.project,{film:s.film,pick:s.pick,selection:[...s.selected],level:s.level,curves:s.curves,performance:s.performance,key:s.key,channel:s.channel,tab:s.tab,frame:s.frame});stop();s.cancelDrag?.();cancelAnimationFrame(ticket);for(const f of s.cleanup.splice(0))f();if(typeof setCinemaLayerPreview==='function')setCinemaLayerPreview(null,null);if(s.project===getActiveProject()&&s.restore)restoreEvaluationState(s.restore);s.restore=null;s.project=null;}
+        const style=Blockbench.addCSS("\n.lfcd{--cd-bg:var(--color-ui,#25282d);--cd-active:var(--color-selected,#394351);--cd-soft:var(--color-back,#1d2024);--cd-ink:var(--color-text,#e2e5ea);color:var(--cd-ink);font:inherit;min-width:0;line-height:1.35;box-sizing:border-box;padding:6px;overflow:auto;max-height:100%}\n.lfcd *{box-sizing:border-box}.lfcd button,.lfcd input,.lfcd select{font:inherit;color:inherit;border-radius:3px;box-shadow:none}.lfcd button{border:0;cursor:pointer}.lfcd button:focus-visible,.lfcd [tabindex]:focus-visible,.lfcd input:focus-visible,.lfcd select:focus-visible{outline:2px solid var(--color-accent);outline-offset:-2px}.lfcd .material-icons{font-size:17px;line-height:1;pointer-events:none}\n.lfcd-bar,.lfcd-top,.lfcd-actions,.lfcd-switch,.lfcd-tabs,.lfcd-keylabel,.lfcd-film,.lfcd-row,.lfcd-check{display:flex;align-items:center;gap:5px;min-width:0}.lfcd-bar{justify-content:space-between}.lfcd-heading{font-size:12px;font-weight:600;margin:5px 1px;overflow:hidden;text-overflow:ellipsis}.lfcd-button{display:inline-flex;align-items:center;justify-content:center;min-width:26px;min-height:26px;background:none;padding:3px 6px;line-height:1.15}.lfcd-button:hover,.lfcd-row:hover,.lfcd-film:hover{background:var(--color-button)}.lfcd .active,.lfcd-button[aria-selected=true]{background:var(--cd-active)}.lfcd-note{color:var(--color-subtle_text,var(--color-text));font-size:11px;margin:9px 2px}\n.lfcd-name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1}.lfcd-list{display:flex;flex-direction:column;gap:2px}.lfcd-film,.lfcd-row{width:100%;text-align:left;padding:4px 5px;background:transparent;min-height:30px}.lfcd-film strong{overflow:hidden;text-overflow:ellipsis}.lfcd-row small{font-variant-numeric:tabular-nums;opacity:.75;font-size:10px}.lfcd-row img,.lfcd-clip img{width:34px;height:21px;object-fit:cover;flex:none}.lfcd-row>.material-icons{opacity:.63}.lfcd .lfcd-over{outline:2px solid var(--color-accent);outline-offset:-2px}\n.lfcd-tabs{gap:2px;background:var(--cd-soft);padding:2px;border-radius:4px}.lfcd-tabs button{flex:1;min-width:0}.lfcd-section{padding-top:4px}.lfcd-field{display:grid;grid-template-columns:minmax(56px,1fr) minmax(58px,1.3fr);gap:6px;align-items:center;min-height:30px;min-width:0}.lfcd-field>span,.lfcd-axes>strong{font-size:11px;overflow:hidden;text-overflow:ellipsis}.lfcd-field input,.lfcd-field select{width:100%;min-width:0;height:24px;padding:2px 5px;background:var(--cd-soft);border:0}.lfcd-field select{appearance:auto}.lfcd-pair,.lfcd-axes{display:grid;gap:4px;grid-template-columns:repeat(2,minmax(0,1fr))}.lfcd-axes{grid-template-columns:repeat(3,minmax(0,1fr));margin:4px 0}.lfcd-axes>strong{grid-column:1/-1;font-weight:500}.lfcd-axes .lfcd-field,.lfcd-pair .lfcd-field{display:flex;gap:2px}.lfcd-pair .lfcd-field{display:grid;grid-template-columns:1fr;gap:0}.lfcd-check{padding:4px 0;overflow-wrap:anywhere}\n.lfcd-root-timeline{display:flex;flex-direction:column;min-height:0;max-height:100%;gap:6px;padding:4px 8px 6px;overflow:auto}.lfcd-top{gap:7px;flex:none;flex-wrap:wrap}.lfcd-switch{background:var(--cd-soft);padding:2px;border-radius:4px;gap:1px}.lfcd-actions{gap:1px}.lfcd-time{font-variant-numeric:tabular-nums;font-size:11px;min-width:64px}.lfcd-top>.lfcd-name{font-size:11px;opacity:.8}\n.lfcd-timelinebody{display:grid;grid-template-columns:minmax(62px,90px) minmax(0,1fr);gap:3px;align-items:start;min-width:0;flex:none}.lfcd-labels,.lfcd-canvas{position:relative;min-width:0;display:flex;flex-direction:column;gap:2px}.lfcd-ruler,.lfcd-labels>small{height:18px;min-height:18px;position:relative;overflow:hidden;touch-action:none}.lfcd-ruler{cursor:crosshair}.lfcd-ruler small{position:absolute;top:1px;padding-left:3px;font-size:10px;font-variant-numeric:tabular-nums;border-left:1px solid var(--color-border);opacity:.78}\n.lfcd-track,.lfcd-keytrack{position:relative;background:var(--cd-soft);height:39px;overflow:hidden}.lfcd-trackname,.lfcd-keylabel{display:flex;align-items:center;height:39px;line-height:1.15;font-size:11px}.lfcd-keylabel,.lfcd-keytrack{height:24px}.lfcd-keylabel{justify-content:space-between;gap:0}.lfcd-keylabel .lfcd-button{font-size:11px;min-width:18px;height:22px;min-height:22px;padding:1px 3px}.lfcd-labels>small{opacity:.6;font-size:10px}\n.lfcd-clip{position:absolute;top:2px;bottom:2px;display:flex;align-items:center;gap:5px;min-width:0;overflow:hidden;padding:2px 5px;background:var(--color-button);border-radius:3px;color:var(--cd-ink);font-size:11px;cursor:grab}.lfcd-clip.active{background:var(--cd-active);outline:1px solid var(--color-accent);outline-offset:-1px}.lfcd-trim{position:absolute;top:0;bottom:0;width:5px;cursor:ew-resize;touch-action:none;z-index:2}.lfcd-trim:hover{background:var(--color-accent)}.lfcd-trim.left{left:0}.lfcd-trim.right{right:0}\n.lfcd-join{background:var(--cd-soft);padding:1px;min-width:15px;flex:none}.lfcd-join i{font-size:13px}.lfcd-head{position:absolute;top:0;bottom:0;width:1px;background:var(--color-accent);pointer-events:none;z-index:4}.lfcd-head:before{content:'';position:absolute;top:0;left:-3px;width:7px;height:6px;background:var(--color-accent);clip-path:polygon(0 0,100% 0,100% 40%,50% 100%,0 40%)}\n.lfcd-key{position:absolute;top:7px;width:9px;height:9px;min-width:0;min-height:0;transform:translateX(-50%) rotate(45deg);border-radius:1px!important;background:var(--color-text);padding:0;touch-action:none}.lfcd-key.active{background:var(--color-accent)}.lfcd-graph{min-width:0;flex:none}.lfcd .lfcd-keytrack .lfcd-key:last-child{max-width:100%}\n\n");owned.push(style);
+        owned.push(Blockbench.addCSS("\n/* Cinema shares Lightflow's neutral surfaces and compact control rhythm. */.lfcd .lfcd-performance{background:color-mix(in srgb,var(--color-text) 6%,var(--cd-surface));gap:6px}.lfcd .lfcd-performance.active{background:var(--cd-selected)}.lfcd .lfcd-performance-label{gap:4px}.lfcd .lfcd-performance-label button{flex:none}\n.lfcd {\n --cd-control:var(--lf-input-h,28px);\n --cd-radius:var(--lf-radius-control,8px);\n --cd-inset:4px;\n --cd-group-radius:calc(var(--cd-radius) + var(--cd-inset));\n --cd-surface:var(--color-back);\n --cd-fill:color-mix(in srgb,var(--color-text) 7%,transparent);\n --cd-hover:color-mix(in srgb,var(--color-text) 10%,transparent);\n --cd-press:color-mix(in srgb,var(--color-text) 15%,transparent);\n --cd-selected:color-mix(in srgb,var(--color-text) 16%,var(--color-back));\n --cd-dim:var(--color-subtle_text,var(--color-text));\n padding:8px;\n}\n.lfcd :is(.lfcd-button,.lfcd-row,.lfcd-film,.lfcd-field input,.lfcd-field select) {\n border:0; box-shadow:none; border-radius:var(--cd-radius);\n}\n.lfcd :is(.lfcd-bar,.lfcd-top,.lfcd-keylabel,.lfcd-actions) {gap:4px;}\n.lfcd .lfcd-heading {font-size:13px;line-height:1.25;margin:0;font-weight:600;}\n.lfcd .lfcd-bar {min-height:var(--cd-control);margin-block-end:6px;}\n.lfcd :is(.lfcd-button,.lfcd-row,.lfcd-film) {min-height:var(--cd-control);}\n.lfcd .lfcd-button:has(>i:only-child) {min-width:var(--cd-control);width:var(--cd-control);padding:0;flex:none;}\n.lfcd :is(.lfcd-button,.lfcd-row,.lfcd-film):hover {background:var(--cd-hover);}\n.lfcd :is(.lfcd-button,.lfcd-row,.lfcd-film):active {background:var(--cd-press);}\n.lfcd :is(.lfcd-row,.lfcd-film) {padding:4px 7px;gap:6px;background:transparent;}\n.lfcd .lfcd-row .lfcd-name {font-size:12px;line-height:1.25;}\n.lfcd .lfcd-row small {font-size:11px;opacity:1;color:var(--cd-dim);}\n.lfcd .lfcd-row small:first-child {min-width:2ch;}\n.lfcd .lfcd-film {margin-bottom:4px;background:var(--cd-fill);}\n.lfcd .lfcd-film strong {font-size:12px;}\n.lfcd .lfcd-list {gap:2px;}\n.lfcd :is(.lfcd-tabs,.lfcd-switch) {gap:2px;padding:var(--cd-inset);border-radius:var(--cd-group-radius);background:var(--cd-surface);}\n.lfcd .lfcd-tabs {margin-bottom:8px;}\n.lfcd .lfcd-tabs>.lfcd-button {font-size:11px;padding-inline:3px;white-space:nowrap;}\n.lfcd :is(.lfcd-tabs,.lfcd-switch) .lfcd-button {min-height:24px;}\n.lfcd :is(.lfcd-button,.lfcd-row,.lfcd-film).active {background:var(--cd-selected);}\n.lfcd :is(.lfcd-button,.lfcd-row,.lfcd-film).active:hover {background:color-mix(in srgb,var(--color-text) 8%,var(--cd-selected));}\n.lfcd :is(.lfcd-field>span,.lfcd-axes>strong) {font-size:12px;}\n.lfcd .lfcd-field {min-height:calc(var(--cd-control) + 4px);gap:6px;}\n.lfcd .lfcd-field :is(input,select) {height:var(--cd-control);background:var(--cd-fill);padding-inline:8px;font-size:12px;font-variant-numeric:tabular-nums;}\n.lfcd .lfcd-field input:hover,.lfcd .lfcd-field select:hover {background:var(--cd-hover);}\n.lfcd .lfcd-select {position:relative;min-width:0;}\n.lfcd .lfcd-select select {appearance:none;padding-inline-end:27px;}\n.lfcd .lfcd-select>.lf-menu-caret {position:absolute;inset-inline-end:5px;top:50%;transform:translateY(-50%);}\n.lfcd .lfcd-axes {gap:4px;margin-block:6px;}\n.lfcd .lfcd-axes>.lfcd-field {gap:3px;}\n.lfcd .lfcd-axes>.lfcd-field>span {color:var(--cd-dim);font-variant-numeric:tabular-nums;}\n.lfcd .lfcd-note {font-size:12px;color:var(--cd-dim);line-height:1.35;margin:8px 0;}\n.lfcd-root-timeline {gap:6px;padding:6px 8px 8px;}\n.lfcd .lfcd-top {padding-block-end:2px;}\n.lfcd .lfcd-top>.lfcd-name {opacity:1;color:var(--cd-dim);font-size:12px;}\n.lfcd .lfcd-top>.lfcd-button:last-child {background:var(--color-accent);color:var(--color-accent_text);padding-inline:8px;}\n.lfcd .lfcd-top>.lfcd-button:last-child:hover {filter:brightness(1.07);}\n.lfcd .lfcd-time {min-width:7ch;font-size:12px;}\n.lfcd .lfcd-timelinebody {grid-template-columns:minmax(72px,100px) minmax(0,1fr);gap:4px;}\n.lfcd .lfcd-ruler {height:22px;min-height:22px;}\n.lfcd .lfcd-labels>small {height:22px;min-height:22px;}\n.lfcd .lfcd-ruler small {border:0;color:var(--cd-dim);opacity:1;}\n.lfcd .lfcd-ruler small::before {content:'';position:absolute;left:0;top:9px;height:8px;width:1px;background:var(--cd-hover);}\n.lfcd .lfcd-track {height:36px;border-radius:var(--cd-group-radius);background:var(--cd-surface);}\n.lfcd .lfcd-trackname {height:36px;font-size:12px;}\n.lfcd .lfcd-clip {top:3px;bottom:3px;border-radius:calc(var(--cd-radius) - 2px);background:var(--cd-fill);padding:2px 7px;font-size:12px;}\n.lfcd .lfcd-clip.active {background:var(--cd-selected);outline:none;}\n.lfcd .lfcd-clip.active::after {content:'';position:absolute;left:6px;top:6px;bottom:6px;width:2px;border-radius:2px;background:var(--color-accent);pointer-events:none;}\n.lfcd .lfcd-clip.active>.lfcd-name {padding-inline-start:5px;}\n.lfcd .lfcd-trim {width:6px;}\n.lfcd .lfcd-join {border-radius:4px;background:var(--cd-surface);display:grid;place-items:center;width:18px;height:18px;flex:none;}\n.lfcd .lfcd-keytrack {border-radius:var(--cd-radius);background:var(--cd-surface);}\n.lfcd .lfcd-keylabel .lfcd-button {font-size:11px;min-height:22px;}\n.lfcd .lfcd-keylabel .lfcd-button:has(>i:only-child) {width:22px;min-width:22px;}\n.lfcd .lfcd-graph {padding-block-start:0;display:grid;grid-template-columns:minmax(100px,174px) minmax(0,1fr);align-items:center;gap:2px 8px;} .lfcd .lf-cinema-motion-editor{display:contents}.lfcd .lf-cinema-curve-toolbar~*{grid-column:1/-1}.lfcd .lfcd-graph .lf-response-curve svg{max-height:70px} .lfcd .lfcd-timelinebody[hidden]{display:none}.lfcd .lfcd-curve-channel{max-width:218px;margin-bottom:3px}.lfcd .lf-cinema-curve-toolbar button{min-height:24px;border:0;box-shadow:none;border-radius:var(--cd-radius);font-size:12px;background:var(--cd-fill)}.lfcd .lf-cinema-curve-toolbar button:hover{background:var(--cd-hover)}.lfcd .lf-cinema-curve-toolbar button:disabled{opacity:.45;cursor:default}\n.lfcd .lfcd-graph .lf-response-curve {margin-block:4px;}\n.lfcd .lfcd-field :is(input,select):focus-visible {outline:2px solid var(--color-accent);outline-offset:-2px;}\n.lfcd-root-inspector {container-type:inline-size;}\n@container (max-width:184px) {\n .lfcd .lfcd-tabs {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));}\n .lfcd .lfcd-field:not(.lfcd-axes .lfcd-field) {grid-template-columns:minmax(0,1fr);gap:2px;margin-bottom:5px;}\n .lfcd .lfcd-field>span {overflow-wrap:anywhere;}\n}\n"));
+        owned.push(Blockbench.addCSS('.lfcd-tabs .lfcd-button{padding:3px 4px;font-size:11px;white-space:nowrap;line-height:1.2;flex:auto}.lfcd-top>.lfcd-button:last-child{gap:4px;background:var(--color-button)}.lfcd-root-inspector{container-type:inline-size}@container(max-width:190px){.lfcd-tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:1px}}'));
+        const mode=new Mode('lf_cinema',{name:'Cinema',icon:'movie',category:'edit',default_tool:'move_tool',selectElements:true,condition:()=>!!getActiveProject()&&!activeRenderJob,onSelect:start,onUnselect:leave});
+        for(const [id,label,ic,slot,height] of [['shots',t('Shots','Planos'),'movie','left_bar',440],['inspector',t('Inspector','Inspector'),'tune','right_bar',500],['timeline',t('Sequence editor','Editor de secuencias'),'view_timeline','bottom',232]]){
+            panels.push(new Panel('lf_cinema_'+id,{name:label,icon:ic,growable:slot!=='bottom',resizable:true,condition:{modes:['lf_cinema'],project:true},default_position:{slot,height,folded:false,sidebar_index:0},component:{template:'<div class="lfcd lfcd-root-'+id+'"></div>',mounted(){mounted[id]=this.$el;this.$nextTick(soon);},beforeDestroy(){if(mounted[id]===this.$el)delete mounted[id];}}}));}
+        const entry=new Action('lf_cinema_open',{name:t('Open Cinema Workspace','Abrir Cinema Workspace'),icon:'movie',category:'animation',condition:()=>!!getActiveProject()&&!activeRenderJob,click:()=>mode.select()});MenuBar.addAction(entry,'view');owned.push(entry);
+        for(const e of ['undo','redo','finished_edit'])owned.push(Blockbench.on(e,()=>{if(current())soon();}));owned.push(Blockbench.on('select_project',()=>{if(current()&&s.project!==getActiveProject()){leave();start();}}));
+        owned.push(Blockbench.on('update_selection',()=>{if(!current()||s.play)return;const item=W.Outliner?.selected?.[0];if(!item)return;const tab=item.type==='light'?'Lighting':item.type==='lightflow_scene_text'?'Text':item.type==='lightflow_scene_instance'?'Cast':item.cinematic_camera_id?'Camera':null;if(tab&&s.tab!==tab){s.tab=tab;soon();}}));
+        const keyboard=e=>{if(!current()||activeRenderJob||e.defaultPrevented||e.target?.closest?.('input,textarea,select,[contenteditable="true"],dialog,.dialog'))return;if(e.code==='Space'){e.preventDefault();e.stopImmediatePropagation();play();}};D.addEventListener('keydown',keyboard,true);
+        return {mode,open(){mode.select();},redraw,seek,select(id,edit=false){choose(id,null,edit);},get state(){return {film:s.film,clip:s.pick,level:s.level,frame:s.frame,tab:s.tab};},delete(){if(current()){leave();Modes.edit?.select?.();}cancelAnimationFrame(ticket);D.removeEventListener('keydown',keyboard,true);MenuBar.removeAction?.('view.lf_cinema_open');for(const item of owned) item?.delete?.();for(const p of panels)p?.delete?.();mode.delete?.();}};
+    }
+
+
     function unloadPlugin() {
+        nativeCinemaCurvesDialog?.hide?.();nativeCinemaCurvesDialog=null;nativeCinemaReturn=null;
+        cinemaDesk?.delete();cinemaDesk=null;
         if(cinematicDisposed)return;
         cinematicDisposed=true;
         if (viewportLibraryMenu && Menu.open === viewportLibraryMenu) viewportLibraryMenu.hide();
@@ -11069,6 +12777,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         window.document?.getElementById('timeline_body_inner')?.classList.remove('lf-cine-composing');
         cinematicNativeStackPatch?.delete();cinematicNativeStackPatch=null;
         cinematicNativeTimelinePatches.splice(0).reverse().forEach(patch=>patch.delete());
+        window.LightManagerUI?.workspace?.unregister?.(cinematicCameraPanel);
         cinematicCameraPanel?.delete();cinematicCameraPanel=null;cinematicOutlinerColors?.delete();cinematicOutlinerColors=null;
         cinematicKeyframeInspectorPatch?.delete();cinematicKeyframeInspectorPatch=null;cinematicCameraKeyframePointType=null;
         cinematicCameraPath?.parent?.remove(cinematicCameraPath);
@@ -11090,7 +12799,6 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         for(const action of cinematicLibraryActions.splice(0)){Toolbars.animations?.remove?.(action);action.delete?.();}
         cinematicUXStyles?.delete?.();cinematicUXStyles=null;
         managerDrafts.clear();managerDraftProject=null;
-        montageClipDrafts.clear();montageCommonDraft=null;montageDraftProject=null;
         rememberCameraMirrorsForReload();
         pauseCinematicPlayback();
         cancelActiveRender('plugin_unload');
@@ -11227,11 +12935,11 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
 
     Plugin.register(PLUGIN_ID, {
         title: 'Lightflow Cinematic',
-        icon: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABYAAAAWCAYAAADEtGw7AAABuElEQVR4AbSUv0tCURTHvzg0BEFFZJGUQSREBK3R5FJDi1sOTY1RU6v/QKMQ/QENUUtLUTYINYcu9iQzElOCCBP7QSFkfi8eeT7vfQnShc8953zveeceztPnqTXWxIS/4dVqdl9Ep8aYyDmtPfagvvz+yfoO0BIGtHacGmOiy6Hu4QEdJ7trQbgRWfRCcD7Lmp5c7sGpdx2zphpF15U0Bf6vMOehubAriTVdO44eHEPHX7eqGXMzJcayJVxsf2ErHFLQp2bKt+uuHZ9G1rETC8BKJXAVP8NJMYyllVVEkx84KvubjPqmQToubE+kv3l4jbtMWsHYhJoxN1OCTu+dD+rkNs04io39OPZiibYHPpPxNs0p8L1p/3nLs1MgvuEh3FeHcFkEbqpehObG4R0eUVTKrxCgWcaO7bm8IDDuU9LCSA+EgUoWwlMho85l66iwJHdq+d60X7fzVBak8PwC4TZfgJDOWCC8yKr8gNAXWmZsDfZBkASOQIecu1nXUbBrq/Jd76iV9/4xEGencpFxFJJAm88/wgTPTTR/bjOlNwim5E51NWMm0xFLnzAm9AXGRGJaeyw+7S8AAAD//xDuH8cAAAAGSURBVAMAbOY9i3p/ndEAAAAASUVORK5CYII=',
+        icon: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABwAAAAcCAYAAAByDd+UAAAB+klEQVR4AeSVPyiEYRzHf6/BwEIJRbKZKBOxSQwsNrIxmJiUhc3CaJGSVSwW0kmKSxnkBpz8HcQioQvRDa++b331PL+7e95XnTO4+tzv7/P73vN737oiKfDnnwn6Mws+wJZhgekjBjqHGKBGzBg+yVipNzHioQgLTB8x0DnEADXCGNbEEkSzWaS/Pjnku1gcbPEJz9DqmZYg1sHGfFk90xLMl4hrzt8K6n27fmnUmp4Z+YZzy2uSjTBh5zPURXNY7OpJtsY/ZGygLwA+cmZPFD/yDTemhmU21iDJkyPZ29mU9fsB6e7tl7nEm6y+1H/T2t7lg1zikQX1gNGVQ7m8OAvQNTN2PkNdNA9m80uaO7KlnblIN+ydXvLmY0cZg94TOxk5ndDvhSWoizg80tPpg9rKCrlOV8juvchpukr6muqkqrI6IPXyLARnXFiCrkbWINxQVxuEbdXFQspTV0IO9reCP4CgSX39WFCdDw31e2EJ6iKmLWxse+Du4VHI+e2dkLOLpAD0bh7feAA+0Y/JEmTxrbnRJzyIVWaD9ajWEnQdwi2TqU/RvJbVCNA34yy9NUtQF3mINh6Pe7lgT5i1BLnS0sSxR8IGhNU5k32WIJJsgCXIA8awiAF8Ysb0YU0sQawUoAGWIAaMYRED+MSMtY8YWIJI/DYFF/wCAAD//x1bmaQAAAAGSURBVAMAvi1eSCdlPgwAAAAASUVORK5CYII=',
         author: 'MidFord327',
         description: 'Adds deterministic sequences, cameras, frame-accurate evaluation, and streaming professional render foundations to Lightflow.',
         tags: ['Lightflow', 'Animation', 'Rendering'],
-        version: '0.2.0',
+        version: PLUGIN_VERSION,
         min_version: '4.9.0',
         variant: 'both',
         onload() {
@@ -11248,6 +12956,8 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             hydrateProject(getActiveProject(), null);
             discardReloadCameraMirrors();
             registerCinematicUndoHooks();
+            // Cinema is a view of the native Animate workspace, not a separate mode.
+            cinemaDesk=null;
             installCinematicWorkspace();
             installCameraLensTool();
             installCameraTransforms();
@@ -11592,6 +13302,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                 if (event?.mode?.id === 'animate') {
                     showActiveCameraTimelineTrack({ select: false });
                 } else {
+                    if (playbackState.ownsStandaloneTransport) pauseCinematicPlayback();
                     clearCinematicTimelineAnimators();
                 }
             });
@@ -11676,7 +13387,8 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
             });
 
             publishWindowBinding('LightflowCinematic', {
-                version: '0.2.0',
+                get cinemaWorkspace(){return cinemaDesk;},
+                version: PLUGIN_VERSION,
                 documentVersion: DOCUMENT_VERSION,
                 get document() { return deepClone(readDocument()); },
                 get capabilities() { return getCapabilities(); },
@@ -11719,15 +13431,23 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                 get viewportCameraState(){return this.getViewportCameraState();},
                 leaveCameraView(){setCinematicCameraView(null);},
                 get sequencePreview(){return cinematicSequencePreview;},
+                get previewLightVisibility(){return currentCinemaLayerShot()?.light_visibility || null;},
+                get previewLayerOptions(){return currentCinemaLayerShot()?.cinema_layers || null;},
+                get cinemaAmbientFill(){
+                    if(window.LightManagerStudioRenderSession&&!cinemaLayerRender)return 1;
+                    return currentCinemaLayerShot()?.cinema_layers?.fill??1;
+                },
+                get previewTextLayers(){return currentCinemaLayerShot()?.text_layer_ids??null;},
                 openClipSource:openSequenceClipSource,
                 deleteSequence,
                 setActiveSequence,
                 adaptSequenceToActiveAnimation,
                 setSequenceFrameRate,
                 createCameraFromView,
-                createCameraFromShot(shot) {
+                createCameraFromShot(shot, options = {}) {
                     return runCinematicUndo(cinematicUI("create_camera_from_view"), () => {
-                        const sequence = createSequence({...viewportCaptureSequence(), name:shot.name || 'Camera shot'}, {undo:false});
+                        const sequence = createSequence({...viewportCaptureSequence(), ...options.sequence,
+                            id:createId('cinematic_sequence'), name:shot.name || 'Camera shot'}, {undo:false});
                         return createCameraFromView(shot.name, sequence.id, {shot, undo:false});
                     });
                 },
@@ -11740,7 +13460,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
                 selectCamera: selectCameraElement,
                 addCameraKeyframe: addOrUpdateCameraKeyframe,
                 deleteCameraKeyframe,
-                updateCameraKeyframeInterpolation,
+                updateCameraKeyframeInterpolation, setCinemaMotionCurve, setCinemaPositionContinuity, mountCinemaMotionCurve,
                 showCameraTimeline: showActiveCameraTimelineTrack,
                 startFly:startCinematicFly,
                 finishFly:finishCinematicFly,

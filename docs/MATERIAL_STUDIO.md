@@ -1,19 +1,60 @@
-# Make a material you can use again
+# <img src="../assets/readme/0.2.0/brand/icons/shader-architect.png" width="26" alt=""> Make a material you can use again
 
 [Manual](README.md) · [Change one surface](MATERIALS.md) · [Use nodes instead](GRAPH.md)
 
-**Light Manager + Shader Architect**. Open a project. On the mode bar beside **Render**, choose **More modes → Material**. This opens **Material Studio**. If you see **Override Scope** instead, you're in the Material panel in Render. That's the right place to *assign* a finish, not to make one.
+**Needs:** Light Manager, Shader Architect and an open project. Beside **Render**, choose **More modes → Material**. If you see **Override Scope**, that's [the panel for assigning materials](MATERIALS.md), not the studio for making them.
 
-We'll make a blue version of Classic, test it on a model and put the old world material back. The first part needs no code. The optional second part adds a single slider.
+We'll make a blue version of Classic, try it on one model and put the old world material back. You don't need code for that. The optional last exercise adds a brightness slider you can drag right in the material.
+
+[Try a study](#three-material-studies-to-try) · [Make a copy](#make-a-copy-and-see-it-under-light) · [Add a slider](#put-a-dimmer-on-the-material)
+
+## Three material studies to try
+
+Import a preset on a model you already have. You don't need the pack, font or model shown in its example.
+
+1. In **More modes → Material**, open **Choose material**, import the preset, then **Compile** and **Save**.
+2. In **Appearance**, keep the preview steady and change one control at a time.
+3. Back in **Render → Material**, select your model and create an override using the saved preset as its **Base Material**. Leave the world material alone.
+
+### Lead the eye with backlit glass
+
+[Get Amber Glass](presets/amber-glass.samat). Use it as the brightest surface in an entryway, lantern enclosure or display wall. Try **Backlight** at 0.04 and 0.95 on just the windows. Watch the door, lanterns and roof as the panes brighten: the rest of the house keeps exactly the same light.
+
+Start with **Backlight** around 0.5. Raise it until you can pick out the warm panes at thumbnail size. **Motifs per block** switches between one and two repeats per 16-unit block. The amber diamonds, dark leading and small steps in the glass follow the same model-space texel grid as the 16px blocks around them. **Lead width** changes in whole texels. It's an opaque backlit finish, not transparent glass. If a floor or hand should catch the light, place a real light nearby.
+
+| Backlight at 0.04 | Backlight at 0.95 |
+| --- | --- |
+| ![Three gable windows at dusk in Rustic Lakeside Village with Backlight at 0.04.](../assets/readme/0.2.0/release-media/demos/studies/amber-dim.webp) | ![The same gable windows at Backlight 0.95; the roof, lanterns and entrance have not changed.](../assets/readme/0.2.0/release-media/demos/studies/amber-lit.webp) |
+
+### Make the metal read without recoloring the chest
+
+[Get Copper Glaze](presets/copper-glaze.samat). On **Chest Minecart**, the finish goes on the five cart pieces, not the three pieces of the chest. This version keeps the original rivets, wheels and transparency; the oxide spreads a whole texture pixel at a time.
+
+1. Import two equal-size square copper tiles from your own resource pack. Under **Render → Material → Textures**, set **Clean copper** and **Oxidized copper**. Leave **Color texture** on **Use object texture** so the material can keep the details painted on the cart.
+2. Under **Look**, set **Copper tile pixels** to the textures' width (16 here). Leave **Palette tint** at zero to keep their colors. With no tiles assigned, the preset uses the editable color swatches instead.
+3. Try **Patina** at 0.30, then 0.68. Step close enough to see the edge of a stain: it should line up with the original paint, not pass through a single pixel. **Edge breakup** roughens the transition; **Tone steps** changes shading bands, not the size of the pixels.
+
+No resource-pack textures are included in the material file. This is a stylized color and opacity treatment, not a reflection pass.
+
+![Material Textures on the cart, with its own texture as the color map and clean and oxidized copper assigned in separate slots.](../assets/readme/0.2.0/release-media/demos/studies/copper-textures.webp)
+
+| Patina at 0.30 | Patina at 0.68 |
+| --- | --- |
+| ![The original cart with mostly clean copper, a few oxidized patches, and the unchanged wooden chest.](../assets/readme/0.2.0/release-media/demos/studies/copper-three.webp) | ![The same cart and camera with more oxidized copper and the same unmodified chest.](../assets/readme/0.2.0/release-media/demos/studies/copper-nine.webp) |
+
+### Print a portrait in two inks
+
+[Get Sunday Press](presets/sunday-press.samat). **Before saving a Skin project**, keep the .samat so you can reapply it after reopening. A generic-model copy can keep the assignments. Compare the painted skin with the print from the same camera and pose. [Ink on Paper](presets/ink-on-paper.samat) is the earlier version of this material.
+
+Keep **Use texture** on to preserve the painted values. Start at **Ink spread 0.44**. Set **Warmth** to zero for a one-ink print, or raise it to bring the warm plate back. **Print detail** reveals dots, cuts and grain; **Print scale** changes their size on the model. The material respects the painted cutouts. Blockbench's Skin format recreates its parts on reopen: keep the .samat and reapply it after reopening a skin model, or work on a generic-model copy when you need the assignments to persist.
+
+| Original texture | Sunday Press |
+| --- | --- |
+| ![Ford Wells in the Farewell Wave pose and original Formal skin.](../assets/readme/0.2.0/release-media/demos/studies/ink-source.webp) | ![The same pose in Sunday Press: warm dotted ink on the face, dark hatching on the vest and visible sleeve stripes.](../assets/readme/0.2.0/release-media/demos/studies/ink-print.webp) |
 
 ## Make a copy and see it under light
 
-![Material Studio has the Pixel Frame fragment open beside the project viewport. The draft has not been applied to the scene.](../assets/readme/0.2.0/release-media/demos/material-studio-project.webp)
-
-*An existing Pixel Frame draft open next to EYES ON TARGET. The right-hand side is Project viewport, not the draft applied to the shot.*
-
 **Project viewport** and **Material preview** are two different views. In Project viewport the scene keeps its saved look. Return to Material preview to test the draft on a sample. Use **Test in project** only when you want the saved material to drive the world temporarily.
-
 
 1. Open **Choose material** next to the name. Select **Classic Shader**. Built-ins are **Read-only**. You can select and copy their code. To make changes, open the same menu and choose **Create copy**. Name it **Blue enamel**. Click the icon beside the name if you'd like to change it.
 2. In **Appearance**, search for **Light Tint** and set a light blue such as `#A8D5FF`. If a setting is missing, clear **Search exposed controls**, check **Advanced**, and look for a switch on the section heading. A disabled section won't unfold until it's on.
@@ -31,41 +72,7 @@ Look at an object with **Global Material** and one with its own override. Only t
 
 Want the blue on just one prop? In **Render → Material**, [create an override](MATERIALS.md#a-porcelain-box-on-a-plain-floor) with your material as the base. In the world selector, custom materials and graphs have separate **Material Studio** and **Visual Shader Graph** groups. Empty groups aren't shown. A short list may not need a search field.
 
-## Three material studies to try
-
-These are editable Material Studio materials, shown on copies of existing Lightflow models. Each pair uses the same camera. No pack, font or model files are needed to import a preset. Bring your own model.
-
-Open **More modes → Material**. In **Choose material**, import the `.samat`, then **Compile** and **Save**. Use **Appearance** to change the controls below. To see the finish in your shot, return to **Render → Material**, select the object and make an override with the saved material as its **Base Material**. Leave the world material alone.
-
-### Lead the eye with backlit glass
-
-[Get Amber Glass](presets/amber-glass.samat). Use it as the brightest surface in an entryway, lantern enclosure or display wall. In **Frame Cube**, the pattern stays sharp as the warm panes get brighter.
-
-| Backlight near zero | Backlight at 0.95 |
-| --- | --- |
-| ![Amber and green glass panes, seen from the same angle with low backlight.](../assets/readme/0.2.0/release-media/demos/studies/amber-dim.webp) | ![The same glass with brighter panes and dark lead lines.](../assets/readme/0.2.0/release-media/demos/studies/amber-lit.webp) |
-
-Start with **Backlight** around 0.5. Raise it until you can pick out the warm panes at thumbnail size. Change **Mullions** to resize the repeat, or **Lead width** to keep the lines legible farther away. It's an opaque backlit finish, not transparent glass. If a floor or hand should catch the light, place a real light nearby.
-
-### Make the metal read without recoloring the chest
-
-[Get Copper Glaze](presets/copper-glaze.samat). On **Chest Minecart**, the finish goes on the five cart pieces, not the three pieces of the chest. An older cart can look worn without losing its original chest color or silhouette.
-
-| Nine tone steps | Three tone steps |
-| --- | --- |
-| ![Copper and patina on the cart with nine tonal bands.](../assets/readme/0.2.0/release-media/demos/studies/copper-nine.webp) | ![The same cart with three broader tonal bands. The wooden chest still uses its own material.](../assets/readme/0.2.0/release-media/demos/studies/copper-three.webp) |
-
-Use **Patina** to decide how much you see. Try **Tone steps** at 3 and 9 at the intended output size. If the grain becomes the first thing you notice, lower **Dither**. The banding and color are stylized; this preset isn't a metallic/roughness map or a reflection pass.
-
-### Pull a character into two values
-
-[Get Ink on Paper](presets/ink-on-paper.samat). Make a character read like an illustration rather than an unlit black silhouette. This study compares the original painted skin with the ink version on **Ford Wells**.
-
-| Original texture | Ink treatment |
-| --- | --- |
-| ![Ford Wells in the authored pose and Formal skin texture.](../assets/readme/0.2.0/release-media/demos/studies/ink-source.webp) | ![The same pose as a two-tone ink-and-paper study, preserving facial and costume accents.](../assets/readme/0.2.0/release-media/demos/studies/ink-print.webp) |
-
-Start with **Use texture** on, **Ink spread** near 0.43 and low **Dry edge**. Check the eyes and the gap at the elbows before adding grain. If the eye disappears, lower **Ink spread** or choose **Paper** and **Ink** colors with more separation. Leave **Use texture** off for an unpainted prop. This is an illustrated value treatment, not a light or cast-shadow replacement. Blockbench's Skin format recreates its parts on reopen: keep the .samat and reapply it after reopening a skin model, or work on a generic-model copy when you need the assignments to persist.
+![Copper Glaze is open in Appearance. The Chest Minecart still has its original gray metal and wooden chest in the Project viewport.](../assets/readme/0.2.0/release-media/demos/material-mode-copper-draft.webp)
 
 ## Put a dimmer on the material
 
@@ -96,11 +103,6 @@ In the **source** project assign the saved material to a test prop. In [Designer
 Link the model twice in a separate Desktop scene. Set one copy to 0.4 and leave the other at 1. Check the result on the **linked copies**, not only Designer's preview. That binding needs a material that already contains a uniform with that exact name. If an unrelated local override hides it, return to **Inherit material** and try again.
 
 ## Which control do I need?
-
-![The Uniforms tab lists the inputs to Pixel Frame. The captured scene is in Project viewport mode and is unchanged.](../assets/readme/0.2.0/release-media/demos/material-studio-uniforms.webp)
-
-*The real Pixel Frame material has color, number, texture and switch uniforms. Select an input to see its value and Uniform settings.*
-
 
 | What you're editing | In Uniforms |
 | --- | --- |
