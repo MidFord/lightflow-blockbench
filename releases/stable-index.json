@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "releases": [
+    {
+      "tag": "v0.2.0",
+      "commit": "5d5fb56d207e592793d31e455a84221416fecfc9"
+    }
+  ]
+}
