@@ -9,7 +9,7 @@
 | Coming from the first preview | [Upgrade a copy before opening your original](#upgrade-from-the-first-preview) |
 | Returning to an older build | [Roll back to a matched set](#roll-back) |
 
-**Which version should I see?** The suite release is **0.2.0 Reframed**. Blockbench shows **3.4.0** for Hub and each Reframed module. Beta or Experimental is the status of a tool, not a different release channel. [Compare versions](MODULE_CATALOG.md).
+**Which version should I see?** The suite release is **0.2.1 Reframed**. Blockbench shows **3.4.1** for Hub and each Reframed module. Beta or Experimental is the status of a tool, not a different release channel. [Compare versions](MODULE_CATALOG.md).
 
 ## Install or update through Hub
 
@@ -17,19 +17,19 @@
 
 **Original preview** — [Hub 1.0.1](https://github.com/MidFord/lightflow-blockbench/releases/tag/lightflow-hub-v1.0.1) has a catalog for the five original essentials. The historical [v0.1.0 preview](https://github.com/MidFord/lightflow-blockbench/releases/tag/v0.1.0) itself has no Hub manifest. Reframed needs its own release and matching files. If it isn't listed, the new tools won't appear in the original catalog.
 
-1. For online Reframed installation, first check that **v0.2.0** appears in [Releases](https://github.com/MidFord/lightflow-blockbench/releases). Then open **File → Plugins → Load Plugin from URL** in Blockbench and paste the whole line below. If the release isn't listed, this URL won't work yet. For the original preview on Desktop, use `lightflow_hub.js` from the **Assets** of the **Hub 1.0.1** release instead and choose **Load Plugin from File**.
+1. For online Reframed installation, first check that **v0.2.1** appears in [Releases](https://github.com/MidFord/lightflow-blockbench/releases). Then open **File → Plugins → Load Plugin from URL** in Blockbench and paste the whole line below. If the release isn't listed, this URL won't work yet. For the original preview on Desktop, use `lightflow_hub.js` from the **Assets** of the **Hub 1.0.1** release instead and choose **Load Plugin from File**.
 
-   `https://raw.githubusercontent.com/MidFord/lightflow-blockbench/v0.2.0/lightflow_hub.js`
+   `https://raw.githubusercontent.com/MidFord/lightflow-blockbench/v0.2.1/lightflow_hub.js`
 
-2. Open **Tools → Lightflow Hub**. In **Source and updates** (Hub 1.0.1) or **Installation and updates** (Reframed), choose **Source → GitHub**, **Channel → Releases**. For Reframed, set **Version** to the entry ending in **v0.2.0**. For the original catalog, select the Hub 1.0.1 entry in **Version**. A Hub version identifies the installer. Check the module list too.
+2. Open **Tools → Lightflow Hub**. In **Source and updates** (Hub 1.0.1) or **Installation and updates** (Reframed), choose **Source → GitHub**, **Channel → Releases**. For Reframed, set **Version** to the entry ending in **v0.2.1**. For the original catalog, select the Hub 1.0.1 entry in **Version**. A Hub version identifies the installer. Check the module list too.
 3. Click **Install essentials** (on **Home** in Reframed). Confirm the source and dependencies. You should have **Light Manager**, **Shader Architect**, **Environment**, **Atmosphere** and **Studio Render** enabled. In a 3D project look for **Add Directional Light** and **File → Export → Studio Render**.
 4. [Make a small PNG](FIRST_RENDER.md). Add individual modules with **Install** when you need them.
 
 ## Get Reframed
 
-When **v0.2.0** is listed in [Releases](https://github.com/MidFord/lightflow-blockbench/releases), open its **Assets**. Pick the standalone `lightflow_hub.js` for online installation or `lightflow-0.2.0.zip` for local installation. GitHub's automatic **Source code** archives are different downloads.
+When **v0.2.1** is listed in [Releases](https://github.com/MidFord/lightflow-blockbench/releases), open its **Assets**. Pick the standalone `lightflow_hub.js` for online installation or `lightflow-0.2.1.zip` for local installation. GitHub's automatic **Source code** archives are different downloads.
 
-**Online** — On Desktop load that Hub from file. On Web use **Load Plugin from URL** with the URL from **Raw** on the tagged `lightflow_hub.js` file. Under **Installation and updates** choose **GitHub → Releases → Version → v0.2.0**. Check that the catalog lists the five essentials and five optional modules before installing. Scene Links needs Desktop.
+**Online** — On Desktop load that Hub from file. On Web use **Load Plugin from URL** with the URL from **Raw** on the tagged `lightflow_hub.js` file. Under **Installation and updates** choose **GitHub → Releases → Version → v0.2.1**. Check that the catalog lists the five essentials and five optional modules before installing. Scene Links needs Desktop.
 
 **Desktop from a ZIP** — Extract the entire folder to a location you can keep. In **File → Plugins → Load Plugin from File**, select its `lightflow_hub.js`. Open **Tools → Lightflow Hub → Installation and updates**. Choose **Local folder → Choose folder** and select the folder containing `lightflow.manifest.json`. Leave `dist` inside it. Go to **Home → Install essentials**. Keep the folder in place for subsequent loads and updates. If you move it, select the new folder and switch the installed modules to that source. Never load the JSON as a plugin.
 
@@ -72,7 +72,7 @@ If the list fails or shows an older catalog, check **Version** again. A pinned v
 1. Save **all tabs**. Copy the whole scene folder, including linked projects, loose textures, packs, fonts and presets. Keep the old scripts, their source and a reference PNG. Leave the original closed. Make sure absolute links in the working copy don't point back to it.
 2. If offered, choose **Update Hub**, then reopen it. If your older Hub can't see the release, remove just the Hub through **File → Plugins** and load the standalone Hub from that release.
 3. Choose the destination above. **Check for updates** refreshes the list. Use **Update all** for a matched set, or the **Use** action naming the selected source if Hub shows modules from elsewhere. Check the confirmation before applying it. Changing the selector alone leaves installed modules in place.
-4. With all projects saved, restart Blockbench. Check **3.4.0** on Hub and every installed Reframed module. Check for duplicate manually loaded copies in **File → Plugins**. Open the duplicate project. Compare parented lights, overrides, shadows, poses and cameras. Render a small PNG from the same view, save under a new name and reopen. On Desktop install **Scene Links** separately and [try two signs](SCENE_LINKS.md). [What to check](COMPATIBILITY.md)
+4. With all projects saved, restart Blockbench. Check **3.4.1** on Hub and every installed Reframed module. Check for duplicate manually loaded copies in **File → Plugins**. Open the duplicate project. Compare parented lights, overrides, shadows, poses and cameras. Render a small PNG from the same view, save under a new name and reopen. On Desktop install **Scene Links** separately and [try two signs](SCENE_LINKS.md). [What to check](COMPATIBILITY.md)
 
 ## Roll back
 

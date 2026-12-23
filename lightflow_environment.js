@@ -3,7 +3,7 @@
 
     const PLUGIN_ID = 'lightflow_environment';
     if (globalThis.LightflowLifecycle?.reuseStartupFile?.(PLUGIN_ID)) return;
-    const PLUGIN_VERSION = '3.4.0';
+    const PLUGIN_VERSION = '3.4.1';
     const STORAGE_KEY = 'lightflow_environment.settings';
     const PROJECT_PROPERTY = 'lightflow_environment_settings';
     const PROJECT_PRESETS_PROPERTY = 'lightflow_environment_sky_presets_json';

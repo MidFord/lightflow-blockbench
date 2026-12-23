@@ -17119,7 +17119,7 @@
         author: 'MidFord327',
         description: 'Export polished Blockbench studio renders with tiled supersampling, 4K/8K-safe output, transparency, GPU guidance, and an adjustable frame. Complements Light Manager and Shader Architect in the Lightflow suite.',
         tags: ['Lightflow', 'Rendering', 'Export'],
-        version: '3.4.0',
+        version: '3.4.1',
         min_version: '4.9.0',
         variant: 'both',
         onload() {

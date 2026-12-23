@@ -1926,7 +1926,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
         icon: PROJECT_ICON, 
         author:'MidFord327',
         description:'Compose scenes with linked Blockbench projects and independent group poses.',
-        tags:['Lightflow','Scenes','Composition'], version:'3.4.0', min_version:'4.9.0', variant:'desktop',
+        tags:['Lightflow','Scenes','Composition'], version:'3.4.1', min_version:'4.9.0', variant:'desktop',
         about:'Linked Blockbench projects with independent transforms, poses and source animations.',
         onload() {
             // Local development files have no catalog folder/about.md to fetch.
@@ -2152,14 +2152,14 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
             Language.addTranslations('en',{
                 'lightflow_links.name':'Scene instance', 'lightflow_links.pose':'Local pose',
                 'lightflow_links.add':'Link a scene…','lightflow_links.inspector':'Scene Links',
-                'lightflow_links.open':'Open source','lightflow_links.refresh':'Update from source',
+                'lightflow_links.open':'Open source','lightflow_links.refresh':'Update from source','lightflow_links.refresh_all':'Update All Scene Links',
                 'lightflow_links.relocate':'Find source…','lightflow_links.reset':'Reset local pose',
                 'lightflow_links.export_bundle':'Export project with Scene Links…', 'lightflow_links.verify_bundle':'Verify Scene Bundle ZIP…'
             });
             Language.addTranslations('es',{
                 'lightflow_links.name':'Instancia de escena', 'lightflow_links.pose':'Pose local',
                 'lightflow_links.add':'Vincular una escena…','lightflow_links.inspector':'Escenas vinculadas',
-                'lightflow_links.open':'Abrir origen','lightflow_links.refresh':'Actualizar desde origen',
+                'lightflow_links.open':'Abrir origen','lightflow_links.refresh':'Actualizar desde origen','lightflow_links.refresh_all':'Actualizar todos los Scene Links',
                 'lightflow_links.relocate':'Buscar origen…','lightflow_links.reset':'Restablecer pose local',
                 'lightflow_links.export_bundle':'Exportar proyecto con escenas vinculadas…', 'lightflow_links.verify_bundle':'Verificar ZIP de escena…'
             });
@@ -2318,11 +2318,60 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
                 return [...new Map([...(scenePropertySchemas.get(Type)||[]),...current].map(prop=>[prop.name,prop])).values()];
             };
             const sceneChildTypes=['lightflow_pose_group','group','cube'];
+            // Blockbench's recursive OutlinerElement.duplicate() appends every copied
+            // child to Outliner.selected, including bones with relative transforms.
+            // Retain the complete undo payload, but restore the intended actor-only
+            // selection before Blockbench captures the selection for Redo.
+            const pendingDuplicateActors=new WeakMap();
+            function settleDuplicateActors({aspects,message}){
+                const save=Undo.current_save,actors=save&&pendingDuplicateActors.get(save);
+                if(!actors)return;
+                pendingDuplicateActors.delete(save);
+                if(!aspects?.selection||!['Duplicate elements','Duplicate selection'].includes(message))return;
+                const selection=Outliner.selected;
+                const copiedRoots=new Set([...actors].filter(actor=>selection.includes(actor)));
+                if(!copiedRoots.size)return;
+                const nested=node=>{
+                    for(let parent=node?.parent;parent&&parent!=='root';parent=parent.parent){
+                        if(copiedRoots.has(parent))return true;
+                    }
+                    return false;
+                };
+                const inherited=selection.filter(nested);
+                if(!inherited.length)return;
+                // Alt-drag can pass the live selection AS the undo element list.
+                if(aspects.elements===selection)aspects.elements=selection.slice();
+                const drop=new Set(inherited);
+                for(let i=selection.length-1;i>=0;i--)if(drop.has(selection[i])){
+                    selection[i].selected=false;
+                    selection.splice(i,1);
+                }
+                window.updateSelection?.();
+            }
+            owned.push(Blockbench.on('finish_edit',settleDuplicateActors));
             class SceneInstanceElement extends OutlinerElement {
                 constructor(data,uuid){super(data,uuid);this.children=[];this.isOpen=false;for(const prop of sceneProperties(SceneInstanceElement))prop.reset(this);if(data)this.extend(data);}
                 duplicate(){
                     const copy=super.duplicate();copy._lightflowProject=this._lightflowProject||Project;
+                    const save=Undo.current_save;
+                    if(save){
+                        let actors=pendingDuplicateActors.get(save);
+                        if(!actors)pendingDuplicateActors.set(save,actors=new Set());
+                        actors.add(copy);
+                    }
                     refreshInstance(copy);return copy;
+                }
+                get icon(){
+                    // Read the saved reactive source format, not the receiver or the display name.
+                    switch(this.source_model_format||this._lightflowManifest?.format){
+                        case 'skin':return 'icon-player';
+                        case 'bedrock_structure':return 'lightflow:grassblock';
+                        default:return 'kid_star';
+                    }
+                }
+                set icon(value){
+                    // Keep explicit per-instance icons from extensions ahead of the automatic fallback.
+                    Object.defineProperty(this,'icon',{value,writable:true,configurable:true,enumerable:true});
                 }
                 get origin(){return this.position;}
                 getWorldCenter(){return this.mesh?.getWorldPosition(new THREE.Vector3())||new THREE.Vector3().fromArray(this.position);}
@@ -2354,7 +2403,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
                 unselect(...args){super.unselect(...args);syncPanel();}
                 static behavior={parent:true,child_types:sceneChildTypes,select_children:'self_first',unique_name:true,movable:true,rotatable:true,scalable:true,use_absolute_position:true,marker_color:true,parent_types:['root','group','armature_bone']};
             }
-            Object.assign(SceneInstanceElement.prototype,{type:'lightflow_scene_instance',title:'Scene instance',icon:'kid_star',movable:true,rotatable:true,scalable:true,needsUniqueName:true});
+            Object.assign(SceneInstanceElement.prototype,{type:'lightflow_scene_instance',title:'Scene instance',movable:true,rotatable:true,scalable:true,needsUniqueName:true});
             SceneInstanceElement.prototype.buttons=[Outliner.buttons.locked,Outliner.buttons.visibility];
             owned.push(new Property(SceneInstanceElement,'string','scene_parameters',{default:''}));
             owned.push(new Property(SceneInstanceElement,'string','texture_override',{default:''}));
@@ -3023,7 +3072,42 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
                         }catch(_){texture.userData.lightflowOpaque=false;}
                         if(usedByTemplate){
                             resources.batchVersion++;
-                            for(const owner of [...resources.users])if(owner._lightflowProject===Project)mountResult(owner,result);
+                            // Decode and topology changes remain native. Share only a synchronous global preflight.
+                            const owners=[...resources.users],project=Project;
+                            let batch=project&&owners.length>=4&&!resources.retired&&resources.result===result&&
+                                resources.terrainVertexCount===0&&!resources.textureMeshes?.length&&!resources.flipbooks?.size&&
+                                !record.terrain_flipbook&&!record.terrain_atlas&&!record.terrain_mer&&
+                                (!record.render_mode||record.render_mode==='default')&&
+                                (texture.userData.lightflowOpaque===true||texture.userData.lightflowCutout===true)&&
+                                window.ShaderEngine&&window.MaterialManager?
+                                {project,epoch:actorHydrateEpoch,resources,version:resources.batchVersion,members:new Set(owners),
+                                 mode:project.view_mode,engine:window.ShaderEngine,manager:window.MaterialManager,
+                                 renderMode:window.ShaderEngine.globalRenderMode,recipe:window.ShaderEngine.materialRecipeRevision,pending:false}:null;
+                            if(batch){
+                                // The project may contain other skins/sources. No foreign source is remounted;
+                                // capture its exact owner, resource and decode generation to detect reentrant edits.
+                                const world=new Map(),versions=new Map();
+                                const roots=SceneInstanceElement.all;
+                                for(const root of roots){
+                                    const resource=activeMounts.get(root);
+                                    if(root._lightflowProject!==project||!resource||resource.retired||
+                                        !resource.users?.has(root)||resource.terrainVertexCount!==0||
+                                        resource.terrainLayers?.size||mountedTerrainLayers.get(root)?.size||
+                                        resource.textureMeshes?.length||resource.flipbooks?.size){batch=null;break;}
+                                    world.set(root,resource);versions.set(resource,resource.batchVersion);
+                                }
+                                if(batch&&(world.size!==roots.length||!owners.every(root=>world.get(root)===resources)))batch=null;
+                                if(batch){batch.world=world;batch.versions=versions;}
+                            }
+                            try{
+                                for(const owner of owners){
+                                    if(disposed||resources.retired||Project!==project)break;
+                                    if(!resources.users.has(owner)||owner._lightflowProject!==project||activeMounts.get(owner)!==resources)continue;
+                                    mountResult(owner,result,null,batch);
+                                }
+                            }finally{
+                                if(batch?.pending&&!disposed&&Project===project)refreshLinkedMaterials();
+                            }
                         }else{
                             // Shader Architect chooses its alpha mode when the
                             // mesh is integrated. Rebind only current users of
@@ -3340,7 +3424,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
                     }
                     resources.terrainBufferOwner=core.createTerrainBufferOwnerGeometry(geometries,THREE);
                     resources.owned.add(resources.terrainBufferOwner);
-                }
+                }else if(Array.isArray(terrain)&&terrain.length===0){resources.terrainVertexCount=0;}
                 if(existing){existing.retired=true;if(!existing.users.size)existing.owned.forEach(resource=>resource.dispose?.());}
                 renderResources.set(result.cacheKey,resources);
                 return resources;
@@ -3450,6 +3534,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
                         holder.visible=visible;changed=true;
                     }
                 }
+                if(changed)invalidateLinkedInstances();
                 return changed;
             };
             const syncSceneText=(root)=>{
@@ -3506,6 +3591,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
                 return entries;
             };
             const clearMounted=(element,preserveResources=false)=>{
+                if(activeMounts.has(element))window.ShaderEngine?.invalidateLinkedInstanceBatches?.(); // Before restoring/releasing source mesh materials and geometry.
                 const sceneTexts=mountedSceneTexts.get(element);
                 if(sceneTexts){
                     for(const record of sceneTexts.values()){
@@ -3687,13 +3773,16 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
                 return false;
             };
             const applyLinkedMaterials=(root,layerId)=>{
+                if(!layerId)window.ShaderEngine?.invalidateLinkedInstanceBatches?.(); // A previous proxy must not mask a newly decorated source material.
                 const engine=window.ShaderEngine,manager=window.MaterialManager;
                 const mode=Project?.view_mode;
                 const textured=mode==='textured';
                 const terrainBridge=engine&&manager&&(textured||mode==='lightflow');
-                const budget=terrainBudget(),nativePreview=terrainNativePreviewMaterial(mode);
-                const complete=budget.estimatedDecoratedBytes<=budget.maxGeometryBytes;
-                const partial=!complete&&terrainBridge?partialTerrainLayers(budget).get(root):null;
+                const actorOnly=activeMounts.get(root)?.terrainVertexCount===0 && !mountedTerrainLayers.get(root)?.size;
+                let budget=actorOnly?null:terrainBudget();
+                const nativePreview=terrainNativePreviewMaterial(mode);
+                let complete=!budget||budget.estimatedDecoratedBytes<=budget.maxGeometryBytes;
+                let partial=!complete&&terrainBridge?partialTerrainLayers(budget).get(root):null;
                 let restored=false;
                 const layerSettings=readTerrainLayerOverrides(root);
                 const holders=layerId?mountedTerrainLayers.get(root)?.get(layerId):mountedCubes.get(root);
@@ -3702,6 +3791,12 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
                     if(!mesh.isMesh||mesh.userData.saOpaqueCoveragePass||mesh.userData.saToonOutlinePass||mesh.userData.lightflowTerrainBufferOwner)return;
                     const terrain=terrainInstanceStates.get(mesh);
                     if(terrain){
+                        // Stale or externally replaced mount metadata must not bypass the true global limit.
+                        if(!budget){
+                            budget=terrainBudget();
+                            complete=budget.estimatedDecoratedBytes<=budget.maxGeometryBytes;
+                            partial=!complete&&terrainBridge?partialTerrainLayers(budget).get(root):null;
+                        }
                         const allowed=complete||partial?.has(mesh.userData.lightflowTerrainLayer);
                         root._lightflowTerrainStats={...budget,staticBatch:root._lightflowTerrainBatchStats||null,bridgeState:!terrainBridge?'native':complete?(textured?'classic':'lightflow'):partial?.size?(textured?'partial_classic':'partial_lightflow'):'native_geometry_budget',decoratedLayers:partial?[...partial]:null};
                         if(!terrainBridge||!allowed){restored=restoreTerrainInstance(mesh,engine,nativePreview)||restored;return;}
@@ -3855,6 +3950,40 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
                 return map;
             };
             let rigidBatchingEnabled=true;
+            // Live leaves only: no fake Outliner elements and no renderer, material or picking ownership here.
+            // Only a gated ShaderEngine asks for them; disabled mode allocates no per-leaf descriptors.
+            const linkedLeafDescriptors=new WeakMap(),linkedLeafSourceIds=new WeakMap();
+            const invalidateLinkedInstances=()=>window.ShaderEngine?.invalidateLinkedInstanceBatches?.();
+            const visitInstancingCandidates=visit=>{
+                if(typeof visit!=='function'||disposed||refreshingLinkedMaterials||!window.Project||!window.Canvas?.scene)return 0;
+                let count=0;
+                for(const owner of SceneInstanceElement.all){
+                    if(owner._lightflowProject!==window.Project||!owner.mesh||owner._lightflowStatus!=='ready')continue;
+                    const resources=activeMounts.get(owner);
+                    if(!resources||resources.retired||resources.terrainLayers?.size||resources.flipbooks?.size)continue;
+                    let ancestor=owner.mesh;while(ancestor&&ancestor!==window.Canvas.scene)ancestor=ancestor.parent;
+                    if(!ancestor)continue;
+                    for(const holder of mountedCubes.get(owner)||[]){
+                        const sourceId=linkedLeafSourceIds.get(holder);
+                        if(!sourceId||!holder.parent||holder.children.length!==1)continue;
+                        const mesh=holder.children[0],data=mesh.userData;
+                        // Never stand in for animated UVs, merged ranges, face-slot arrays, auxiliary passes or custom draw hooks.
+                        if(!mesh.isMesh||mesh.isSkinnedMesh||mesh.isInstancedMesh||mesh.morphTargetInfluences||!mesh.geometry?.isBufferGeometry||data?.lightflowSceneInstance!==owner.uuid||data.lightflowSourcePrimitive!=='cube'||
+                            data.lightflowTerrainSection||data.lightflowBillboard||data.lightflowTextureMeshRecord||data.bedrockStructurePrebatched||data.lightflowSourceRanges||
+                            mesh.material?.visible===false||Array.isArray(mesh.material)||mesh.children.length||(mesh.onBeforeRender!==THREE.Object3D.prototype.onBeforeRender&&(mesh.onBeforeRender!==data.saPerDrawUniformSyncHandler||data.saPreviousOnBeforeRender!==THREE.Object3D.prototype.onBeforeRender)&&window.ShaderEngine?.isLinkedRenderHookOwned?.(mesh)!==true)||mesh.onAfterRender!==THREE.Object3D.prototype.onAfterRender)continue;
+                        let inOwner=holder;while(inOwner&&inOwner!==owner.mesh)inOwner=inOwner.parent;
+                        if(!inOwner)continue;
+                        let descriptor=linkedLeafDescriptors.get(mesh);
+                        if(!descriptor){
+                            descriptor=Object.freeze({uuid:mesh.uuid,mesh,parent:'root',ownerUuid:owner.uuid,sourceId,owner});
+                            linkedLeafDescriptors.set(mesh,descriptor);
+                        }
+                        visit(descriptor);count++;
+                    }
+                }
+                return count;
+            };
+
             const mountedInstanceStates=new WeakMap();
             const sourceTextureId=(record,index)=>'source:'+(record.uuid||record.id||index);
             const textureOverrideAvailable=(resources,root,groupId)=>{
@@ -4154,8 +4283,53 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
                     }
                 }
             }
-            const mountResult=(element,result)=>{
+            // Scope exists only for one explicitly enumerated project hydrate. Normal imports, undo,
+            // texture callbacks and remounts never inherit it. Do not wait for unfinished file reads:
+            // every eligible mount is locally correct immediately and every ready wave ends at a barrier.
+            let actorHydrateEpoch=0;
+            const actorHydrateEligible=(batch,element,previous,resources)=>{
+                if(!batch||batch.epoch!==actorHydrateEpoch||disposed||refreshingLinkedMaterials||Project!==batch.project||
+                    element._lightflowProject!==Project||!batch.members.has(element)||resources?.terrainVertexCount!==0||
+                    (previous&&previous.terrainVertexCount!==0)||mountedTerrainLayers.get(element)?.size||
+                    batch.mode!==Project.view_mode||batch.engine!==window.ShaderEngine||batch.manager!==window.MaterialManager||
+                    batch.renderMode!==window.ShaderEngine?.globalRenderMode||batch.recipe!==window.ShaderEngine?.materialRecipeRevision)return false;
+                // A root added from outside the cohort or a mixed/unknown active project must keep
+                // its global terrain budget and the native ordering of refreshes, unchanged.
+                return SceneInstanceElement.all.every(other=>{
+                    if(other._lightflowProject!==Project||!batch.members.has(other))return false;
+                    const r=activeMounts.get(other);
+                    return !r||(r.terrainVertexCount===0&&!mountedTerrainLayers.get(other)?.size);
+                });
+            };
+            const scheduleActorHydrateBarrier=batch=>{
+                linkedMaterialSignature='';
+                if(batch.queued)return;
+                batch.queued=true;
+                queueMicrotask(()=>{
+                    batch.queued=false;
+                    if(!disposed&&Project===batch.project)refreshLinkedMaterials();
+                });
+            };
+            const textureWaveEligible=(batch,element,previous,resources)=>{
+                if(!batch||disposed||refreshingLinkedMaterials||batch.epoch!==actorHydrateEpoch||
+                    !Project||Project!==batch.project||batch.resources!==resources||previous!==resources||
+                    resources.retired||resources.batchVersion!==batch.version||!batch.members.has(element)||
+                    Project.view_mode!==batch.mode||window.ShaderEngine!==batch.engine||window.MaterialManager!==batch.manager||
+                    batch.engine.globalRenderMode!==batch.renderMode||batch.engine.materialRecipeRevision!==batch.recipe||
+                    resources.terrainVertexCount!==0||resources.textureMeshes?.length||resources.flipbooks?.size)return false;
+                const roots=SceneInstanceElement.all;
+                if(roots.length!==batch.world.size||resources.users.size!==batch.members.size)return false;
+                return roots.every(owner=>{
+                    const r=batch.world.get(owner);
+                    return r&&owner._lightflowProject===Project&&activeMounts.get(owner)===r&&!r.retired&&
+                        r.users.has(owner)&&r.terrainVertexCount===0&&!r.terrainLayers?.size&&!mountedTerrainLayers.get(owner)?.size&&
+                        !r.textureMeshes?.length&&!r.flipbooks?.size&&batch.versions.get(r)===r.batchVersion&&
+                        (r===resources)===batch.members.has(owner);
+                });
+            };
+            const mountResult=(element,result,actorHydrate=null,textureWave=null)=>{
                 if(!element?.mesh||result.status!=='ready')return;
+                const previousActorMount=(actorHydrate||textureWave)?activeMounts.get(element):null;
                 element._lightflowEulerOrder=window.Formats?.[result.manifest.format]?.euler_order||'ZYX';
                 clearMounted(element,true);
                 const design=evaluateDesign(element,result,true);
@@ -4242,6 +4416,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
                     const texture=textures.get(id)||textureForGroup(sourceGroup?.id);
                     const replace=material=>replaceTexture(material,texture);
                     const mesh=template.clone(true);
+                    if(template.children[0]?.userData?.lightflowSourcePrimitive==='cube')linkedLeafSourceIds.set(mesh,id);
                     const direct=design?.targets.get(id),inherited=design?.targets.get(sourceGroup?.id);
                     if(design)mesh.userData.lfDesignId=id;
 
@@ -4360,7 +4535,13 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
                 rememberMountedInstance(element,textures);
                 // A second linked world shares source streams but needs its own
                 // derived streams. Preflight the whole scene before decorating it.
-                refreshLinkedMaterials();
+                if(textureWaveEligible(textureWave,element,previousActorMount,resources)){
+                    textureWave.pending=true;linkedMaterialSignature='';
+                    applyLinkedMaterials(element);
+                }else if(actorHydrateEligible(actorHydrate,element,previousActorMount,resources)){
+                    scheduleActorHydrateBarrier(actorHydrate);
+                    applyLinkedMaterials(element);
+                }else refreshLinkedMaterials();
                 window.ShaderEngine?.refreshExternalMeshTransforms?.(element.mesh);
                 element._lightflowManifest=result.manifest;
                 element.source_model_format=result.manifest.format;
@@ -4374,6 +4555,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
                 for(const pose of poses.values())pose.preview_controller?.updateTransform?.(pose);
                 scheduleAnimation();
                 element._lightflowStatus='ready';
+                invalidateLinkedInstances(); // A newly mounted actor can now join an existing source partition.
                 element.source_revision=result.revision;
                 element._lightflowMaterialLimit=false;
                 window.ShaderEngine?.requestPreviewRender?.({cause:'scene_link_mount'});
@@ -4453,7 +4635,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
                 sourceRecoveryDialog?.delete();sourceRecoveryDialog=null;
             }});
             const revisedMounts=new WeakMap();
-            const refreshInstance=async(element,force=false)=>{
+            const refreshInstance=async(element,force=false,actorHydrate=null)=>{
                 if(disposed||!element||element.type!=='lightflow_scene_instance')return;
                 const project=element._lightflowProject||window.Project;
                 const reference=element.source_link;
@@ -4483,7 +4665,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
                         syncPanel();
                         return;
                     }
-                    mountResult(element,result);
+                    mountResult(element,result,actorHydrate);
                 }
                 else {
                     confirmedSources.delete(element);
@@ -5342,6 +5524,108 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
             owned.push({delete:closePoseMenus},Blockbench.on('select_project',closePoseMenus));
             owned.push(skinPoseAction);
             const openAction=new Action('lightflow_scene_link_open',{name:'lightflow_links.open',icon:'open_in_new',category:'edit',condition:()=>!!rootOf(selected()),click:()=>openSource(selected())});
+            const applySourceRevision=(node,result)=>{
+                const old=activeMounts.get(node)?.result;
+                const revisions=revisedMounts.get(node)||new Map();
+                if(old)revisions.set(old.revision,old);
+                revisions.set(result.revision,result);
+                if(revisions.size>8)revisions.delete(revisions.keys().next().value);
+                revisedMounts.set(node,revisions);
+                node.extend({source_revision_pin:'',source_revision_snapshot:''});
+                mountResult(node,result);
+            };
+            // This action always targets the active project, never the selection.
+            let allRevisionJob=null;
+            const stopAllRevisionJob=()=>{
+                const job=allRevisionJob;allRevisionJob=null;
+                job?.cancelReview?.();
+            };
+            owned.push(Blockbench.on('select_project',stopAllRevisionJob),{delete:stopAllRevisionJob});
+            const reviewAllSourceUpdates=async()=>{
+                const project=window.Project;
+                if(disposed||allRevisionJob||!project||Undo.current_save)return;
+                const job={};allRevisionJob=job;
+                const current=()=>!disposed&&allRevisionJob===job&&window.Project===project;
+                const es=String(window.Language?.code||'').startsWith('es'),say=(en,sp)=>es?sp:en;
+                const title=tl('lightflow_links.refresh_all');
+                const notice=(en,sp)=>Blockbench.showQuickMessage(say(en,sp));
+                const groups=new Map(),changes=[],failures=[];
+                const choices={pinned:0,locked:0,busy:0,unchanged:0,removed:0};
+                const live=e=>e.node.source_link===e.reference&&!e.node.locked&&!e.node.source_revision_pin&&e.node.mesh?.parent
+                    &&(e.node._lightflowRequest||0)===e.request&&e.node._lightflowStatus!=='updating'
+                    &&e.node.source_revision===e.revision&&activeMounts.get(e.node)?.result===e.old;
+                const clean=value=>String(value||'').replace(/[\n\r\[\]()<>*_~#|\x60]/g,' ').trim().slice(0,92);
+                try{
+                    for(const node of project.elements){
+                        if(node.type!=='lightflow_scene_instance'||!node.source_link)continue;
+                        if(node.locked){choices.locked++;continue;}if(node.source_revision_pin){choices.pinned++;continue;}
+                        if(!node.mesh?.parent||node._lightflowStatus==='updating'){choices.busy++;continue;}
+                        const reference=node.source_link,entry={node,reference,request:node._lightflowRequest||0,revision:node.source_revision,old:activeMounts.get(node)?.result};
+                        let key;
+                        try{
+                            const ref=JSON.parse(reference),base=receiverBase(project),primary=core.sourceCacheKey(ref,base,paths);
+                            if(!primary)throw new Error();
+                            // Two stale relative references can point to different valid fallback files.
+                            key=JSON.stringify([primary,ref.absoluteFallback?core.canonicalPathKey(ref.absoluteFallback,paths):primary]);
+                        }catch(_){failures.push(clean(node.name)+': '+say('invalid reference','referencia inválida'));continue;}
+                        if(!groups.has(key))groups.set(key,[]);groups.get(key).push(entry);
+                    }
+                    for(const entries of groups.values()){
+                        if(!current())return;
+                        const sample=entries.find(live);if(!sample){choices.busy+=entries.length;continue;}
+                        let result;try{result=await readSource(sample.node,true);}catch(_){result={status:'read_error'};}
+                        if(!current())return;
+                        if(result?.status!=='ready'){
+                            const reason=result?.status==='missing'?say('file missing','archivo ausente'):result?.status==='incompatible'?say('incompatible source','origen incompatible'):say('read failed','error de lectura');
+                            failures.push(entries.map(e=>clean(e.node.name)).join(', ')+': '+reason);continue;
+                        }
+                        const diffs=new Map();
+                        for(const e of entries){
+                            if(!live(e)){choices.busy++;continue;}
+                            if(e.old&&e.old.revision===result.revision){choices.unchanged++;continue;}
+                            changes.push({e,result});
+                            if(!e.old)continue;
+                            if(!diffs.has(e.old.revision))diffs.set(e.old.revision,core.compareSourceRevisions(e.old,result));
+                            const d=diffs.get(e.old.revision);
+                            if(d.missingGroups.length||d.missingSlots.length||d.designer?.controls.removed.length||d.designer?.bindings.removed.length)choices.removed++;
+                        }
+                    }
+                    if(!current())return;
+                    const report=[
+                        changes.length?say('Links to update: ','Enlaces por actualizar: ')+changes.length:say('No links need updating.','No hay enlaces por actualizar.'),
+                        choices.unchanged?say('Already current: ','Ya actualizados: ')+choices.unchanged:'',
+                        choices.pinned?say('Kept pinned: ','Se mantienen fijados: ')+choices.pinned:'',
+                        choices.locked?say('Kept locked: ','Se mantienen bloqueados: ')+choices.locked:'',
+                        choices.busy?say('Busy or unavailable: ','Ocupados o no disponibles: ')+choices.busy:'',
+                        choices.removed?say('Source revisions remove bones, slots, controls or bindings on ','Las revisiones eliminan huesos, ranuras, controles o vínculos en ')+choices.removed+say(' link(s).',' enlace(s).'):'',
+                        failures.length?say('Not updated: ','Sin actualizar: ')+failures.join('; '):''
+                    ].filter(Boolean).join('\n\n');
+                    if(!changes.length){
+                        if(failures.length||choices.pinned||choices.locked||choices.busy)Blockbench.showMessageBox({title,message:report});
+                        else Blockbench.showQuickMessage(report);
+                        return;
+                    }
+                    const accepted=await new Promise(resolve=>{
+                        job.cancelReview=()=>resolve(false);
+                        Blockbench.showMessageBox({title,icon:'sync',message:report,buttons:[title,'dialog.cancel'],confirm:0,cancel:1},choice=>resolve(choice===0||choice===title));
+                    });
+                    if(!accepted||!current())return;
+                    const members=new Set(project.elements);
+                    if(Undo.current_save||changes.some(({e})=>!members.has(e.node)||!live(e))){
+                        notice('The scene changed during review. Run Update All again.','La escena cambió durante la revisión. Vuelve a actualizar.');return;
+                    }
+                    Undo.initEdit({elements:changes.map(({e})=>e.node),outliner:true});
+                    try{
+                        for(const {e,result} of changes){
+                            applySourceRevision(e.node,result);
+                            confirmedSources.set(e.node,{reference:e.reference,path:result.path});
+                            sourceRecoverySeen.delete(e.node);
+                        }
+                        Undo.finishEdit(title);
+                    }catch(error){if(Undo.current_save)Undo.cancelEdit();throw error;}
+                    notice('Updated '+changes.length+' Scene Links.','Se actualizaron '+changes.length+' Scene Links.');
+                }finally{if(allRevisionJob===job)allRevisionJob=null;}
+            };
             const reviewSourceUpdate=async()=>{
                 const root=rootOf(selected()),project=window.Project,reference=root?.source_link;
                 if(!reference||root.locked)return;
@@ -5403,15 +5687,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
                         const live=targets.filter(node=>!node.locked&&node.mesh?.parent&&node.source_link===expected.get(node));
                         if(!live.length)return;
                         Undo.initEdit({elements:live,outliner:true});
-                        for(const node of live){
-                            const old=activeMounts.get(node)?.result;
-                            const revisions=revisedMounts.get(node)||new Map();
-                            if(old)revisions.set(old.revision,old);
-                            revisions.set(result.revision,result);
-                            if(revisions.size>8)revisions.delete(revisions.keys().next().value);
-                            revisedMounts.set(node,revisions);
-                            node.extend({source_revision_pin:'',source_revision_snapshot:''});mountResult(node,result);
-                        }
+                        for(const node of live)applySourceRevision(node,result);
                         Undo.finishEdit(applyLabel);
                     }else if(root.source_revision&&(choice===1||choice===pinLabel)){
                         if(!current){edit(root,{source_revision_pin:root.source_revision},pinLabel);return;}
@@ -5430,6 +5706,9 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
             };
             const refreshAction=new Action('lightflow_scene_link_refresh',{name:'lightflow_links.refresh',icon:'sync',category:'edit',condition:()=>!!rootOf(selected()),
                 click:()=>reviewSourceUpdate().catch(error=>{if(!disposed)Blockbench.showQuickMessage(error.message);})});
+            const refreshAllAction=new Action('lightflow_scene_link_refresh_all',{name:'lightflow_links.refresh_all',icon:'sync',category:'edit',
+                condition:()=>!allRevisionJob&&!!window.Project?.elements?.some(node=>node.type==='lightflow_scene_instance'&&node.source_link),
+                click:()=>reviewAllSourceUpdates().catch(error=>{if(!disposed)Blockbench.showQuickMessage(String(error.message||error));})});
             const relocateAction=new Action('lightflow_scene_link_relocate',{name:'lightflow_links.relocate',icon:'folder_open',category:'edit',condition:()=>!!rootOf(selected()),click:()=>chooseSource(rootOf(selected()))});
             const resetAction=new Action('lightflow_scene_link_reset_pose',{name:'lightflow_links.reset',icon:'restart_alt',category:'edit',condition:()=>selected()?.type==='lightflow_pose_group',click:()=>edit(selected(),{position:[0,0,0],rotation:[0,0,0],scale:[1,1,1]},t("reset_local_pose"))});
             const inspectAction=new Action('lightflow_scene_link_inspect',{name:t("instance_settings"),icon:'kid_star',category:'edit',condition:()=>!!rootOf(selected()),click:()=>{
@@ -5721,6 +6000,13 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
             MenuBar.addAction(costAction,'view');
             owned.push(addAction,openAction,refreshAction,relocateAction,resetAction,inspectAction);
             MenuBar.addAction(addAction,'tools');
+            owned.push(refreshAllAction);
+            MenuBar.addAction(refreshAllAction,'tools');
+            const globalLinksOutlinerMenu=Panels.outliner?.menu;
+            if(globalLinksOutlinerMenu?.addAction){
+                globalLinksOutlinerMenu.addAction(refreshAllAction);
+                owned.push({delete(){globalLinksOutlinerMenu.removeAction(refreshAllAction);}});
+            }
             let exportingBundle=false,bundleConfirmation=null;
             owned.push({delete(){bundleConfirmation?.(false);}});
             const exportBundleAction=new Action('lightflow_scene_link_export_bundle',{
@@ -5806,7 +6092,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
                 form.buildForm();
             };
             setTimeout(refreshSceneCreate,0);
-            SceneInstanceElement.prototype.menu=new Menu(['lightflow_scene_link_inspect','lightflow_scene_link_skin_pose','lightflow_scene_link_pose_keys','lightflow_scene_link_pose_track','lightflow_scene_link_material','lightflow_scene_link_refresh','lightflow_scene_link_open','lightflow_scene_link_relocate','set_element_marker_color','_',...Outliner.control_menu_group,'_','rename','delete']);
+            SceneInstanceElement.prototype.menu=new Menu(['lightflow_scene_link_inspect','lightflow_scene_link_skin_pose','lightflow_scene_link_pose_keys','lightflow_scene_link_pose_track','lightflow_scene_link_material','lightflow_scene_link_refresh','lightflow_scene_link_refresh_all','lightflow_scene_link_open','lightflow_scene_link_relocate','set_element_marker_color','_',...Outliner.control_menu_group,'_','rename','delete']);
             ScenePoseElement.prototype.menu=new Menu(['lightflow_scene_link_inspect','lightflow_scene_link_skin_pose','lightflow_scene_link_pose_keys','lightflow_scene_link_pose_track','lightflow_scene_link_material','lightflow_scene_link_reset_pose','lightflow_scene_link_open','_',...Outliner.control_menu_group,'_','rename','delete']);
 
             // Designer and receiver share the same form renderer and expression evaluator.
@@ -8124,15 +8410,19 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
                 default_position:{slot:'right_bar',height:350,folded:false,attached_to:'transform',attached_index:1},
                 component:{
                     components:{'lf-scene-vector':sceneVectorComponent},
-                    data(){return {currentId:'',rootId:'',name:'',rootName:'',pose:false,renderMode:false,sharedVectors:false,status:'',statusKey:'ready',path:'',file:'',poseMode:'additive',modified:0,stats:null,materialLimit:false,hasTextureChoice:false,textureLabel:'',choiceMenu:'',hasSecondarySkinLayer:false,secondarySkinLayer:false,hasFlipbooks:false,animateFlipbooks:true,terrainLayers:[],terrainLayerId:'',sceneTexts:[],sceneTextId:'',sceneTextLocked:false,sceneTextAvailable:false,animations:[],animationId:'',playing:false,playbackTime:0,animationLength:0,loop:false,values:{position:[0,0,0],rotation:[0,0,0],scale:[1,1,1]},fields:inspectorFields};},
+                    data(){return {currentId:'',rootId:'',name:'',rootName:'',pose:false,renderMode:false,sharedVectors:false,status:'',statusKey:'ready',path:'',file:'',poseMode:'additive',modified:0,stats:null,materialLimit:false,hasTextureChoice:false,textureLabel:'',choiceMenu:'',hasSecondarySkinLayer:false,secondarySkinLayer:false,hasFlipbooks:false,animateFlipbooks:true,sceneTexts:[],sceneTextId:'',sceneTextLocked:false,sceneTextAvailable:false,animations:[],animationId:'',playing:false,playbackTime:0,animationLength:0,loop:false,values:{position:[0,0,0],rotation:[0,0,0],scale:[1,1,1]},fields:inspectorFields};},
                     computed:{
-                        terrainLayer(){return this.terrainLayers.find(layer=>layer.id===this.terrainLayerId)||null;},
                         sceneText(){return this.sceneTexts.find(text=>text.id===this.sceneTextId)||null;}
                     },
                     methods:{
                         syncSelection(){
                             const element=selected(),root=rootOf(element);
-                            this.$nextTick?.(()=>renderReceiver(this.$refs.parameters,root));
+                            // Keep the same receiver DOM (and folder/focus state) when
+                            // moving between this actor and one of its pose bones.
+                            this.$nextTick?.(()=>{
+                                if(!disposed&&this.rootId===(root?.uuid||'')&&rootOf(selected())===root)
+                                    renderReceiver(this.$refs.parameters,root);
+                            });
                             if(this.currentId!==element?.uuid||this._choiceMenuProject!==Project)this.closeChoiceMenu();
                             this.sharedVectors=typeof InputForm!=='undefined'&&typeof FormElement!=='undefined'&&!!FormElement.types?.custom_vector&&!!window.LightManagerUI?.formDesign?.vector;
                             this.currentId=element?.uuid||'';this.rootId=root?.uuid||'';this.pose=element?.type==='lightflow_pose_group';this.renderMode=!!Modes.render;
@@ -8154,12 +8444,6 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
                             this.sceneTextAvailable=!!window.LightflowSceneText;
                             this.hasFlipbooks=(root?.include_geometry!==false||root?.include_billboards!==false)&&!!resources?.stillFrames.size;
                             this.animateFlipbooks=root?.animate_flipbooks!==false;
-                            const terrainLayers=!this.pose&&root?.include_geometry!==false&&resources?.terrainLayers;
-                            const settings=terrainLayers?readTerrainLayerOverrides(root):null;
-                            this.terrainLayers=terrainLayers?[...terrainLayers].map(([id,layer])=>({
-                                id,name:terrainLinkLayerName(layer),hidden:settings.get(id)?.hidden===true
-                            })):[];
-                            this.terrainLayerId=terrainLayers&&selectedTerrainLayers.get(root)||'';
                             this.hasSecondarySkinLayer=!!resources?.hasSecondarySkinLayer&&root.include_geometry!==false;
                             this.secondarySkinLayer=root?.secondary_skin_layer===true;
                             this.hasTextureChoice=!!resources&&textureOverrideAvailable(resources,root,this.pose?element.source_group_id:null);
@@ -8248,27 +8532,6 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
                             const target=this.sceneTextTarget();
                             if(target)changeSceneTextOverride(target.root,target.id,target.record,()=>null,'reset_scene_text');
                         },
-                        openTerrainLayerMenu(event){
-                            this.openChoiceMenu('terrain_layer',event.currentTarget,[
-                                {name:t("all_terrain_layers"),icon:'layers',marked:!this.terrainLayerId,click:()=>this.chooseTerrainLayer('')},
-                                ...this.terrainLayers.map(layer=>({
-                                    name:layer.name,icon:layer.hidden?'visibility_off':'layers',
-                                    marked:this.terrainLayerId===layer.id,click:()=>this.chooseTerrainLayer(layer.id)
-                                }))
-                            ]);
-                        },
-                        chooseTerrainLayer(id){
-                            const root=selected();
-                            if(root?.uuid!==this.rootId)return;
-                            if(id&&activeMounts.get(root)?.terrainLayers?.has(id))selectedTerrainLayers.set(root,id);
-                            else selectedTerrainLayers.delete(root);
-                            syncPanel();
-                            window.ShaderEngine?.requestPreviewRender?.({cause:'scene_link_layer_selection'});
-                        },
-                        toggleTerrainLayer(){
-                            const root=selected(),layer=this.terrainLayer;
-                            if(root?.uuid===this.rootId&&layer)editTerrainLayer(root,layer.id,{hidden:!layer.hidden});
-                        },
                         toggleSecondarySkinLayer(event){
                             const element=selected();
                             if(element?.uuid!==this.rootId||!this.hasSecondarySkinLayer)return;
@@ -8349,7 +8612,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
                                 <span v-if="!pose" class="lf-links-status" :class="'lf-links-status-'+statusKey"><span class="lf-links-status-dot"></span>{{ status }}</span>
                                 <button v-else type="button" class="lf-links-icon-action" @click="resetPose" :title="'${t("reset_group_pose")}'" :aria-label="'${t("reset_group_pose")}'"><i class="material-icons">restart_alt</i></button>
                             </div>
-                            <div v-if="!pose" ref="parameters" class="lfd-ui"></div>
+                            <div key="scene-link-owner-controls" ref="parameters" class="lfd-ui"></div>
                             <div v-if="!pose" class="lf-links-source-card">
                                 <div class="lf-links-source-title"><i class="material-icons">description</i><span :title="path+(stats ? ' · '+stats.groups.length+' ${t("groups")}, '+stats.elements.length+' ${t("elements")}, '+stats.textures.length+' ${t("textures")}' : '')">{{ file }}</span><span v-if="materialLimit" class="lf-links-material-badge" :title="'${t("source_material_overrides_are_not_linked_yet")}'">${t("textures_only")}</span></div>
                                 <div class="lf-links-source-actions" role="group" aria-label="${t("source_actions")}">
@@ -8367,16 +8630,6 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
                             <label v-if="!pose && hasFlipbooks" class="lf-links-skin-layer" title="${t("animate_linked_textures_desc")}">
                                 <input type="checkbox" :checked="animateFlipbooks" @change="toggleFlipbooks" @keydown.space.stop.prevent="!$event.repeat && $event.target.click()"> ${t("animate_linked_textures")}
                             </label>
-                            <div v-if="terrainLayers.length > 1" class="lf-links-terrain-layers lf-subsection-guide lf-component-subsection" role="group" aria-label="${t("terrain_layers")}">
-                                <label class="lf-links-section-label" for="lf-links-terrain-layer">${t("terrain_layers")}</label>
-                                <div class="lf-links-terrain-layer-row">
-                                    <button id="lf-links-terrain-layer" class="lf-links-menu-choice" type="button" aria-haspopup="menu"
-                                        :aria-expanded="String(choiceMenu==='terrain_layer')" :aria-label="'${t("terrain_layers")}'+': '+((terrainLayer && terrainLayer.name) || '${t("all_terrain_layers")}')" @click="openTerrainLayerMenu">
-                                        <span>{{ (terrainLayer && terrainLayer.name) || '${t("all_terrain_layers")}' }}</span><i class="fas fa-caret-down lf-menu-caret" aria-hidden="true"></i>
-                                    </button>
-                                    <button v-if="terrainLayer" type="button" class="lf-links-icon-action" :title="terrainLayer.hidden ? '${t("show_terrain_layer")}' : '${t("hide_terrain_layer")}'" :aria-label="(terrainLayer.hidden ? '${t("show_terrain_layer")}' : '${t("hide_terrain_layer")}')+' · '+terrainLayer.name" @click="toggleTerrainLayer"><i class="material-icons" aria-hidden="true">{{ terrainLayer.hidden ? 'visibility_off' : 'visibility' }}</i></button>
-                                </div>
-                            </div>
                             <div v-if="sceneTexts.length" class="lf-links-terrain-layers lf-subsection-guide lf-component-subsection">
                                 <label class="lf-links-section-label" :for="sceneTexts.length > 1 ? 'lf-links-scene-text' : null">${t("scene_text")}</label>
                                 <div class="lf-links-terrain-layer-row">
@@ -8531,7 +8784,12 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
                 #panel_outliner .outliner_object.lightflow_scene_link > .dynamic-icon,
                 #panel_outliner .outliner_object.lightflow_scene_link > .icon,
                 #panel_outliner .outliner_object.lightflow_scene_link > .cube_name{color:var(--lightflow-link-ink)!important;}
-                #panel_outliner .outliner_object.lightflow_scene_link.selected > .cube_name{font-weight:600;}
+                #panel_outliner .outliner_object.lightflow_scene_link.selected > .cube_name{font-weight:600;color:var(--color-text)!important;}
+                #panel_outliner .outliner_object.lightflow_scene_link > input.cube_name.renaming{color:var(--color-text)!important;caret-color:currentColor;}
+                #panel_outliner .outliner_object.lightflow_scene_link > input.cube_name.renaming::selection{background-color:var(--color-accent);color:var(--color-accent_text);}
+                @supports (color:contrast-color(red)){
+                    #panel_outliner .outliner_object.lightflow_scene_link > input.cube_name.renaming::selection{color:contrast-color(var(--color-accent));}
+                }
                 #panel_outliner .lf-links-outliner-layer > .outliner_object{display:grid;grid-template-columns:minmax(0,1fr) 22px;align-items:center;box-sizing:border-box;width:100%;padding:0 3px 0 calc((var(--indentation, 0) + 1) * 16px + 16px);}
                 #panel_outliner .lf-links-outliner-layer button{display:flex;align-items:center;box-sizing:border-box;width:100%;min-width:0;height:24px;min-height:0;margin:0;padding:0;color:inherit;font:inherit;background:transparent;border:0;border-radius:4px;box-shadow:none!important;}
                 #panel_outliner .lf-links-outliner-layer button:focus-visible{outline:1px solid var(--color-accent);outline-offset:-1px;}
@@ -8760,13 +9018,20 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
                     if(mesh?.userData?.lightflowSceneLinkPlaceholder){mesh.parent?.remove(mesh);mesh.geometry?.dispose?.();delete Project.nodes_3d[element.uuid];}
                     if(!element.mesh)element.preview_controller?.setup?.(element);
                 }
-                for(const element of SceneInstanceElement.all){
+                const owners=Array.from(SceneInstanceElement.all);
+                const elements=new Set(Project.elements||[]);
+                const members=new Set(owners);
+                const epoch=++actorHydrateEpoch;
+                const batch=owners.length>=4&&members.size===owners.length&&owners.every(owner=>elements.has(owner))?
+                    {project:Project,epoch,members,queued:false,mode:Project.view_mode,engine:window.ShaderEngine,manager:window.MaterialManager,
+                     renderMode:window.ShaderEngine?.globalRenderMode,recipe:window.ShaderEngine?.materialRecipeRevision}:null;
+                for(const element of owners){
                     element._lightflowProject=Project;
-                    refreshInstance(element);
+                    refreshInstance(element,false,batch);
                 }
                 syncPanel();
             };
-            owned.push(Blockbench.on('select_project',hydrate),Blockbench.on('load_project',hydrate),Blockbench.on('select_mode',()=>setTimeout(()=>{arrangeInspector();syncPanel();mountAnimationLibrary();ensureTimeline();syncTimeline();},0)),Blockbench.on('reset_layout',()=>setTimeout(()=>{arrangeInspector();syncPanel();mountAnimationLibrary();ensureTimeline();syncTimeline();},0)),Blockbench.on('update_selection',syncPanel));
+            owned.push(Blockbench.on('select_project',()=>{invalidateLinkedInstances();hydrate();}),Blockbench.on('load_project',hydrate),Blockbench.on('select_mode',()=>setTimeout(()=>{arrangeInspector();syncPanel();mountAnimationLibrary();ensureTimeline();syncTimeline();},0)),Blockbench.on('reset_layout',()=>setTimeout(()=>{arrangeInspector();syncPanel();mountAnimationLibrary();ensureTimeline();syncTimeline();},0)),Blockbench.on('update_selection',syncPanel));
             owned.push(Blockbench.on('lightflow_scene_text_bridge_changed',()=>{
                 for(const project of ModelProject.all){
                     for(const element of project.elements||[])if(mountedSceneTexts.has(element))syncSceneText(element);
@@ -8955,7 +9220,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
                 updateOutline();
                 window.ShaderEngine?.requestPreviewRender?.({cause:'scene_link_batching'});
             };
-            window.LightflowSceneLinks={propertyKeyItems:()=>scenePropertyKeyItems(rootOf(selected())),resolveSourceMaterialSlots,importPath,createSkinLink,prepareSourceModel,applySkinPose,buildSkinPoseSnapshot,insertSkinPoseKeys,poseKeyContext,showSourcePicker,refresh:refreshInstance,refreshMaterials:refreshLinkedMaterials,ensureMaterialsCurrent:ensureLinkedMaterialsCurrent,openSource,setAnimation,setAnimationTime,togglePlayback,setAnimations,toggleAnimation,showAnimationMenu,showClipMenu,setClipOffset,setRigidBatching,core,
+            window.LightflowSceneLinks={visitInstancingCandidates,propertyKeyItems:()=>scenePropertyKeyItems(rootOf(selected())),resolveSourceMaterialSlots,importPath,createSkinLink,prepareSourceModel,applySkinPose,buildSkinPoseSnapshot,insertSkinPoseKeys,poseKeyContext,showSourcePicker,refresh:refreshInstance,refreshMaterials:refreshLinkedMaterials,ensureMaterialsCurrent:ensureLinkedMaterialsCurrent,openSource,setAnimation,setAnimationTime,togglePlayback,setAnimations,toggleAnimation,showAnimationMenu,showClipMenu,setClipOffset,setRigidBatching,core,
                 designer:Object.freeze({
                     read(){return readDesign();},
                     describe(){return {types:Object.keys(typesD),channels:[...Object.keys(channelsD).filter(id=>id!=='uniform'),'uniform.<name>']};},

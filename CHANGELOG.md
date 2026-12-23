@@ -1,5 +1,23 @@
 # <img src="assets/readme/0.2.0/brand/icons/main.png" width="26" alt=""> Lightflow changelog
 
+## 0.2.1 · Reframed Hotfix
+
+**Plugin versions:** Blockbench shows **3.4.1** for the Hub and its ten modules. [Update through Hub](docs/INSTALLATION.md#install-or-update-through-hub).
+
+### Scene Links and viewport
+
+- Linked scenes open with less repeated setup. In my 512-link test, loading went from **22.21 s to 3.60 s**. That’s load time for this scene, not viewport FPS.
+- **Tools → Update All Scene Links** (also in the Outliner context menu) reviews changed sources together. Pinned or locked links stay put. One Undo reverses the batch.
+- Select a linked group without losing its Designer controls. Duplicating an actor selects just the new root. Skin and Terrain links have distinct icons, renaming stays legible, and linked terrain layers are managed from the Outliner.
+- Scrolling over FOV, brightness or focus adjusts that control instead of scrolling the toolbar away. Gizmos no longer upload the same colors repeatedly, and invalid GPU timing samples are discarded.
+
+### Terrain Render (Beta)
+
+- Lanterns and candle cakes have the right shapes and cutouts again ([#22](https://github.com/MidFord/lightflow-blockbench/issues/22)); soul lanterns use the same fix. End rods use the right UVs in all six directions, glass panes have the right edges and connections, and iron bars have gaps again.
+- Java imports keep shelf direction, powered fronts, chains and the books in each slot of a chiseled bookshelf. Furnaces, smokers and blast furnaces show the right front, lit or unlit. Vanilla structure files from Java 26.3 now open, too.
+- With the right pack textures, 32 common potted variants and 42 flat item sprites work without a Java JAR. Java item frames keep their facing and rotation. Map frames keep their wider backing, but map imagery and 3D items aren’t drawn yet.
+- Static banners combine supported patterns in order, including Flow and Guster. Unknown patterns stay in the saved data without being drawn. Legacy Java dye indices map to the correct colors.
+
 ## 0.2.0 · Reframed
 
 **Plugin versions:** Reframed is the **0.2.0** suite release. In Blockbench, the Hub and all ten plugins use **3.4.0** so you can tell at a glance whether they belong to the same set.

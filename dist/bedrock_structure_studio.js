@@ -5686,9 +5686,16 @@ function translateStates(name, bedrock = {}, originalName = name) {
         const level = Number(value('composter_fill_level') ?? 0);
         values.level = String(Math.max(0, Math.min(8, Math.floor(level))));
     }
-    if (originalName === 'chiseled_bookshelf' && value('books_stored') !== undefined) {
+    if (originalName.endsWith('_shelf')) {
+        const chain = Number(value('powered_shelf_type'));
+        values.side_chain = ['unconnected','right','center','left'][chain] || values.side_chain || 'unconnected';
+    }
+    if (originalName === 'chiseled_bookshelf') {
         const mask = Math.max(0, Math.min(63, Number(value('books_stored')) | 0));
-        for (let slot = 0; slot < 6; slot++) values[`slot_${slot}_occupied`] = String(Boolean(mask & (1 << slot)));
+        for (let slot = 0; slot < 6; slot++) {
+            const key = `slot_${slot}_occupied`;
+            values[key] = value('books_stored') === undefined ? String(flag(key)) : String(Boolean(mask & (1 << slot)));
+        }
     }
     const attachment = value('attachment');
     const attachmentName = attachment == null ? 'floor' : String(attachment).replace(/^minecraft:/, '');
@@ -5888,6 +5895,9 @@ class PrimitiveLibrary {
             if (!this.jar?.isBrowserJar) this.cache.set(signature, null);
             return null;
         }
+        const bookshelf = originalName === 'chiseled_bookshelf';
+        const shelf = bookshelf || originalName.endsWith('_shelf');
+        let bookshelfBody = false;
         const quads = [];
         for (const target of targets) {
             const id = /(p\d+)__/.exec(target.model)?.[1];
@@ -5904,9 +5914,12 @@ class PrimitiveLibrary {
             // Full-extent blocks, including grass with an additional overlay,
             // must stay on the optimized greedy-mesh path. Their face materials
             // are the Bedrock pack resolver's responsibility.
-            if (model.elements?.some(element => !element.rotation
+            const hasFullBody = model.elements?.some(element => !element.rotation
                 && JSON.stringify(element.from) === '[0,0,0]'
-                && JSON.stringify(element.to) === '[16,16,16]')) {
+                && JSON.stringify(element.to) === '[16,16,16]');
+            // Its sixth face is supplied by six non-overlapping book-slot quads.
+            if (bookshelf && hasFullBody) bookshelfBody = true;
+            if (!bookshelf && hasFullBody) {
                 if (!this.jar?.isBrowserJar) this.cache.set(signature,null);
                 return null;
             }
@@ -5933,8 +5946,8 @@ class PrimitiveLibrary {
             // Bed blockstate rotations face from foot to head in Java's
             // clockwise convention. The vertex transform uses right-hand Y.
             const panel = /(?:_door|trapdoor)$/.test(originalName);
-            const rotation = originalName === 'bed' || panel ? {y: -Number(target.y || 0)} : {};
-            quads.push(...modelQuads(model, {...target, ...rotation, leafPanelUv:panel, campfireLit, pinkPetals:originalName === 'pink_petals',
+            const rotation = originalName === 'bed' || panel || shelf ? {y: -Number(target.y || 0)} : {};
+            quads.push(...modelQuads(model, {...target, ...rotation, leafPanelUv:panel || shelf, campfireLit, pinkPetals:originalName === 'pink_petals',
                 lanternHandle: /lantern$/.test(originalName)}, selector));
         }
         // Bell supports are block models; the bell itself is a separately
@@ -5961,7 +5974,7 @@ class PrimitiveLibrary {
         }
         const hasUnmodeledMotion = originalName === 'bell';
         const result = {key,
-            boxes: [], quads, occludes: false, approximate: hasUnmodeledMotion, source: 'builtin'};
+            boxes: [], quads, occludes: bookshelfBody, approximate: hasUnmodeledMotion, source: 'builtin'};
         this.cache.set(signature, result);
         return result;
     }
@@ -6006,6 +6019,52 @@ class PrimitiveLibrary {
     }
 }
 
+// Pack-only fallback for vanilla shelving. Uses the chosen pack's atlas, not a
+// packaged model or texture. Keep blockstate and mesh caches independent of packs.
+const portableShelfGeometry = new Map();
+function portableShelfShape(name, raw) {
+    const books = name === 'chiseled_bookshelf';
+    if (!books && !/^(?:oak|spruce|birch|jungle|acacia|dark_oak|mangrove|cherry|pale_oak|bamboo|crimson|warped|poplar)_shelf$/.test(name)) return null;
+    const s = translateStates(name,raw);
+    const y = ({north:0,east:-90,south:-180,west:-270})[s.facing] || 0;
+    const mask = books ? Array.from({length:6},(_,i)=>s[`slot_${i}_occupied`] === 'true' ? 1<<i : 0).reduce((a,b)=>a|b,0) : 0;
+    const chain = s.powered === 'true' ? s.side_chain : 'off';
+    const signature = name+':'+y+':'+(books ? mask : chain);
+    if (portableShelfGeometry.has(signature)) return portableShelfGeometry.get(signature);
+    const quads = [];
+    function box(from,to,rects,tile,lock = false) {
+        const faces = Object.fromEntries(Object.entries(rects).map(([side,uv])=>[side,{uv}]));
+        quads.push(...modelQuads({elements:[{from,to,faces}]},{y,uvlock:lock,leafPanelUv:true},
+            ()=>'bedrock:shelf/'+tile));
+    }
+    if (books) {
+        const all=[0,0,16,16];
+        box([0,0,0],[16,16,16],{east:all,south:all,west:all},name+'_side',true);
+        box([0,0,0],[16,16,16],{up:all,down:all},name+'_top',true);
+        const cuts=[0,6,11,16];
+        for(let i=0;i<6;i++){
+            const col=i%3,u0=cuts[col],u1=cuts[col+1],v=i<3 ? 0 : 8;
+            box([16-u1,8-v,0],[16-u0,16-v,0],{north:[u0,v,u1,v+8]},
+                name+(mask&(1<<i) ? '_occupied' : '_empty'));
+        }
+    } else {
+        // Four independently UV-mapped pieces share a single 32-cell atlas:
+        // back plate, two lips, and the center badge on the exposed face.
+        box([0,0,13],[16,16,16],{east:[8,0,9.5,8],south:[8,0,16,8],west:[14.5,0,16,8],
+            up:[16,5,8,3.5],down:[16,6,8,4.5]},name);
+        for(const top of [false,true]) {
+            const v=top ? 0 : 6, y0=top ? 12 : 0;
+            box([0,y0,11],[16,y0+4,13],{north:[0,v,8,v+2],east:[1.5,v,2.5,v+2],west:[5.5,v,6.5,v+2],
+                up:top ? [16,6,8,5] : [8,3.5,16,4.5],down:top ? [8,5,16,6] : [16,4.5,8,3.5]},name);
+        }
+        const badges={off:[0,2,8,6],unconnected:[8,12,16,16],right:[8,8,16,12],left:[0,8,8,12],center:[0,12,8,16]};
+        box([0,4,13],[16,12,13],{north:badges[chain]||badges.off},name);
+    }
+    const shape={key:name,boxes:[],quads,occludes:books,approximate:false,source:'builtin'};
+    portableShelfGeometry.set(signature,shape);
+    return shape;
+}
+
 let cachedLibrary;
 function setBrowserJar(jar) {
     cachedLibrary = jar ? new PrimitiveLibrary(null,jar) : null;
@@ -6024,7 +6083,7 @@ function getLibrary() {
     return cachedLibrary;
 }
 
-module.exports = {PrimitiveLibrary, getLibrary, setBrowserJar, modelQuads, translateStates, implicitFaceUv};
+module.exports = {PrimitiveLibrary, getLibrary, setBrowserJar, modelQuads, translateStates, implicitFaceUv, portableShelfShape};
 
     return module.exports;
 })(typeof require === 'function' ? require : null);
@@ -9395,7 +9454,20 @@ const BedrockStructureParser = (() => {
             throw javaStructureError('Vanilla structure NBT is missing its entities list.', 'JAVA_INVALID_ENTITIES');
         }
 
-        const palette = root.palette.map(javaPaletteEntryFromCompound);
+        const palette = root.palette.map(entry => {
+            // Vanilla structures may serialize block states as id/properties (Java 26.3).
+            // Sponge string palettes and Litematica compounds keep their existing contracts.
+            if (!isObjectRecord(entry)) throw javaStructureError('Invalid Vanilla block-state palette entry.', 'JAVA_INVALID_PALETTE');
+            if (Object.hasOwn(entry, 'id')) {
+                if (Object.hasOwn(entry, 'Name') || Object.hasOwn(entry, 'Properties')
+                        || typeof entry.id !== 'string' || !entry.id.trim()
+                        || (Object.hasOwn(entry,'properties') && !isObjectRecord(entry.properties))) {
+                    throw javaStructureError('Ambiguous or invalid Vanilla id/properties palette entry.', 'JAVA_INVALID_PALETTE');
+                }
+                return javaPaletteEntryFromCompound({Name:entry.id, Properties:entry.properties});
+            }
+            return javaPaletteEntryFromCompound(entry);
+        });
         const indices = new Int32Array(volume);
         indices.fill(-1);
         const blockEntitiesByPosition = new Map();
@@ -9536,7 +9608,7 @@ const BedrockStructureParser = (() => {
                 ? clonePlainJavaNBT(entry.Data)
                 : clonePlainJavaNBT(entry || {});
             const id = entry?.Id || data?.id || data?.Id || entry?.id || '';
-            return {position: pos, id: normalizeJavaIdentifier(id || 'minecraft:unknown'), data};
+            return {position: pos, id: normalizeJavaIdentifier(id || 'minecraft:unknown'), data, state: palette[indices[javaNeutralIndex(pos.x,pos.y,pos.z,size)]]};
         });
         const entities = Array.from(schematic.Entities || [], entry => {
             // Sponge v3 stores entities as {Id, Pos, Data}; v1/v2 and some
@@ -9545,7 +9617,7 @@ const BedrockStructureParser = (() => {
                 ? clonePlainJavaNBT(entry.Data)
                 : clonePlainJavaNBT(entry || {});
             if (wrappedObjects && entry?.Id != null && data.id == null && data.Id == null) data.id = entry.Id;
-            if (wrappedObjects && entry?.Pos != null && data.Pos == null) data.Pos = clonePlainJavaNBT(entry.Pos);
+            if (wrappedObjects && entry?.Pos != null && (data.Pos == null || /^(?:minecraft:)?(?:glow_)?item_frame$/i.test(String(entry.Id || data.id || '')))) data.Pos = clonePlainJavaNBT(entry.Pos);
             return data;
         });
         const offset = positionObject(schematic.Offset || [0, 0, 0]);
@@ -9713,6 +9785,7 @@ const BedrockStructureParser = (() => {
                     position,
                     id: normalizeJavaIdentifier(entry?.id || entry?.Id || 'minecraft:unknown'),
                     data: clonePlainJavaNBT(entry),
+                    state: palette[flattenedIndices[javaNeutralIndex(position.x,position.y,position.z,size)]],
                 });
             }
             for (const wrappedEntry of region.Entities || []) {
@@ -10428,7 +10501,7 @@ const BedrockStructureParser = (() => {
         const bannerDescriptor = javaBannerDescriptor(sourceBare);
         const isRail = /rail$/.test(sourceBare);
         const isWall = /_wall$/.test(sourceBare);
-        const isPane = /_pane$/.test(sourceBare) || sourceBare === 'iron_bars';
+        const isPane = /_pane$/.test(sourceBare) || /^(?:iron_bars|(?:waxed_)?(?:(?:exposed|weathered|oxidized)_)?copper_bars)$/.test(sourceBare);
         const isFence = /_fence$/.test(sourceBare) && !isGate;
         const isChest = sourceBare === 'chest' || sourceBare === 'trapped_chest';
         const isBeeHome = sourceBare === 'bee_nest' || sourceBare === 'beehive';
@@ -10479,7 +10552,7 @@ const BedrockStructureParser = (() => {
             else states.pillar_axis = String(properties.axis);
             consume('axis');
         }
-        if (properties.rotation != null && (sourceBare.endsWith('_sign') || bannerDescriptor)) {
+        if (properties.rotation != null && (sourceBare.endsWith('_sign') || sourceBare==='standing_banner' || bannerDescriptor)) {
             states.ground_sign_direction = Number(properties.rotation) & 15;
             consume('rotation');
         }
@@ -10810,6 +10883,10 @@ const BedrockStructureParser = (() => {
             states.height = Math.max(0, Math.min(7, Number(properties.layers) - 1));
             states.covered_bit = false;
             consume('layers');
+        }
+        if (/_shelf$/.test(sourceBare) && properties.side_chain != null) {
+            const chain = ['unconnected', 'right', 'center', 'left'].indexOf(properties.side_chain);
+            if (chain >= 0) { states.powered_shelf_type = chain; consume('side_chain'); }
         }
         const slotKeys = Array.from({length: 6}, (_, index) => `slot_${index}_occupied`);
         if (sourceBare === 'chiseled_bookshelf' && slotKeys.some(key => properties[key] != null)) {
@@ -11359,15 +11436,15 @@ const BedrockStructureParser = (() => {
         half_horizontal:'hh', half_horizontal_bottom:'hhb', square_bottom_left:'bl', square_bottom_right:'br', square_top_left:'tl',
         square_top_right:'tr', triangle_bottom:'bt', triangle_top:'tt', triangles_bottom:'bts', triangles_top:'tts', circle:'mc',
         rhombus:'mr', border:'bo', curly_border:'cbo', gradient:'gra', gradient_up:'gru', bricks:'bri', creeper:'cre', skull:'sku',
-        flower:'flo', mojang:'moj', globe:'glb', piglin:'pig',
+        flower:'flo', mojang:'moj', globe:'glb', piglin:'pig', flow:'flw', guster:'gus',
     });
 
-    function javaDyeValueToBedrock(value) {
+    function javaDyeValueToBedrock(value, legacyNumeric = false) {
         if (typeof value === 'string' && Object.prototype.hasOwnProperty.call(BEDROCK_BANNER_COLORS, value.toLowerCase())) {
             return BEDROCK_BANNER_COLORS[value.toLowerCase()];
         }
         const numeric = Number(value);
-        return Number.isInteger(numeric) && numeric >= 0 && numeric <= 15 ? 15 - numeric : null;
+        return Number.isInteger(numeric) && numeric >= 0 && numeric <= 15 ? (legacyNumeric ? numeric : 15 - numeric) : null;
     }
 
     function javaBannerPatternCode(value) {
@@ -11377,7 +11454,7 @@ const BedrockStructureParser = (() => {
         return null;
     }
 
-    function convertJavaBannerPatterns(patterns, diagnostics) {
+    function convertJavaBannerPatterns(patterns, diagnostics, legacyNumeric = false) {
         if (!Array.isArray(patterns)) return NBT.list(NBT_TAG.Compound, []);
         const converted = [];
         for (const pattern of patterns) {
@@ -11385,7 +11462,7 @@ const BedrockStructureParser = (() => {
             const rawPattern = pattern.Pattern ?? pattern.pattern;
             const rawColor = pattern.Color ?? pattern.color;
             const code = javaBannerPatternCode(rawPattern);
-            const color = javaDyeValueToBedrock(rawColor);
+            const color = javaDyeValueToBedrock(rawColor, legacyNumeric);
             if (!code || color == null) {
                 warnJavaConversion(
                     diagnostics,
@@ -11675,9 +11752,27 @@ const BedrockStructureParser = (() => {
         }
         if (bedrockId === 'Banner') {
             const patterns = result.patterns ?? result.Patterns;
-            result.Patterns = convertJavaBannerPatterns(patterns, diagnostics);
+            // Java's V1451.5 BlockEntityBannerColorFix reversed both Base and Color.
+            // Old uncolored aliases (including versionless Mojang structures) and MCEdit
+            // store ink-sack order already: black=0, magenta=13. Modern colored IDs do not.
+            const version = Number(options.dataVersion);
+            const explicitlyColored = /^minecraft:(?!standing_banner$|wall_banner$)[a-z_]+_banner$/.test(sourceBlockName);
+            const legacyNumeric = options.javaSourceFormat === JAVA_STRUCTURE_FORMATS.MCEDIT ||
+                (!explicitlyColored && (version > 0 ? version < 1451 : /^minecraft:(standing|wall)_banner$/.test(sourceBlockName)));
+            result.Patterns = convertJavaBannerPatterns(patterns, diagnostics, legacyNumeric);
+            if(Array.isArray(patterns)) {
+                const notPortable=[];
+                patterns.forEach((layer,Index)=>{
+                    if(!isObjectRecord(layer))return;
+                    if(!javaBannerPatternCode(layer.pattern??layer.Pattern) || javaDyeValueToBedrock(layer.color??layer.Color)==null)
+                        notPortable.push(NBT.compound({Index:NBT.int(Index),Data:NBT.compound(layer)}));
+                });
+                // Preserve custom Java layer data for editors without feeding
+                // unregistered IDs to the Bedrock banner renderer.
+                if(notPortable.length)result.LightflowJavaBannerLayers=NBT.list(NBT_TAG.Compound,notPortable);
+            }
             if (result.Base != null && !isNBTNode(result.Base)) {
-                const base = javaDyeValueToBedrock(result.Base);
+                const base = javaDyeValueToBedrock(result.Base, legacyNumeric);
                 if (base != null) result.Base = NBT.int(base);
                 else delete result.Base;
             }
@@ -11750,6 +11845,50 @@ const BedrockStructureParser = (() => {
         );
         return result;
     }
+
+    // Sponge position is relative to the minimum, not the paste offset. Java frames
+    // occupy the hanging cell (the support is in the *previous* cell). Never
+    // search an adjacent cell: losing an ambiguous frame beats replacing a build.
+    function placeJavaItemFrame(editor, entity, structure, options) {
+        const data = isObjectRecord(entity?.Data) ? entity.Data : entity || {};
+        const id = normalizeJavaIdentifier(entity?.Id || data.id || data.Id || '').replace(/^minecraft:itemframe$/, 'minecraft:item_frame');
+        if (id !== 'minecraft:item_frame' && id !== 'minecraft:glow_item_frame') return false;
+        const warn = (key, text) => warnJavaConversion(options.diagnostics, 'frame:' + key, text);
+        const triple = (v, test) => (Array.isArray(v) || ArrayBuffer.isView(v)) && v.length === 3 && Array.from(v).every(test);
+        const vec = data.Pos;
+        const anchor = data.block_pos ?? [data.TileX,data.TileY,data.TileZ];
+        const pos = triple(vec, Number.isFinite) ? Array.from(vec,Math.floor) : triple(anchor, Number.isSafeInteger) ? Array.from(anchor) : null;
+        if (!pos || !editor.contains(...pos)) {warn('bounds','A frame had no safe in-bounds hanging cell; it was not placed.');return true;}
+        if (triple(anchor,Number.isSafeInteger) && pos.some((n,i)=>n!==anchor[i]))
+            warn('relative','A frame contained stale hanging coordinates; its local schematic entity position was used.');
+        const before = editor.getBlock(...pos).block;
+        if ((before && !['minecraft:air','minecraft:cave_air','minecraft:void_air'].includes(before.name)) || editor.getBlockPositionData(...pos)) {
+            warn('occupied','A frame shared an occupied cell or position metadata. Its contents, support and existing blocks were left untouched; the frame was omitted.');return true;
+        }
+        const mcedit = structure.format === JAVA_STRUCTURE_FORMATS.MCEDIT;
+        const legacy = (mcedit && !structure.dataVersion) || (structure.dataVersion > 0 && structure.dataVersion <= 1343);
+        const f = legacy ? [3,4,2,5][data.Facing] : data.Facing;
+        if (!Number.isInteger(f) || f<0 || f>5) {warn('face','A frame had no recognized Facing; no substitute orientation was guessed.');return true;}
+        const step = data.ItemRotation ?? 0;
+        if (!Number.isInteger(step) || step<0 || step>7) {warn('rotation','An invalid frame rotation could not be converted.');return true;}
+        const glow=id==='minecraft:glow_item_frame', absolute=absoluteJavaStructurePosition(editor.worldOrigin,{x:pos[0],y:pos[1],z:pos[2]});
+        const item=data.Item, itemId=item?.id ?? item?.Name, hasItem=item && (item.Count ?? item.count ?? 1)>0;
+        if (hasItem && (typeof itemId!=='string' || !/^(?:[a-z0-9_.-]+:)?[a-z][a-z0-9_./-]*$/.test(itemId))) {
+            warn('unknown-item','A frame contained an unknown numeric or invalid item ID; the frame was omitted rather than inventing an item.');return true;
+        }
+        const map=hasItem && normalizeJavaIdentifier(itemId)==='minecraft:filled_map';
+        const n={id:NBT.string(glow?'GlowItemFrame':'ItemFrame'), x:NBT.int(absolute.x),y:NBT.int(absolute.y),z:NBT.int(absolute.z),
+            ItemRotation:NBT.float(step*45),ItemDropChance:NBT.float(Number.isFinite(data.ItemDropChance)?Math.max(0,Math.min(1,data.ItemDropChance)):1)};
+        if (hasItem) n.Item=NBT.compound(convertJavaItemStack({...item,Count:item.Count??item.count??1},options));
+        editor.setBlock(...pos,{name:'minecraft:'+(glow?'glow_frame':'frame'),states:{facing_direction:f,item_frame_map_bit:!!map,item_frame_photo_bit:false},version:options.blockVersion},{layer:0});
+        editor.setBlockEntity(...pos,NBT.compound(n));
+        options.frameCells.push(editor.coordinatesToIndex(...pos));
+        if (data.Fixed || data.Invisible) warn('flags','Java Fixed/Invisible frame flags have no verified Bedrock equivalent; the frame was retained without those flags.');
+        if (map) warn('map','The frame contains a map, but a schematic does not carry its world map artwork; map imagery was not reconstructed.');
+        return true;
+    }
+
+
 
     function convertJavaEntityToBedrock(entity, worldOrigin, options = {}) {
         const diagnostics = options.diagnostics || createJavaConversionDiagnostics();
@@ -11924,7 +12063,8 @@ const BedrockStructureParser = (() => {
         if (!javaStructure || !javaStructure.size) throw new TypeError('convertJavaStructureToBedrock expects a parsed Java structure.');
         const blockVersion = Number.isInteger(options.blockVersion) ? options.blockVersion : JAVA_VERIFIED_BEDROCK_BLOCK_VERSION;
         const diagnostics = createJavaConversionDiagnostics(javaStructure.warnings || []);
-        const conversionOptions = {...options, dataVersion: javaStructure.dataVersion, diagnostics, blockVersion};
+        const frameCells = [];
+        const conversionOptions = {...options, dataVersion: javaStructure.dataVersion, javaSourceFormat: javaStructure.format, diagnostics, blockVersion, frameCells};
         const editor = MinecraftBedrockStructureEditor.create({
             size: javaStructure.size,
             worldOrigin: javaStructure.origin || {x:0,y:0,z:0},
@@ -11977,6 +12117,7 @@ const BedrockStructureParser = (() => {
         pairJavaDoubleChests(editor, hintRecords, origin, diagnostics);
         applyJavaScheduledTicks(editor, javaStructure.scheduledTicks || [], diagnostics);
         for (const entity of javaStructure.entities || []) {
+            if (placeJavaItemFrame(editor, entity, javaStructure, conversionOptions)) continue;
             const converted = convertJavaEntityToBedrock(entity, origin, conversionOptions);
             if (converted) editor.addEntity(converted);
         }
@@ -11988,6 +12129,7 @@ const BedrockStructureParser = (() => {
         structure.javaImport = Object.freeze({
             format: javaStructure.format,
             version: javaStructure.version,
+            frameCells: Object.freeze(frameCells),
             dataVersion: javaStructure.dataVersion,
             warnings: Object.freeze(Array.from(diagnostics.warnings)),
         });
@@ -12027,7 +12169,7 @@ const BedrockStructureParser = (() => {
         parseJavaStructure,
         convertJavaBlockStateToBedrock,
         convertJavaBlockEntityToBedrock,
-        BEDROCK_BED_COLORS,
+        BEDROCK_BED_COLORS, JAVA_BANNER_PATTERN_CODES,
         convertJavaStructureToBedrock,
         importJavaStructure,
     });
@@ -12048,7 +12190,7 @@ const BedrockStructureStudioPlugin = (() => {
     const PLUGIN_ID = 'bedrock_structure_studio';
     const FORMAT_ID = 'bedrock_structure';
     const CODEC_ID = 'bedrock_mcstructure';
-    const VERSION = '3.4.0';
+    const VERSION = '3.4.1';
     const BLOCK_SIZE = 16;
     const STRUCTURE_MODE_ID = 'bedrock_structure';
     const PREFERENCES_STORAGE_KEY = 'bedrock_structure_studio_preferences_v1';
@@ -12593,7 +12735,7 @@ const BedrockStructureStudioPlugin = (() => {
         names: 'iron_bars',
         pattern: /(?:_pane|_bars)$/,
         occludes: false,
-        build: ({states}) => ({boxes: paneBoxes(states)}),
+        build: ({fullName,states}) => paneMeshShape(fullName,states),
     });
 
     defineBlockShape('carpet', {
@@ -12931,26 +13073,74 @@ const BedrockStructureStudioPlugin = (() => {
         build: ({states}) => ({quads:bedSurfaceQuads(states), approximate:true}),
     });
 
+    // Local axes: right as seen by a viewer, up, outward. Depth is measured
+    // from the supporting cell boundary. A north-facing frame hugs z=16.
+    const FRAME_AXES = [
+        [[1,0,0],[0,0,1],[0,-1,0]], [[1,0,0],[0,0,-1],[0,1,0]],
+        [[-1,0,0],[0,1,0],[0,0,-1]], [[1,0,0],[0,1,0],[0,0,1]],
+        [[0,0,1],[0,1,0],[-1,0,0]], [[0,0,-1],[0,1,0],[1,0,0]],
+    ];
+    const FRAME_NORMALS = {south:[0,0,1],north:[0,0,-1],up:[0,1,0],down:[0,-1,0],east:[1,0,0],west:[-1,0,0]};
+    function mountedFrameShape(name,states) {
+        const f = stateNumber(states,2,'facing_direction'), [u,v,n] = FRAME_AXES[f] || FRAME_AXES[2];
+        const transform=(x,y,z)=>n.map((e,i)=>8+u[i]*(x-8)+v[i]*(y-8)+e*(z-8));
+        const quads=[];
+        const rim='lf_frame:rim',back=name==='glow_frame'?'lf_frame:glow_back':'lf_frame:back';
+        // Authored 12 x 12 outline, inset 10 x 10 panel, no overlapping front.
+        const faces=(box,keep,tex)=>{for(const q of quadFacesFromBox(box)){
+            if(!keep.includes(q.face))continue;
+            const normal=FRAME_NORMALS[q.face], out=n.map((e,i)=>u[i]*normal[0]+v[i]*normal[1]+e*normal[2]);
+            const face=Object.keys(FRAME_NORMALS).find(k=>FRAME_NORMALS[k].every((e,i)=>e===out[i]));
+            quads.push({face,vertices:q.vertices.map(a=>transform(...a)),uvs:q.vertices.map(([x,y,z])=>q.face==='south'?[x/16,y/16]:q.face==='north'?[(16-x)/16,y/16]:['west','east'].includes(q.face)?[z/16,y/16]:[x/16,z/16]),materialInstance:tex,noTextureRepeat:true});
+        }};
+        const map=stateBoolean(states,'item_frame_map_bit'),edge=map?0:2,inner=edge+1,end=16-edge,depth=map ? 0.999 : 1;
+        faces([inner,inner,0,16-inner,16-inner,map?depth:.5],['north','south'],back);
+        const all=Object.keys(FRAME_NORMALS);
+        faces([edge,edge,0,end,inner,depth],all,rim);faces([edge,16-inner,0,end,end,depth],all,rim);
+        for(const x of [edge,16-inner])faces([x,inner,0,x+1,16-inner,depth],['north','south','east','west'],rim);
+        if (states.__lfFrameItem) {
+            const a=states.__lfFrameSpin*Math.PI/4, c=Math.cos(a), s=Math.sin(a);
+            const p=(x,y)=>transform(8+x*c+y*s,8-x*s+y*c,1.0625);
+            quads.push({face:'cross',vertices:[p(-4,-4),p(4,-4),p(4,4),p(-4,4)],uvs:[[0,0],[1,0],[1,1],[0,1]],
+                materialInstance:'lf_frame:item/'+states.__lfFrameItem,doubleSided:false,noTextureRepeat:true});
+        }
+        return {quads,occludes:false};
+    }
     defineBlockShape('item_frame', {
-        names: ['frame','glow_frame'],
-        occludes: false,
-        build: ({states}) => {
-            const f = Math.max(0,Math.min(5,Math.floor(stateNumber(states,2,'facing_direction'))));
-            const map = stateBoolean(states,'item_frame_map_bit');
-            const depth = map ? 0.5 : 1;
-            const base = [[1,1,0,15,15,depth],[0,0,0,16,2,depth],[0,14,0,16,16,depth],
-                [0,2,0,2,14,depth],[14,2,0,16,14,depth]];
-            const rotated = base.map(([x1,y1,z1,x2,y2,z2]) => {
-                if (f===2) return [x1,y1,z1,x2,y2,z2];
-                if (f===3) return [16-x2,y1,16-z2,16-x1,y2,16-z1];
-                if (f===4) return [z1,y1,x1,z2,y2,x2];
-                if (f===5) return [16-z2,y1,16-x2,16-z1,y2,16-x1];
-                if (f===0) return [x1,z1,y1,x2,z2,y2];
-                return [x1,16-z2,16-y2,x2,16-z1,16-y1];
-            });
-            return {boxes:rotated};
-        },
+        names:['frame','glow_frame'],occludes:false,build:({name,states})=>mountedFrameShape(name,states),
     });
+
+
+    // The vanilla pot tile has a six-pixel side strip and a one-pixel rim enclosing a hole.
+    // Render walls rather than sampling that transparent centre as an opaque lid.
+    function flowerPotFallback(states) {
+        const plant = String(states.__lfPottedPlant || '').replace(/^minecraft:potted_/, '');
+        const quads = [];
+        const tiles = (box, sides, material) => {
+            for (const q of quadFacesFromBox(box)) {
+                const rect=sides[q.face]; if (!rect) continue;
+                const [a,b,c,d]=rect.map(v=>v/16);
+                quads.push({...q,uvs:[[a,b],[c,b],[c,d],[a,d]],noTextureRepeat:true,materialInstance:material});
+            }
+        };
+        for (const [x0,z0,x1,z1,longX] of [[5,5,6,11,false],[10,5,11,11,false],[6,5,10,6,true],[6,10,10,11,true]]) {
+            const rim=[x0,16-z1,x1,16-z0], block=[x0,0,z0,x1,6,z1];
+            const faces={north:[16-x1,0,16-x0,6],south:[x0,0,x1,6],up:rim,down:rim};
+            if (!longX) { faces.west=[z0,0,z1,6]; faces.east=[16-z1,0,16-z0,6]; }
+            tiles(block,faces,'bedrock:pot/clay');
+        }
+        tiles([6,0,6,10,4,10],{down:[6,0,10,4]},'bedrock:pot/clay');
+        tiles([6,0,6,10,4,10],{up:[6,6,10,10]},'bedrock:pot/soil');
+        if (plant==='cactus') {
+            const side=[6,5,10,16];
+            tiles([6,4,6,10,16,10],{north:side,south:side,east:side,west:side,up:[6,6,10,10]},'bedrock:pot/plant');
+        } else if (/^(?:(?:oak|spruce|birch|jungle|acacia|dark_oak|cherry|pale_oak)_sapling|poppy|dandelion|golden_dandelion|torchflower|closed_eyeblossom|(?:crimson|warped)_(?:fungus|roots)|allium|azure_bluet|blue_orchid|cornflower|lily_of_the_valley|oxeye_daisy|(?:white|red|pink|orange)_tulip|wither_rose|dead_bush|(?:brown|red)_mushroom)$/.test(plant)) {
+            for (const quad of crossPlantQuads()) quads.push({...quad,noTextureRepeat:true,materialInstance:'bedrock:pot/plant',
+                vertices:quad.vertices.map(([x,y,z])=>[2.6+x*0.675,4+y*0.75,2.6+z*0.675]),
+                uvs:[[0,0],[1,0],[1,1],[0,1]]});
+        }
+        return makeShape('flower_pot',[],{quads,occludes:false});
+    }
 
     // Each flower patch occupies one quadrant of the shared 16x16 sheet.
     const flowerbedPatches = [
@@ -13297,6 +13487,40 @@ const BedrockStructureStudioPlugin = (() => {
         },
     });
 
+    // Resource-pack-only clients do not necessarily have Java reference meshes.
+    const smallTerrainFaces = (side,top,bottom) => Object.fromEntries(
+        [['north',side],['south',side],['west',side],['east',side],['up',top],['down',bottom]]
+        .filter(([,uv])=>uv).map(([face,uv])=>[face,{uv}]));
+    function packCutoutQuads(elements, materialInstance) {
+        return BedrockJavaPrimitiveShapesEmbedded.modelQuads({elements}).map(q=>({
+            ...q,materialInstance,noTextureRepeat:true,
+            ...(!q.solidBox && !q.solidPlanes ? {doubleSided:true} : {})
+        }));
+    }
+    defineBlockShape('pack_lantern', {
+        names:['lantern','soul_lantern'],occludes:false,
+        build:({name,states})=>{
+            const h=+stateBoolean(states,'hanging');
+            const rot={axis:'y',angle:45,origin:[8,8,8]};
+            return {quads:packCutoutQuads([
+                {from:[5,h,5],to:[11,h+7,11],faces:smallTerrainFaces([0,2,6,9],[0,9,6,15],[0,9,6,15])},
+                {from:[6,h+7,6],to:[10,h+9,10],faces:smallTerrainFaces([1,0,5,2],[1,10,5,14],null)},
+                {from:[6.5,h?11:9,8],to:[9.5,h?15:11,8],rotation:rot,faces:{north:{uv:[14,1,11,h?5:3]}}},
+                {from:[8,h?10:9,6.5],to:[8,h?16:11,9.5],rotation:rot,faces:{west:{uv:[14,h?6:10,11,12]}}}
+            ],'bedrock:small_lantern')};
+        }
+    });
+    defineBlockShape('pack_candle_cake', {
+        pattern:/^(?:(?:white|orange|magenta|light_blue|yellow|lime|pink|gray|light_gray|cyan|purple|blue|brown|green|red|black)_)?candle_cake$/,
+        occludes:false,
+        build:({states})=>{
+            const wick=angle=>({from:[7.5,14,8],to:[8.5,15,8],rotation:{axis:'y',angle,origin:[8,14,8]},faces:{north:{uv:[0,5,1,6]}}});
+            return {boxes:[[1,0,1,15,8,15]],quads:packCutoutQuads([
+                {from:[7,8,7],to:[9,14,9],faces:smallTerrainFaces([0,8,2,14],[0,6,2,8],null)},
+                wick(-45),wick(45)
+            ],'bedrock:cake_wax')};
+        }
+    });
     defineBlockShape('cake', {
         names: 'cake',
         occludes: false,
@@ -13329,11 +13553,24 @@ const BedrockStructureStudioPlugin = (() => {
         },
     });
 
+    // The end-rod PNG is a sparse UV sheet, not a tile: the shaft occupies its
+    // left two texels. Projecting box/world UVs here samples transparent black.
+    const endRodModel = {elements:[
+        {from:[6,0,6],to:[10,1,10],faces:smallTerrainFaces([2,6,6,7],[2,2,6,6],[6,6,2,2])},
+        {from:[7,1,7],to:[9,16,9],faces:smallTerrainFaces([0,0,2,15],[2,0,4,2],null)},
+    ]};
+    function endRodShape(states) {
+        const facing=blockDirection(states,'up','end_rod');
+        const rotation=({north:{x:-90},east:{x:-90,y:-90},south:{x:-90,y:180},west:{x:-90,y:90},down:{x:180}})[facing] || {};
+        const geometry=typeof BedrockJavaPrimitiveShapesEmbedded!=='undefined' ? BedrockJavaPrimitiveShapesEmbedded : require('./bedrock_java_primitive_shapes.js');
+        const quads=geometry.modelQuads(endRodModel,rotation);
+        for(const q of quads)q.noTextureRepeat=true;
+        return {key:'end_rod',quads,occludes:false};
+    }
+
     function rodBoxes(states, kind) {
         const facing = Math.max(0, Math.min(5, Math.floor(stateNumber(states, 1, 'facing_direction'))));
-        const base = kind === 'end_rod'
-            ? [[6,0,6,10,16,10], [5,0,5,11,1,11]]
-            : [[7,0,7,9,16,9], [6,0,6,10,2,10], [6.5,14,6.5,9.5,16,9.5]];
+        const base = [[7,0,7,9,16,9], [6,0,6,10,2,10], [6.5,14,6.5,9.5,16,9.5]];
         return base.map(([x1,y1,z1,x2,y2,z2]) => {
             if (facing === 0) return [x1,16-y2,z1,x2,16-y1,z2];
             if (facing === 1) return [x1,y1,z1,x2,y2,z2];
@@ -13348,7 +13585,7 @@ const BedrockStructureStudioPlugin = (() => {
         pattern: /^(?:end_rod|(?:waxed_)?(?:(?:exposed|weathered|oxidized)_)?lightning_rod)$/,
         before: 'torch',
         occludes: false,
-        build: ({name, states}) => ({key: name, boxes: rodBoxes(states, name)}),
+        build: ({name, states}) => name==='end_rod'?endRodShape(states):({key: name, boxes: rodBoxes(states, name)}),
     });
 
     // Legacy palettes use `double_plant` and `tallgrass`. These identifiers
@@ -13630,21 +13867,73 @@ const BedrockStructureStudioPlugin = (() => {
         build: () => ({boxes:[[7,0,7,9,10,9]]}),
     });
 
+    const BANNER_DYES=[0x1d1d21,0xb02e26,0x5e7c16,0x835432,0x3c44aa,0x8932b8,0x169c9c,0x9d9d97,
+        0x474f52,0xf38baa,0x80c71f,0xfed83d,0x3ab3da,0xc74ebd,0xf9801d,0xf9fffe];
+    const bannerMasks=Object.freeze(Object.fromEntries(Object.entries(BedrockStructureParser.JAVA_BANNER_PATTERN_CODES).map(([name,code])=>[code,name])));
+    function bannerPaintRgba(layers,w,h) {
+        const out=new Uint8ClampedArray(w*h*4);
+        for(const {image,color} of layers) {
+            if(!image)continue;
+            const {width,height,data}=image;
+            for(let y=0;y<h;y++)for(let x=0;x<w;x++) {
+                const pos=4*(x+y*w),k=4*(Math.floor((x+.5)*width/w)+Math.floor((y+.5)*height/h)*width);
+                const a=data[k+3]/255,b=out[pos+3]/255,alpha=a+b*(1-a);
+                if(!a)continue;
+                for(let c=0;c<3;c++){
+                    const tint=(color>>((2-c)*8))&255,src=Math.round(data[k+c]*tint/255);
+                    out[pos+c]=Math.round((src*a+out[pos+c]*b*(1-a))/alpha);
+                }
+                out[pos+3]=Math.round(255*alpha);
+            }
+        }
+        return out;
+    }
+    function bannerRecordStates(record,recordMap,states){
+        const raw=record.positionData || recordMap?.bedrockPositionData?.get(logicalPositionKey(record.position)) || record.element?.mcstructure_position_data_json;
+        let data=null;
+        if(raw) try {
+            const node=typeof raw==='string'?parseTypedNBT(raw,'Banner position data'):raw;
+            const p=node?.type===BedrockStructureParser.NBT_TAG.Compound?BedrockStructureParser.NBT.unwrap(node):node;
+            data=p?.block_entity_data??p?.blockEntityData;
+        }catch(error){warnOnce('banner position data',error);}
+        const valid=v=>Number.isInteger(v)&&v>=0&&v<16;
+        states.__lfBannerBase=valid(data?.Base)?data.Base:15;
+        // Quotas limit preview only; do not trim stored user NBT. Filter
+        // unsupported layers before the cap so they cannot hide real layers.
+        states.__lfBannerLayers=[];
+        if(Array.isArray(data?.Patterns))for(const layer of data.Patterns){
+            if(Object.hasOwn(bannerMasks,layer?.Pattern) && valid(layer.Color))states.__lfBannerLayers.push([layer.Pattern,layer.Color]);
+            if(states.__lfBannerLayers.length>=64)break;
+        }
+        return states;
+    }
+
+
     defineBlockShape('banner_block_entity_preview', {
-        names: ['standing_banner','wall_banner'],
-        occludes: false,
-        approximate: true,
-        build: ({name, states}) => {
-            const wall = name === 'wall_banner';
-            const rotation = wall
-                ? {north:0,east:90,south:180,west:270}[blockDirection(states)] || 0
-                : Math.floor(stateNumber(states,0,'ground_sign_direction')) * 22.5;
-            const banner = [{face:'north',doubleSided:true,
-                vertices:[[2,1,8],[14,1,8],[14,15,8],[2,15,8]]}];
-            return {boxes: wall ? [[2,13,7,14,15,9]] : [[7,0,7,9,16,9]],
-                quads:rotateQuadsAroundY(banner,rotation)};
+        names:['standing_banner','wall_banner'],occludes:false,approximate:true,
+        build:({name,states})=>{
+            const wall=name==='wall_banner';
+            const facing=blockDirection(states,'north',name);
+            const angle=wall?({south:0,east:90,north:180,west:270}[facing]??0):-22.5*(Math.floor(stateNumber(states,0,'ground_sign_direction'))&15);
+            // Canonical normal is south. The hanging cloth sits just forward
+            // of the mounted rod, against the supporting north wall.
+            const z=wall?1.25:8.9,top=wall?15:30.5,bottom=top-80/3,left=8-20/3,right=8+20/3;
+            const perSide=(back=false)=>{
+                const z0=z+(back?-.3:0),u=back?22:1,U=back?42:21;
+                const vertices=[[left,bottom,z0],[right,bottom,z0],[right,top,z0],[left,top,z0]];
+                const uvs=[[u/64,1-41/64],[U/64,1-41/64],[U/64,1-1/64],[u/64,1-1/64]];
+                // Keep back upright by reversing the horizontal axis only
+                if(back)vertices.splice(0,4,[right,bottom,z0],[left,bottom,z0],[left,top,z0],[right,top,z0]);
+                return {face:back?'north':'south',vertices,uvs,noTextureRepeat:true,materialInstance:'lf_banner:cloth'};
+            };
+            const rod=(b)=>quadFacesFromBox(b).map(q=>({face:q.face,vertices:q.vertices,uvs:q.vertices.map(p=>faceUV(p,q.face)),
+                materialInstance:'lf_banner:wood',noTextureRepeat:true}));
+            const quads=[perSide(),perSide(true),...rod([left,top-.7,wall ? 0.2 : 7.3,right,top+.5,wall?1.2:8.8])];
+            if(!wall)quads.push(...rod([7.5,0,7.4,8.5,top,8.45]));
+            return {quads:rotateQuadsAroundY(quads,angle)};
         },
     });
+
 
     defineBlockShape('education_chalkboard', {
         names: 'chalkboard',
@@ -13830,6 +14119,69 @@ const BedrockStructureStudioPlugin = (() => {
         return boxes.length ? boxes : [[4, 0, 4, 12, 16, 12]];
     }
 
+    // Pane faces follow their connection, not world compass slots. Bar interiors
+    // are cutout sheets; giving those sheets solid box sidewalls fills the grille.
+    const paneDirections=['north','east','south','west'];
+    const vanillaMetalBars=id=>/^(?:minecraft:)?(?:iron_bars|(?:waxed_)?(?:(?:exposed|weathered|oxidized)_)?copper_bars)$/.test(id);
+    const vanillaGlassPane=id=>/^(?:minecraft:)?(?:glass_pane|(?:(?:white|orange|magenta|light_blue|yellow|lime|pink|gray|light_gray|cyan|purple|blue|brown|green|red|black)_)?stained_glass_pane)$/.test(id);
+    const cachedPaneMeshes=new Map();
+    function paneMeshShape(fullName,states) {
+        const metal=vanillaMetalBars(fullName);
+        if(!metal && !vanillaGlassPane(fullName))return {boxes:paneBoxes(states)};
+        const bits=paneDirections.map(d=>stateBoolean(states,'connection_'+d,d+'_connection'));
+        const mask=bits.reduce((n,b,i)=>n+(b?1<<i:0),0),key=mask+(metal?16:0);
+        if(cachedPaneMeshes.has(key))return cachedPaneMeshes.get(key);
+        const adapter=typeof BedrockJavaPrimitiveShapesEmbedded!=='undefined'?BedrockJavaPrimitiveShapesEmbedded:require('./bedrock_java_primitive_shapes.js');
+        const quads=[],role=metal?'bar':'glass',cap=[7,0,9,16],post=[7,7,9,9],upper=[7,0,9,7];
+        const add=(from,to,rects,angle=0)=> {
+            const faces={};
+            for(const [face,[uv,edge,end]] of Object.entries(rects))faces[face]={uv,edge,end};
+            const part=adapter.modelQuads({elements:[{from,to,faces}]},{y:angle},(_,f,d)=>'lf_window:'+(d.edge?'edge':role));
+            for(const [i,d] of Object.values(faces).entries()){
+                part[i].noTextureRepeat=true;
+                if(d.end)part[i].terrainPaneCap=true;
+            }
+            quads.push(...part);
+        };
+        if(!metal){
+            add([7,0,7],[9,16,9],{down:[post,1],up:[post,1]});
+            bits.forEach((b,i)=>{
+                const other=i>=2,turn=i%2?-90:0;
+                if(b){
+                    const side=other?'south':'north';
+                    add([7,0,other?9:0],[9,16,other?16:7],{down:[upper,1],up:[upper,1],[side]:[cap,1,1],
+                        west:[other?[7,0,0,16]:[16,0,9,16]],east:[other?[0,0,7,16]:[9,0,16,16]]},turn);
+                }else{
+                    const face=i===1||i===2?'east':'north';
+                    add([7,0,7],[9,16,9],{[face]:[face==='north'?[9,0,7,16]:cap]},[0,0,-90,-270][i]);
+                }
+            });
+        }else{
+            // Keep the metal sheet's two drawn faces and the top/bottom strip.
+            const ends=(a,b,up,down,turn)=>{for(const y of [.001,15.999])add([7,y,a],[9,y,b],{down:[down,1],up:[up,1]},turn)};
+            ends(7,9,post,post,0);
+            if(!mask){
+                add([8,0,7],[8,16,9],{west:[cap],east:[[9,0,7,16]]});
+                add([7,0,8],[9,16,8],{north:[cap],south:[[9,0,7,16]]});
+            }
+            const single=mask!==0 && (mask&(mask-1))===0;
+            bits.forEach((b,i)=>{
+                if(!b)return;
+                const alt=i>=2,turn=i%2?-90:0, near=alt?7:9;
+                if(single){
+                    add([8,0,alt?7:8],[8,16,alt?8:9],{west:[[8,0,alt?9:7,16]],east:[[alt?9:7,0,8,16]]},turn);
+                    add([7,0,near],[9,16,near],{north:[alt?cap:[9,0,7,16]],south:[alt?[9,0,7,16]:cap]},turn);
+                }
+                add([8,0,alt?8:0],[8,16,alt?16:8],{west:[alt?[8,0,0,16]:[16,0,8,16]],east:[alt?[0,0,8,16]:[8,0,16,16]]},turn);
+                const a=alt?9:0,z=alt?16:7,top=alt?[7,9,9,16]:upper,bottom=alt?[9,9,7,16]:[9,0,7,7];
+                add([7,0,a],[9,16,z],{[alt?'south':'north']:[cap,1,1],...(alt?{down:[bottom,1],up:[top,1]}:{})},turn);
+                ends(a,z,top,bottom,turn);
+            });
+        }
+        const result={key:'pane',quads,occludes:false}; cachedPaneMeshes.set(key,result);return result;
+    }
+
+
     function paneBoxes(states) {
         const boxes = [[7, 0, 7, 9, 16, 9]];
         const connections = {
@@ -13942,7 +14294,11 @@ const BedrockStructureStudioPlugin = (() => {
                 || blockLooksSolidForConnections(neighbor.block || neighbor.mcstructure_block);
         }
         if (family === 'pane') {
-            return neighborFamily === 'pane' || blockLooksSolidForConnections(neighbor.block || neighbor.mcstructure_block);
+            const neighborName=neighbor.block || neighbor.mcstructure_block;
+            // Translucency is not a collision rule: full glass still supports
+            // window arms. Walls are explicit attachment targets for panes/bars.
+            const fullGlass=/^(?:minecraft:)?(?:glass|tinted_glass|(?:[a-z_]+_)?stained_glass)$/.test(neighborName);
+            return neighborFamily === 'pane' || neighborFamily === 'wall' || fullGlass || blockLooksSolidForConnections(neighborName);
         }
         return false;
     }
@@ -14049,16 +14405,69 @@ const BedrockStructureStudioPlugin = (() => {
         } catch (error) { warnOnce('bed color data', error); }
     }
 
-    function bedPositionDirtyHint(runtime, key) {
+    // A pot's content belongs to the block entity at this coordinate, not its shared block palette.
+    function pottedPlantModel(record, recordMap) {
+        if (Number(record?.layer || 0) !== 0) return '';
+        const raw = record.positionData || recordMap?.bedrockPositionData?.get(logicalPositionKey(record.position)) ||
+            record.element?.mcstructure_position_data_json;
+        if (!raw) return '';
+        try {
+            const node = typeof raw === 'string' ? parseTypedNBT(raw, 'Flower pot position data') : raw;
+            const data = node?.type === BedrockStructureParser.NBT_TAG.Compound ? BedrockStructureParser.NBT.unwrap(node) : node;
+            const plant = (data?.block_entity_data ?? data?.blockEntityData)?.PlantBlock;
+            if (!plant || !/^minecraft:[a-z0-9_]+$/.test(plant.name)) return '';
+            let name = plant.name.slice(10);
+            if (name === 'azalea' || name === 'flowering_azalea') name += '_bush';
+            if (name === 'deadbush') name = 'dead_bush';
+            if (name === 'yellow_flower') name = 'dandelion';
+            if (name === 'sapling') {
+                const wood = stateValue(plant.states, 'sapling_type');
+                if (!['oak','spruce','birch','jungle','acacia','dark_oak'].includes(wood)) return '';
+                name = wood + '_sapling';
+            }
+            if (name === 'red_flower') {
+                const flower = {poppy:'poppy',orchid:'blue_orchid',allium:'allium',houstonia:'azure_bluet',
+                    tulip_red:'red_tulip',tulip_orange:'orange_tulip',tulip_white:'white_tulip',
+                    tulip_pink:'pink_tulip',oxeye:'oxeye_daisy',cornflower:'cornflower',lily_of_the_valley:'lily_of_the_valley'};
+                const type = stateValue(plant.states, 'flower_type');
+                if (!Object.prototype.hasOwnProperty.call(flower,type)) return '';
+                name = flower[type];
+            }
+            return 'minecraft:potted_' + name;
+        } catch (error) { warnOnce('flower pot data', error); return ''; }
+    }
+
+    function blockEntityPositionDirtyHint(runtime, key) {
         const position = key.split(',').map(Number);
         if (!isValidGridPosition(position)) return null;
         const block = runtime.byKey.get(spatialRecordKey(...position, 0))?.mcstructure_block;
-        return bareBlockName(block) === 'bed' ? position : null;
+        return ['bed','flower_pot','frame','glow_frame','standing_banner','wall_banner'].includes(bareBlockName(block)) ? position : null;
     }
 
     function deriveConnectedBlockStates(record, recordMap, sourceStates = {}) {
         const states = {...(sourceStates || {})};
         const blockName = String(record?.block || record?.mcstructure_block || '').replace(/^minecraft:/, '').toLowerCase();
+        if(blockName==='standing_banner'||blockName==='wall_banner')return bannerRecordStates(record,recordMap,states);
+        if (blockName==='frame' || blockName==='glow_frame') {
+            const raw=record.positionData || recordMap?.bedrockPositionData?.get(logicalPositionKey(record.position)) || record.element?.mcstructure_position_data_json;
+            if (!raw || Number(record.layer||0)!==0) return states;
+            try {
+                const node=typeof raw==='string'?parseTypedNBT(raw,'Item frame position data'):raw;
+                const entry=node?.type===BedrockStructureParser.NBT_TAG.Compound?BedrockStructureParser.NBT.unwrap(node):node;
+                const frame=entry?.block_entity_data??entry?.blockEntityData,stack=frame?.Item,deg=frame?.ItemRotation??0;
+                if (!(stack?.Count>0) || !/^minecraft:[a-z0-9_]+$/.test(stack.Name) || !Number.isFinite(deg) || !Number.isInteger(deg/45)) return states;
+                const id=stack.Name.slice(10);
+                if (typeof Project!=='undefined' && resourcePackResolvers.get(Project)?.frameSprite(id)) {
+                    states.__lfFrameItem=id;states.__lfFrameSpin=((deg/45)%8+8)%8;
+                }
+            } catch(error) {warnOnce('item frame position data',error);}
+            return states;
+        }
+        if (blockName === 'flower_pot') {
+            const model = pottedPlantModel(record, recordMap);
+            if (model) states.__lfPottedPlant = model;
+            return states;
+        }
         if (isRedstoneDust(blockName)) return deriveDustConnections(record, recordMap, states);
         if (blockName === 'bed') {
             const head = stateBoolean(states, 'head_piece_bit');
@@ -14289,6 +14698,11 @@ const BedrockStructureStudioPlugin = (() => {
             if (registered) return buildRegisteredShape(registered, name, states, blockName);
         }
 
+        if (requested === 'auto' && /^(?:minecraft:)?flower_pot$/.test(blockName)
+            && /^minecraft:potted_[a-z0-9_]+$/.test(states.__lfPottedPlant || '')) {
+            const planted = resolveLocalPrimitiveShape(states.__lfPottedPlant, {}, true);
+            if (planted) return planted;
+        }
         // Prefer the active Bedrock bed sheet over reference Java face tiles.
         if (requested === 'auto' && /^(?:minecraft:)?bed$/.test(blockName) && typeof Project !== 'undefined') {
             const bed = resourcePackResolvers.get(Project)?.resolveBedShape?.(states);
@@ -14298,9 +14712,18 @@ const BedrockStructureStudioPlugin = (() => {
             const oak = oakTrapdoorPanel(states,name);
             return makeShape(oak.key, [], oak);
         }
-        const referenceShape = requested === 'auto' && name !== 'pink_petals' && name !== 'wildflowers' && !/(?:^|_)(?:wall|standing)_sign$/.test(name)
+        if(requested==='auto' && /^(?:minecraft:)?(?:standing|wall)_banner$/.test(blockName)){
+            const def=builtinShapeDefinitions.find(v=>v.id==='banner_block_entity_preview');
+            if(def)return buildRegisteredShape(def,name,states,blockName);
+        }
+        if (requested==='auto' && /^(?:minecraft:)?(?:glow_)?frame$/.test(blockName)) {
+            const frame=mountedFrameShape(name,states); return makeShape('item_frame',[],frame);
+        }
+        // End rods have an exact pack-only fallback in the registry below.
+        // A user's explicit shape or custom pack geometry still takes precedence.
+        const referenceShape = requested === 'auto' && !/^(?:minecraft:)?end_rod$/.test(blockName) && name !== 'pink_petals' && name !== 'wildflowers' && !/(?:^|_)(?:wall|standing)_sign$/.test(name)
             ? resolveLocalPrimitiveShape(blockName, states) : null;
-        if (referenceShape) return referenceShape;
+        if (referenceShape && !(name==='flower_pot' && states.__lfPottedPlant)) return referenceShape;
 
         for (let index = externalShapeResolvers.length - 1; index >= 0; index--) {
             const entry = externalShapeResolvers[index];
@@ -14315,6 +14738,7 @@ const BedrockStructureStudioPlugin = (() => {
             });
         }
 
+        if (requested==='auto' && /^(?:minecraft:)?flower_pot$/.test(blockName)) return flowerPotFallback(states);
         if(liquidFamily(name)) return makeShape('liquid',[],{quads:liquidSurfaceQuads(states),occludes:false});
         for (const definition of builtinShapeDefinitions) {
             if (!definition.matches(name, states, blockName)) continue;
@@ -14331,6 +14755,15 @@ const BedrockStructureStudioPlugin = (() => {
         const uncommonShape = requested === 'auto'
             ? resolveLocalPrimitiveShape(blockName, states, true) : null;
         if (uncommonShape) return uncommonShape;
+        // Do not require the optional Java library/JAR for standard shelves.
+        // Explicit shape overrides, custom geometry and authored models still win.
+        if (name === 'chiseled_bookshelf' || name.endsWith('_shelf')) {
+            const adapter = typeof BedrockJavaPrimitiveShapesEmbedded !== 'undefined'
+                ? BedrockJavaPrimitiveShapesEmbedded
+                : typeof require === 'function' ? require('./bedrock_java_primitive_shapes.js') : null;
+            const shelf = adapter?.portableShelfShape(name,states);
+            if (shelf) return shelf;
+        }
         return makeShape('full', [FULL_BLOCK_BOX], {
             occludes: !matchBlockList(BLOCK_BEHAVIORS.TRANSPARENT, blockName, states)
                 && !matchBlockList(BLOCK_BEHAVIORS.LIQUID, blockName, states),
@@ -17288,7 +17721,7 @@ const BedrockStructureStudioPlugin = (() => {
                     for (const key of payload.positionDataKeys) {
                         if (typeof key !== 'string') continue;
                         runtime.positionData.delete(key);
-                        const position = bedPositionDirtyHint(runtime, key);
+                        const position = blockEntityPositionDirtyHint(runtime, key);
                         if (position) dirtyPositions.push({position});
                     }
                     for (const [key, value] of entries) runtime.positionData.set(key, value);
@@ -19053,6 +19486,7 @@ const BedrockStructureStudioPlugin = (() => {
 
     function generatedAtlasMode(blockName, renderOptions = null, face = '') {
         const id = String(blockName || '').replace(/^minecraft:/, '').toLowerCase();
+        if (vanillaMetalBars(blockName)) return 'alpha_test_single_sided';
         if (face === 'cross' || /^(?:iron_)?chain$/.test(id) || isSurfaceAttachmentBlock(blockName)) return 'alpha_test';
         if (/(water|lava|glass|ice|portal|slime|honey)/.test(id)) return 'blend';
         if (/^mangrove_roots(?:_side|_top)?$/.test(id)) return 'alpha_test_single_sided';
@@ -20370,6 +20804,13 @@ const BedrockStructureStudioPlugin = (() => {
             }
             const surfaceQuads = liquidFamily(record.block) ? visibleLiquidQuads(record, recordMap, shape.quads || []) : shape.quads || [];
             for (const quad of surfaceQuads) {
+                if(quad.terrainPaneCap){
+                    const peer=getNeighborRecord(recordMap,record,quad.face),back=oppositeStructureDirection(quad.face);
+                    if(peer && ((bakedRecordIsCanonicalFullCube(peer) && bakedBlockCanOccludeNeighbor(peer))
+                        || (peer.block===record.block && peer.shape?.key==='pane'
+                          && stateValue(peer.renderStates,'color')===stateValue(record.renderStates,'color')
+                          && stateBoolean(peer.renderStates,'connection_'+back,back+'_connection'))))continue;
+                }
                 // Vanilla roots use paired faces on 0.002-unit-thick shell
                 // elements. Cull both sides of the shell at a shared boundary,
                 // while retaining the central crossing planes.
@@ -21149,7 +21590,7 @@ const BedrockStructureStudioPlugin = (() => {
 
     function blockDerivesRenderStates(block) {
         const name = bareBlockName(block);
-        return !!liquidFamily(name) || isRedstoneDust(name) || /^(?:bed|grass_block|grass)$/.test(name)
+        return !!liquidFamily(name) || isRedstoneDust(name) || /^(?:bed|flower_pot|frame|glow_frame|standing_banner|wall_banner|grass_block|grass)$/.test(name)
             || /chest$|(?:^|_)door$/.test(name)
             || ['fence', 'wall', 'pane', 'trip_wire', 'rail'].includes(blockFamily(block));
     }
@@ -39827,7 +40268,7 @@ const BedrockStructureStudioPlugin = (() => {
                             if (Object.keys(next.value || {}).length) runtime.positionData.set(key, stringifyTypedNBT(next));
                             else runtime.positionData.delete(key);
                             touchLogicalRuntime(runtime, {rebuildIndex: false});
-                            const position = bedPositionDirtyHint(runtime, key);
+                            const position = blockEntityPositionDirtyHint(runtime, key);
                             if (position) scheduleOptimizedPreviewRebuild(0, [{position}]);
                             syncStructurePanel();
                             return true;
@@ -40972,6 +41413,84 @@ const BedrockStructureStudioPlugin = (() => {
         const biomesClient = readPackJson(fileSystem, pathModule.join(rootPath, 'biomes_client.json')) || {};
         const textureData = terrain.texture_data || {};
         const customGeometryIndex = buildBedrockCustomGeometryIndex(fileSystem, pathModule, rootPath);
+        // Do not substitute a generated block tile for a displayed stack. This
+        // allowlist covers static vanilla sprite models only, not arbitrary 3-D
+        // blocks, animated clocks, maps, or component-selected item models.
+        const flatFrameItems=new Set(('apple golden_apple carrot potato baked_potato beetroot bread cookie melon_slice sweet_berries glow_berries honeycomb emerald diamond amethyst_shard coal charcoal flint quartz raw_iron raw_gold raw_copper copper_ingot iron_ingot gold_ingot iron_nugget gold_nugget netherite_ingot stick bone feather string paper book leather brick clay_ball snowball slime_ball wheat sugar egg').split(' '));
+        const frameLegacyAliases={golden_apple:'apple_golden',melon_slice:'melon',quartz:'quartz',netherite_ingot:'netherite_ingot',book:'book_normal',baked_potato:'potato_baked',slime_ball:'slimeball'};
+        // Raster data and final material are bounded by a single resolver/pack
+        // lifetime; a replacement pack never inherits the previous appearance.
+        const bannerRasterCache=new Map(),bannerTiles=new Map();
+        function bannerRaster(path){
+            if(!bannerRasterCache.has(path))bannerRasterCache.set(path,(async()=>{
+                const bytes=fileSystem.readFileSync(path);
+                if(/\.tga$/i.test(path)){
+                    const im=decodeBedrockMerTga(bytes);
+                    if(bytes[16]===24)for(let k=3;k<im.data.length;k+=4)im.data[k]=255;
+                    return im;
+                }
+                const bit=await createImageBitmap(new Blob([bytes],{type:'image/png'}));
+                try {
+                    if(disposed || bit.width*bit.height>16777216)return null;
+                    const canvas=document.createElement('canvas');canvas.width=bit.width;canvas.height=bit.height;
+                    const ctx=canvas.getContext('2d',{willReadFrequently:true});ctx.drawImage(bit,0,0);
+                    return ctx.getImageData(0,0,bit.width,bit.height);
+                }finally{bit.close();}
+            })().catch(error=>{warnOnce('banner pack raster '+path,error);return null;}));
+            return bannerRasterCache.get(path);
+        }
+        function bannerMaterial(states){
+            const base=states.__lfBannerBase??15,layers=states.__lfBannerLayers||[],signature=JSON.stringify([base,layers]);
+            if(bannerTiles.has(signature))return bannerTiles.get(signature);
+            // banner.tga is a different packed sheet, NOT the albedo template.
+            const basePath=resolveFile('textures/entity/banner/banner_base')||resolveFile('textures/entity/banner/base');
+            if(!basePath || typeof document==='undefined')return null;
+            const dims=imageDimensionsFromFile(basePath),size=Math.min(256,Math.max(64,dims.width)),mode='alpha_test',allocation=allocateAtlasTile(mode,size,size,null);
+            if(!allocation)return null;
+            const entry={...allocation,width:size,height:size,ready:false,inventoryWaiters:new Set(),appearanceKey:'banner:'+signature};
+            const d={key:entry.page.key,material:entry.page.material,texture:null,mode,uvRect:entry.uvRect,atlasPage:entry.page.id,
+                uvQuarterTurns:0,path:'banner:'+signature,get atlasReady(){return entry.ready},inventoryAtlasEntry:entry};
+            // Include virtual tiles in the same pending/ready counters as file-backed tiles.
+            // Insert before scheduling decode; repeated material lookups reuse this entry.
+            atlasEntryCache.set(entry.appearanceKey,entry);
+            bannerTiles.set(signature,d);
+            const color=BANNER_DYES[base]??BANNER_DYES[15];
+            const canvas=document.createElement('canvas');canvas.width=size;canvas.height=size;
+            const ctx=canvas.getContext('2d');ctx.fillStyle='#'+color.toString(16).padStart(6,'0');ctx.fillRect(0,0,size,size);blitAtlasTile(entry,canvas);
+            const work=[{path:basePath,color}];
+            for(const [code,dye]of layers){
+                const name=bannerMasks[code];if(!name)continue;
+                const path=resolveFile('textures/entity/banner/banner_'+name);
+                if(path)work.push({path,color:BANNER_DYES[dye]});
+            }
+            const ready=Promise.all(work.map(async t=>({image:await bannerRaster(t.path),color:t.color}))).then(records=>{
+                if(disposed)return;
+                if(!records[0].image)throw new Error('Could not decode the selected banner base texture.');
+                const pixels=ctx.createImageData(size,size);pixels.data.set(bannerPaintRgba(records,size,size));ctx.putImageData(pixels,0,0);blitAtlasTile(entry,canvas);
+                entry.ready=true;for(const cb of entry.inventoryWaiters)cb(true);entry.inventoryWaiters.clear();
+            }).catch(e=>{warnOnce('banner texture composition',e);for(const cb of entry.inventoryWaiters)cb(false);entry.inventoryWaiters.clear();});
+            const region={x:entry.x,y:entry.y,width:size,height:size,padding:ATLAS_PADDING};
+            terrainBakeMaterialInputs.get(entry.page.material)?.entries.push({region,waitForAlbedo:()=>ready.then(()=>{if(!entry.ready)throw Error('Banner pixels unavailable')})});
+            return d;
+        }
+
+        const frameSpriteCache=new Map();
+        function frameSprite(id) {
+            if (!flatFrameItems.has(id)) return null;
+            if(frameSpriteCache.has(id)) return frameSpriteCache.get(id);
+            const data=inventoryItemDefinitions.get('minecraft:'+id)?.components?.['minecraft:icon'];
+            const alias=typeof data==='string'?data:data?.textures?.default || data?.texture;
+            const names=[alias,id,frameLegacyAliases[id]].filter(v=>typeof v==='string' && /^[a-z0-9_:-]+$/.test(v));
+            const refs=[];
+            for(const name of names){
+                const entry=itemAtlas.texture_data?.[name];
+                for(const v of normalizeTextureVariants(entry?.textures??entry))refs.push(v.path);
+            }
+            for(const name of names)refs.push('textures/items/'+name);
+            const tile=refs.find(v=>typeof v==='string' && /^textures\/(?:[a-z0-9_-]+\/)*[a-z0-9_-]+(?:\.(?:png|tga))?$/i.test(v) && resolveFile(v)) || null;
+            frameSpriteCache.set(id,tile); return tile;
+        }
+
         const inventoryWaitCancels = new Set();
         const inventoryItemDefinitions = new Map();
         for (const directory of [rootPath, customGeometryIndex.behaviorPackRoot].filter(Boolean)) {
@@ -41038,6 +41557,16 @@ const BedrockStructureStudioPlugin = (() => {
                 up: 'textures/blocks/grass_top',
             },
         };
+        // Bedrock stores unlit and lit cookers as separate IDs. Its model-local
+        // front is south on unlit machines but east on the lit definitions.
+        const cookerFaces = new Map();
+        for (const family of ['furnace','blast_furnace','smoker']) for (const lit of [false,true]) {
+            const id = (lit ? 'lit_' : '')+family;
+            const bottom = family === 'smoker' ? family+'_bottom' : family+'_top';
+            cookerFaces.set(id,{family,lit,front:lit ? 'east' : 'south',definition:{textures:{
+                front:family+(lit ? '_front_on' : '_front_off'),side:family+'_side',up:family+'_top',down:bottom
+            }}});
+        }
         const vanillaFilePathDefinitions = Object.freeze({
             grass_block: vanillaGrassDefinition,
             grass: vanillaGrassDefinition,
@@ -41594,8 +42123,9 @@ const BedrockStructureStudioPlugin = (() => {
             const doorMaterial = /^(wooden|iron|spruce|birch|jungle|acacia|dark_oak|mangrove|cherry|bamboo|crimson|warped|pale_oak)_door$/.exec(identifier)?.[1];
             const doorAlias = doorMaterial === 'wooden' ? 'wood' : doorMaterial;
             const fluid = liquidFamily(identifier);
-            const definition = vanillaFilePathDefinitions[identifier]
+            const definition = cookerFaces.get(identifier)?.definition || vanillaFilePathDefinitions[identifier]
                 || (fluid ? {textures:{down:`still_${fluid}`,up:`still_${fluid}`,side:`flowing_${fluid}`}} : null)
+                || (/(?:^|_)candle_cake$/.test(identifier) ? (blocks['minecraft:cake'] || blocks.cake || {textures:{up:'cake_top',down:'cake_bottom',side:'cake_side'}}) : null)
                 || (identifier==='rail' ? {textures:{down:'rail_normal',side:'rail_normal',up:'rail_normal_turned'}} : null)
                 || (doorAlias ? {textures: {
                     down: `door_${doorAlias}_lower`,
@@ -41626,6 +42156,13 @@ const BedrockStructureStudioPlugin = (() => {
             const textures = definition?.textures ?? definition;
             if (typeof textures === 'string' || Array.isArray(textures)) return textures;
             if (!textures || typeof textures !== 'object') return null;
+            const cooker = cookerFaces.get(bareBlockName(blockName));
+            if (cooker && ['north','east','south','west'].includes(face)) {
+                const clockwise = ['north','east','south','west'];
+                const front = blockDirection(states,cooker.front,blockName);
+                const local = clockwise[(clockwise.indexOf(face)-clockwise.indexOf(front)+clockwise.indexOf(cooker.front)+4)%4];
+                return (face === front ? textures.front : null) ?? textures[local] ?? textures.side ?? textures.all ?? null;
+            }
             // Bedrock's up slot selects the turned rail/powered rail texture;
             // it does not mean every rendered upper face uses that variant.
             if(/rail$/.test(bareBlockName(blockName))) {
@@ -42482,9 +43019,82 @@ const BedrockStructureStudioPlugin = (() => {
             chainTiles.set(strip,tile);
             return tile;
         }
-        function resolveMaterial(blockName, states, token, fallbackFace = 'north', position = [0,0,0], renderOptions = null) {
+        function resolveMaterial(blockName, states, token, fallbackFace = 'north', position = [0,0,0], renderOptions = null, knownJavaJar = undefined) {
             const solidWater = solidWaterDescriptor(blockName);
             if (solidWater) return solidWater;
+            if (bareBlockName(blockName)==='flower_pot' && typeof token==='string' && token.startsWith('bedrock:pot/')) {
+                const target=token==='bedrock:pot/clay' ? 'minecraft:flower_pot' : token==='bedrock:pot/soil' ? 'minecraft:dirt'
+                    : (states?.__lfPottedPlant || '').replace(/^minecraft:potted_/,'minecraft:');
+                if (target) {
+                    const sprite=token==='bedrock:pot/plant' && target!=='minecraft:cactus';
+                    const potTile=/^minecraft:(?:crimson|warped)_roots$/.test(target)
+                        ? 'textures/blocks/'+bareBlockName(target)+'_pot' : null;
+                    return resolveFaceUncached(target==='minecraft:dead_bush'?'minecraft:deadbush':target,{},
+                        sprite?'cross':fallbackFace,position,renderOptions,false,potTile);
+                }
+            }
+            if (typeof token === 'string' && token.startsWith('bedrock:shelf/')) {
+                // This recipe is strictly pack-only: never discover a Java JAR if
+                // a pack omits one image or grants access only to its own folder.
+                const tile = token.slice('bedrock:shelf/'.length);
+                if (!/^(?:[a-z_]+_shelf|chiseled_bookshelf_(?:top|side|empty|occupied))$/.test(tile)) return null;
+                return resolveFaceUncached(blockName,states,fallbackFace,position,renderOptions,false,tile);
+            }
+            if(token==='lf_banner:cloth')return bannerMaterial(states);
+            if(token==='lf_banner:wood'){
+                const p='textures/blocks/planks_oak';
+                return resolveFile(p)?resolveFaceUncached(blockName,{},fallbackFace,position,renderOptions,false,p):null;
+            }
+            if(typeof token==='string' && token.startsWith('lf_frame:')){
+                const key=token.slice(9), sprite=key.startsWith('item/');
+                const ref=sprite?frameSprite(key.slice(5)):({rim:'textures/blocks/planks_birch',back:'textures/blocks/itemframe_background',glow_back:'textures/blocks/glow_item_frame'})[key];
+                if(!ref || !resolveFile(ref)) return null;
+                return resolveFaceUncached(blockName,{},sprite?'cross':fallbackFace,position,renderOptions,false,ref);
+            }
+            if(typeof token==='string' && token.startsWith('lf_window:') && (vanillaGlassPane(blockName)||vanillaMetalBars(blockName))){
+                const edge=token==='lf_window:edge',metal=vanillaMetalBars(blockName),id=bareBlockName(blockName);
+                let color=id==='stained_glass_pane'?String(stateValue(states,'color')||'white'):id.replace(/_stained_glass_pane$/,'');
+                if(color==='silver')color='light_gray';
+                const plain=id==='glass_pane',fileColor=color==='light_gray'?'silver':color;
+                const slot=edge?'east':'north';
+                // Bedrock's face table encodes a fixed material slot for edge vs
+                // glass. A rotated wing must not rotate that slot into another alias.
+                const flat=id==='stained_glass_pane'?color+'_stained_glass_pane':id;
+                const declared=blocks[blockName] || blocks[id] || blocks['minecraft:'+flat] || blocks[flat];
+                const explicit=declared && faceReference(declared,slot,states,blockName);
+                const tileId=metal?id.replace(/^waxed_/,''):edge?'glass_pane_top':'glass';
+                const alias=metal?(id==='iron_bars' && edge?'iron_bars_edge':tileId)
+                    : plain?tileId:color+'_stained_glass'+(edge?'_pane_top':'');
+                const filename='textures/blocks/'+tileId+(metal||plain?'':'_'+fileColor);
+                let reference=null;
+                for(const key of [explicit,alias,filename]){
+                    if(!key)continue;
+                    const variants=terrainVariants(key),dyeIndex=id==='stained_glass_pane' && variants.length===16 ? 'white orange magenta light_blue yellow lime pink gray light_gray cyan purple blue brown green red black'.split(' ').indexOf(color) : -1;
+                    const variant=dyeIndex>=0?variants[dyeIndex]:selectedVariant(key,variants,states,renderOptions);
+                    if(variant && resolveFile(variant.path,true)){reference=dyeIndex>=0?variant.path:key;break;}
+                }
+                if(!reference)return null;
+                return resolveFaceUncached(blockName,states,fallbackFace,position,renderOptions,false,reference,blockName,metal?'alpha_test_single_sided':null);
+            }
+            if (token === 'bedrock:small_lantern')
+                return resolveFaceUncached(blockName,states,fallbackFace,position,renderOptions,false);
+            const candleCakeId = /^(?:(?:white|orange|magenta|light_blue|yellow|lime|pink|gray|light_gray|cyan|purple|blue|brown|green|red|black)_)?candle_cake$/.test(bareBlockName(blockName));
+            const candleTileToken = /^java:(?:minecraft:)?block\/((?:[a-z_]+_)?candle)(?:_lit)?$/.exec(String(token));
+            if (token === 'bedrock:cake_wax' || (candleCakeId && candleTileToken && candleTileToken[1] === bareBlockName(blockName).replace(/_cake$/,''))) {
+                const wax=bareBlockName(blockName).replace(/_cake$/,'');
+                const block='minecraft:'+wax;
+                const alias=faceReference(getBlockDefinition(block),'north',{},block) || wax;
+                const choices=terrainVariants(alias);
+                const lit=stateValue(states,'lit','lit_bit') !== undefined ? stateBoolean(states,'lit','lit_bit')
+                    : stateValue(states,'extinguished') !== undefined && !stateBoolean(states,'extinguished');
+                const suffix=lit?'_lit':'';
+                const candidates=[choices[lit?1:0]?.path, 'textures/blocks/candles/'+wax+suffix, choices[0]?.path, 'textures/blocks/candles/'+wax];
+                const tile=candidates.find(path=>path && resolveFile(path,true));
+                if(tile) return resolveFaceUncached(block,{},fallbackFace,position,renderOptions,false,tile);
+                if(token === 'bedrock:cake_wax') return null;
+                // Explicit Java geometry can still fall back to its own texture source.
+
+            }
             if (token === 'bedrock:iron_chain/1' || token === 'bedrock:iron_chain/2') {
                 const strip = Number(token.slice(-1));
                 const tile = ironChainTile(strip);
@@ -42603,7 +43213,8 @@ const BedrockStructureStudioPlugin = (() => {
                     // client asset as a last resort, without bundling/releasing
                     // any game textures or changing the selected Bedrock pack.
                     let javaJar = null;
-                    if (typeof BedrockJavaJarEmbedded !== 'undefined') {
+                    if (knownJavaJar !== undefined) javaJar = knownJavaJar;
+                    else if (typeof BedrockJavaJarEmbedded !== 'undefined') {
                         javaJar = BedrockJavaJarEmbedded?.getMinecraftJar?.() || null;
                     } else if (typeof require === 'function') {
                         try { javaJar = require('./bedrock_java_model_jar.js').getMinecraftJar(); }
@@ -42762,6 +43373,7 @@ const BedrockStructureStudioPlugin = (() => {
             const id = String(blockName).replace(/^.*:/, '').toLowerCase();
             if (/(water|lava)/.test(id)) return 'blend';
             if (/(glass|ice|portal)/.test(id) && !/(glass_pane_top)/.test(id)) return 'blend';
+            if (/^(?:lantern|soul_lantern|(?:[a-z_]+_)?candle(?:_lit)?)$/.test(id)) return 'alpha_test';
             if (/^(?:iron_)?chain$/.test(bareBlockName(blockName))) return 'alpha_test';
             if (/^mangrove_roots(?:_side|_top)?$/.test(id)) return 'alpha_test_single_sided';
             if (/leaves/.test(id)) {
@@ -43006,11 +43618,21 @@ const BedrockStructureStudioPlugin = (() => {
         }
 
         function resolveFaceUncached(blockName, states, face, position = [0,0,0], renderOptions = null,
-            allowJavaFallback = true, textureOverride = null, appearanceBlockName = blockName) {
+            allowJavaFallback = true, textureOverride = null, appearanceBlockName = blockName, authoredMode = null) {
             const solidWater = solidWaterDescriptor(blockName);
             if (solidWater) return solidWater;
             const javaFallback = () => {
                 if (!allowJavaFallback) return null;
+                const cooker = cookerFaces.get(bareBlockName(blockName));
+                if (cooker) {
+                    // Only use a Java resource archive that Terrain already opened.
+                    const knownJar = primitiveReferenceLibrary?.jar || null;
+                    if (!knownJar && !browserJavaArchive) return null;
+                    const front = blockDirection(states,cooker.front,blockName);
+                    const suffix = face === front ? (cooker.lit ? 'front_on' : 'front')
+                        : face === 'up' ? 'top' : face === 'down' ? (cooker.family==='smoker' ? 'bottom' : 'top') : 'side';
+                    return resolveMaterial(blockName,states,'java:minecraft:block/'+cooker.family+'_'+suffix,face,position,renderOptions,knownJar);
+                }
                 const reference = typeof BedrockJavaPrimitiveShapesEmbedded !== 'undefined'
                     ? BedrockJavaPrimitiveShapesEmbedded?.getLibrary?.()?.referenceFaceTexture?.(blockName,states,face)
                     : null;
@@ -43040,11 +43662,19 @@ const BedrockStructureStudioPlugin = (() => {
                 const grey = terrainVariants(alias + '_grey');
                 if (grey.length && resolveFile(grey[0].path)) { alias += '_grey'; variants = grey; }
             }
-            let variant = selectedVariant(alias || '', variants, states, renderOptions);
+            // Candle state is not a bite counter: a complete candle cake never uses cake_inner.
+            const isWholeCandleCake = /(?:^|_)candle_cake$/.test(bareBlockName(blockName));
+            let variant = isWholeCandleCake && alias === 'cake_west' ? variants[0] : selectedVariant(alias || '', variants, states, renderOptions);
             let appearance = resolvePackFaceTexture(variant?.path, alias);
             const fallback = !variant || !appearance.filePath;
             if (!variant || !appearance.filePath) {
                 const identifier = String(blockName).replace(/^.*:/, '');
+                // Don't mask a missing front with a side tile if the installed
+                // Java resource set has the correct directional art.
+                if (allowJavaFallback && cookerFaces.has(identifier)) {
+                    const reference = javaFallback();
+                    if (reference) return reference;
+                }
                 const bases = [];
                 const addBase = value => {
                     if (typeof value !== 'string' || !value || bases.includes(value)) return;
@@ -43085,7 +43715,7 @@ const BedrockStructureStudioPlugin = (() => {
             const texture = getPackFaceTexture(filePath, color);
             if (!texture) return null;
 
-            const blockMode = blockRenderMode(appearanceBlockName, renderOptions, states);
+            const blockMode = authoredMode || blockRenderMode(appearanceBlockName, renderOptions, states);
             const mode = face === 'cross' ? crossFaceRenderMode(blockMode) : blockMode;
             const identifier = String(blockName).replace(/^.*:/, '');
             const isGrassBlock = identifier === 'grass_block' || identifier === 'grass';
@@ -43273,6 +43903,8 @@ const BedrockStructureStudioPlugin = (() => {
             atlasPages.clear();
             atlasPagesByMode.clear();
             atlasEntryCache.clear();
+            bannerTiles.clear();
+            bannerRasterCache.clear();
             faceDescriptorCache.clear();
             customMaterialDescriptorCache.clear();
             customShapeCache.clear();
@@ -43303,6 +43935,7 @@ const BedrockStructureStudioPlugin = (() => {
         }
 
         resolverApi = {
+            frameSprite,
             solidWaterDescriptor,
             selectedPath,
             rootPath,
@@ -44762,8 +45395,10 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
             const paletteStates = structure.blockPalette.map(block => JSON.stringify(BedrockStructureParser.toJSONCompatible(block.states), null, 2));
             const cells = [], positionData = [];
             let processed = 0;
+            const skipFrameCells = options.entities === false && structure.javaImport?.frameCells?.length
+                ? new Set(structure.javaImport.frameCells) : null;
             for (const cell of structure.blocks({layers: 'both', includeAir: options.includeAir === true})) {
-                if (!cell.block) continue;
+                if (!cell.block || (cell.layer === 0 && skipFrameCells?.has(cell.index))) continue;
                 cells.push({offset: [cell.position.x,cell.position.y,cell.position.z], block: cell.block.name,
                     states: paletteStates[cell.paletteIndex], version: cell.block.version, layer: cell.layer, shapeOverride: 'auto'});
                 if (++processed % 8192 === 0) {
@@ -44772,6 +45407,7 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
                 }
             }
             for (const [index] of structure.blockPositionData) {
+                if (skipFrameCells?.has(index)) continue;
                 const position = structure.indexToCoordinates(index);
                 positionData.push({offset: [position.x,position.y,position.z], data: stringifyTypedNBT(typedStructurePositionData(structure,index))});
             }
@@ -45146,7 +45782,7 @@ form.on('change',({result})=>{if(editable){const index=ids.indexOf(id);ids[index
                             anchor:{type:'custom_vector',axis_labels:true,integer:true,label:'bedrock_structure.field.import_anchor',dimensions:3,value:anchor,step:1},
                             destination:{type:'select',label:structurePackText('Destination','Destino'),value:'new',options:{new:structurePackText('New Terrain Layer','Nueva capa de terreno'),active:`${structurePackText('Active layer','Capa activa')} · ${activeName}`}},
                             collision:{type:'select',label:'bedrock_structure.field.collision',value:'skip',condition:result=>result.destination==='active',options:{skip:'bedrock_structure.option.skip',replace:'bedrock_structure.option.replace',error:'bedrock_structure.option.cancel_collision'}},
-                            entities:{type:'checkbox',label:'bedrock_structure.field.import_entities',value:true,condition:typedStructureEntities(structure).length>0},
+                            entities:{type:'checkbox',label:'bedrock_structure.field.import_entities',value:true,condition:typedStructureEntities(structure).length>0 || !!structure.javaImport?.frameCells?.length},
                             help:{type:'info',text:tr('bedrock_structure.ui.import_help','Move or rotate the imported blocks after placing.')}
                         },onConfirm(result){
                             if (dialog._importing || Project !== project) return false;

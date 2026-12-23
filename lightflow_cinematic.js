@@ -931,7 +931,7 @@ if (typeof module === "object" && typeof module.exports === "object") Object.ass
         return cinematicMediaCodec;
     }
 
-    const PLUGIN_VERSION = '3.4.0';
+    const PLUGIN_VERSION = '3.4.1';
     const PLUGIN_ID = 'lightflow_cinematic';
     const CINEMATIC_RUNTIME = Symbol.for('lightflow.cinematic.runtime');
     const PROJECT_PROPERTY = 'lightflow_cinematic_project_json';

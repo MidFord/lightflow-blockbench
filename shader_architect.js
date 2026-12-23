@@ -35465,6 +35465,8 @@ void main() {
                 this.discardTimerState(state, false);
                 return;
             }
+            // Never consume the per-context disjoint flag during an active timed scope.
+            if (state.activeGpuQuery) return;
             let disjoint = false;
             try {
                 disjoint = !!timer.gl.getParameter(timer.ext.GPU_DISJOINT_EXT);
@@ -35472,14 +35474,25 @@ void main() {
                 disjoint = true;
             }
             state.gpuDisjoint = disjoint;
+            if (disjoint) {
+                // A disjoint invalidates pending queries even when their result is not available yet.
+                for (const entry of state.pendingQueries) {
+                    const profile = state.history.find(item => item.frameId === entry.frameId) ||
+                        (state.firstWarmupVisibleFrameProfile?.frameId === entry.frameId ? state.firstWarmupVisibleFrameProfile : null);
+                    if (profile) { profile.gpuDisjoint = true; profile.gpuMs = null; }
+                    try { timer.remove(entry.query); } catch (error) { /* context lost during polling */ }
+                }
+                state.pendingQueries.length = 0;
+                return;
+            }
             const remaining = [];
             state.pendingQueries.forEach(entry => {
                 let available = false;
                 try {
                     available = !!timer.available(entry.query);
                 } catch (error) {
-                    available = true;
-                    disjoint = true;
+                    try { timer.remove(entry.query); } catch (removeError) { /* stale handle */ }
+                    return;
                 }
                 if (!available) {
                     remaining.push(entry);
@@ -35487,7 +35500,10 @@ void main() {
                 }
                 try {
                     if (!disjoint) {
-                        const gpuMs = Math.max(0, Number(timer.result(entry.query)) || 0) / 1e6;
+                        let ns;
+                        try { ns = timer.result(entry.query); } catch (error) { return; }
+                        if (typeof ns !== 'number' || !Number.isFinite(ns) || ns < 0) return;
+                        const gpuMs = ns / 1e6;
                         const profile = state.history.find(item => item.frameId === entry.frameId) ||
                             (state.firstWarmupVisibleFrameProfile?.frameId === entry.frameId
                                 ? state.firstWarmupVisibleFrameProfile : null);
@@ -66473,7 +66489,7 @@ ${stochasticAlpha
         author: 'MidFord327',
         description: 'Build advanced Blockbench materials with real-time Lightflow presets, editable GLSL, material instances, and deep Light Manager integration. Requires Light Manager for lights and shadows.',
         tags: ['Lightflow', 'Shaders', 'Materials'],
-        version: '3.4.0',
+        version: '3.4.1',
         min_version: '4.9.0',
         variant: 'both',
         dependencies: ['light_manager'],

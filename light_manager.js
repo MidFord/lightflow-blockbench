@@ -8086,6 +8086,11 @@ window.LightManagerAreaGizmos = {
         group.add(root);
 
         const helper = { root, line, material, signature: '', logicalExtent: 1, element };
+        // Compare exactly the inputs of the original weighting operation. Keep
+        // material styling and eye-dependent size calculation outside the cache.
+        const lastEye = new THREE.Vector3(), lastMatrix = new THREE.Matrix4(), lastCenter = new THREE.Vector3();
+        const center = new THREE.Vector3(), midpoint = new THREE.Vector3();
+        let prevPosition, prevColors, prevGeometry, prevInputVersion = -1, prevColorVersion = -1;
         line.onBeforeRender = (renderer, _scene, camera) => {
             styleLightflowGizmo(line, 'outline', !!helper.element?.selected);
             const targetPixels = helper.element?.selected ? 156 : 112;
@@ -8100,21 +8105,31 @@ window.LightManagerAreaGizmos = {
                 line.geometry.setAttribute('color', colors);
             }
             root.updateWorldMatrix?.(true, true);
-            const center = root.getWorldPosition(new THREE.Vector3());
+            root.getWorldPosition(center);
+            if (prevPosition === position && prevColors === colors && prevGeometry === line.geometry &&
+                prevInputVersion === position.version && prevColorVersion === colors.version &&
+                lastEye.equals(camera.position) && lastCenter.equals(center) && lastMatrix.equals(line.matrixWorld)) return;
+            const forceWrite = prevColors !== colors || prevColorVersion !== colors.version;
+            prevPosition = position; prevColors = colors; prevGeometry = line.geometry; prevInputVersion = position.version;
+            lastEye.copy(camera.position); lastCenter.copy(center); lastMatrix.copy(line.matrixWorld);
+            let changed = forceWrite;
             const centerDistance = camera.position.distanceToSquared(center);
-            const midpoint = new THREE.Vector3();
+            const dim = Math.fround(0.34);
             for (let index = 0; index < position.count; index += 2) {
                 midpoint.set(
                     (position.getX(index) + position.getX(index + 1)) * 0.5,
                     (position.getY(index) + position.getY(index + 1)) * 0.5,
                     (position.getZ(index) + position.getZ(index + 1)) * 0.5
                 );
-                line.localToWorld(midpoint);
-                const weight = camera.position.distanceToSquared(midpoint) > centerDistance ? 0.34 : 1;
+                midpoint.applyMatrix4(line.matrixWorld);
+                const weight = camera.position.distanceToSquared(midpoint) > centerDistance ? dim : 1;
+                if (!forceWrite && colors.getX(index) === weight) continue;
+                changed = true;
                 colors.setXYZ(index, weight, weight, weight);
                 colors.setXYZ(index + 1, weight, weight, weight);
             }
-            colors.needsUpdate = true;
+            if (changed) colors.needsUpdate = true;
+            prevColorVersion = colors.version;
         };
         this.helpers.set(element.uuid, helper);
         return helper;
@@ -15070,9 +15085,9 @@ function initializeLightManagerPlugin() {
         node.addEventListener('pointerenter', () => {hovering = true; sync();});
         node.addEventListener('pointerleave', () => {hovering = false; if (!gesture) hud.hidden = true;});
         node.addEventListener('wheel', event => {
-            if (gesture || node.hidden || !control() || !event.deltaY) return;
-            // Leave unmodified wheel to the rail; Shift+wheel still nudges values.
-            if (!event.shiftKey && node.parentElement?.classList.contains('lightflow-rail-scroll')) return;
+            // The hovered slider owns vertical wheel input, including at its limits.
+            if (gesture || node.hidden || !control() || event.defaultPrevented || !event.cancelable ||
+                !event.deltaY || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
             event.preventDefault(); event.stopPropagation();
             write(Number(control().getValue()) + (event.deltaY < 0 ? 1 : -1) * (event.shiftKey ? 1 : 2));
         }, {passive:false});
@@ -15336,9 +15351,9 @@ function initializeLightManagerPlugin() {
         node.addEventListener('wheel', event => {
             cancelReturn();
             event.stopPropagation();
-            if (!event.deltaY || node.scrollHeight <= node.clientHeight) return;
-            // Blockbench's viewport can consume the default wheel scroll.
-            // Move only this rail; scrubbers still intercept Shift+wheel.
+            // Native controls may have used the wheel without stopping propagation.
+            if (event.defaultPrevented || !event.cancelable || !event.deltaY || node.scrollHeight <= node.clientHeight) return;
+            // Unclaimed wheel input can still reveal the native toolbar editor.
             event.preventDefault();
             const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? node.clientHeight : 1;
             node.scrollTop += event.deltaY * unit;
@@ -18064,7 +18079,7 @@ function initializeLightManagerPlugin() {
         author: 'MidFord327',
         description: 'Add production-ready point, spot, and directional lights to Blockbench with viewport gizmos, animation support, shadows, and Studio Render controls. Provides the Lightflow lighting foundation for Shader Architect and Studio Render.',
         tags: ['Lightflow', 'Lighting', 'Shadows'],
-        version: '3.4.0',
+        version: '3.4.1',
         min_version: '4.9.0',
         variant: 'both',
 

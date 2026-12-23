@@ -17,7 +17,7 @@ I made Lightflow for that moment when the model is finished and the picture in m
 
 For a still, all you need is Blockbench **4.9 or newer**, WebGL and the five essentials. Desktop is the easiest place to start.
 
-1. In [GitHub Releases](https://github.com/MidFord/lightflow-blockbench/releases), open **v0.2.0 → Assets**. Download and extract **`lightflow-0.2.0.zip`**. It's not the automatic **Source code** ZIP.
+1. In [GitHub Releases](https://github.com/MidFord/lightflow-blockbench/releases), open **v0.2.1 → Assets**. Download and extract **`lightflow-0.2.1.zip`**. It's not the automatic **Source code** ZIP.
 2. In Blockbench, go to **File → Plugins → Load Plugin from File** and choose the extracted **`lightflow_hub.js`**.
 3. Open **Tools → Lightflow Hub → Installation and updates → Local folder → Choose folder**. Choose the folder containing **`lightflow.manifest.json`**, with **`dist`** still inside. Then go to **Home → Install essentials**.
 
