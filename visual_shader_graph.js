@@ -9133,7 +9133,7 @@ void main() {
         author: 'MidFord327',
         description: 'Build vertex and surface materials visually, apply them through Shader Architect, and share reusable subgraphs in portable graph files. Beta.',
         tags: ['Lightflow', 'Shaders', 'Materials'],
-        version: '3.4.1',
+        version: '3.4.2',
         min_version: '4.9.0',
         variant: 'both',
         dependencies: ['light_manager', 'shader_architect'],

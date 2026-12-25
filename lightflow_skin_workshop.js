@@ -4,7 +4,7 @@
     const PLUGIN_ICON = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABEAAAARCAYAAAA7bUf6AAAA2ElEQVR4AbSSsQ3CMBBFL7AFfSLEBmkRIzADFUVKRmAAKmagpKZAiPRUKJEQFUsgFPzPOetkZBIREuX5zmf7+RRlQH94WLI6vCqf/f1ZtQE9sATJbjEmTTabUBM4B5wEE01ZFqSRtdGykNTFoMTtUIkIJMpSUJLnuewhyR+bhGsSeWKGoCRNU7NsX537Auz4kMh3wKImVMcelpwvHDD/iW6n6yv7kcRxQqC+xAXUgCuY5HSzPdjRFLq8/UrQuuZbp64T/Mqa+fZKTYiYJccsinzW02HUBojeAAAA///vJUsuAAAABklEQVQDAF2djiN9qVMFAAAAAElFTkSuQmCC";
     const ID = 'lightflow_skin_workshop';
     if (globalThis.LightflowLifecycle?.reuseStartupFile?.(ID)) return;
-    const VERSION = '3.4.1';
+    const VERSION = '3.4.2';
     const WIDTHS = Object.freeze({wide: 4, slim: 3});
     const ARMS = [[40, 16], [40, 32], [32, 48], [48, 48]];
     const MAX_BYTES = 512 * 1024;

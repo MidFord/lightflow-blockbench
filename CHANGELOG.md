@@ -1,5 +1,14 @@
 # <img src="assets/readme/0.2.0/brand/icons/main.png" width="26" alt=""> Lightflow changelog
 
+## 0.2.2 · Reframed Hotfix
+
+**Plugin versions:** Blockbench shows **3.4.2** for the Hub and its ten modules.
+
+### Shader Architect
+
+- Fixed cases where the rendered cube could lag behind its selection outline when moving, resizing or rotating geometry in Edit mode.
+- Fixed stale rendered geometry when posing bones and creating keyframes in an already-open animation. The viewport now updates during timeline scrubbing and playback ([#24](https://github.com/MidFord/lightflow-blockbench/issues/24)).
+
 ## 0.2.1 · Reframed Hotfix
 
 **Plugin versions:** Blockbench shows **3.4.1** for the Hub and its ten modules. [Update through Hub](docs/INSTALLATION.md#install-or-update-through-hub).

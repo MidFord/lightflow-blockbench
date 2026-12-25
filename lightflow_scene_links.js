@@ -1926,7 +1926,7 @@ if (typeof Plugin !== 'undefined' && typeof Blockbench !== 'undefined' &&
         icon: PROJECT_ICON, 
         author:'MidFord327',
         description:'Compose scenes with linked Blockbench projects and independent group poses.',
-        tags:['Lightflow','Scenes','Composition'], version:'3.4.1', min_version:'4.9.0', variant:'desktop',
+        tags:['Lightflow','Scenes','Composition'], version:'3.4.2', min_version:'4.9.0', variant:'desktop',
         about:'Linked Blockbench projects with independent transforms, poses and source animations.',
         onload() {
             // Local development files have no catalog folder/about.md to fetch.

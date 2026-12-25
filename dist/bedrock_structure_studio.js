@@ -12190,7 +12190,7 @@ const BedrockStructureStudioPlugin = (() => {
     const PLUGIN_ID = 'bedrock_structure_studio';
     const FORMAT_ID = 'bedrock_structure';
     const CODEC_ID = 'bedrock_mcstructure';
-    const VERSION = '3.4.1';
+    const VERSION = '3.4.2';
     const BLOCK_SIZE = 16;
     const STRUCTURE_MODE_ID = 'bedrock_structure';
     const PREFERENCES_STORAGE_KEY = 'bedrock_structure_studio_preferences_v1';

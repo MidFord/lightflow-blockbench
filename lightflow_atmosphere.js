@@ -3,7 +3,7 @@
 
     const PLUGIN_ID = 'lightflow_atmosphere';
     if (globalThis.LightflowLifecycle?.reuseStartupFile?.(PLUGIN_ID)) return;
-    const PLUGIN_VERSION = '3.4.1';
+    const PLUGIN_VERSION = '3.4.2';
     const MAX_VOLUMES = 4;
     const MAX_LIGHTS = 4;
     const MAX_SHADOWS = 2;

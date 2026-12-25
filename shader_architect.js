@@ -37115,6 +37115,8 @@ void main() {
         },
 
         renderFrame(preview, originalRender, args, options = {}) {
+            // A warmup, cached or uncoordinated frame must not bypass live native edits.
+            if (ShaderEngine.pendingRenderBatchEditShapes.size) ShaderEngine.flushPendingRenderBatchEditShapes();
             ScreenSpaceReflectionManager.releaseUnusedLegacyCapture(preview);
             const managedFirstDraw = !options.external &&
                 ShaderEngine.shaderWarmupProgressSession?.firstPreviewDrawRenderAuthorized === true &&
@@ -37731,6 +37733,15 @@ void main() {
                 nonInstancedDynamicElementUUIDs
             };
             this.planDirty = false;
+            // A new keyed bone can already be posed when we take its first matrix
+            // snapshot. A world-space packet must change ownership even if there
+            // is no second matrix change to trigger the ordinary motion check.
+            const oldTargets = ShaderEngine.renderBatchAnimatedGroupUUIDs;
+            const newTargets = ShaderEngine.collectRenderBatchAnimatedGroupUUIDs();
+            if (ShaderEngine.renderBatches.size && (oldTargets.size !== newTargets.size ||
+                [...newTargets].some(uuid => !oldTargets.has(uuid)))) {
+                ShaderEngine.rebuildRenderBatches();
+            }
             this.metrics.animatedTargets = bindings.length;
             return this.plan;
         },
@@ -37878,6 +37889,19 @@ void main() {
                 const handle = Blockbench.on(event, callback);
                 if (handle) this.listeners.push(handle);
             };
+            // BB 5.2 creates keys by mutating animator channel arrays; this path
+            // does not dispatch add_keyframe, including auto-key during a drag.
+            if (typeof GeneralAnimator !== 'undefined') {
+                for (const method of ['createKeyframe', 'addKeyframe']) {
+                    if (typeof GeneralAnimator.prototype[method] === 'function') {
+                        registerNativeMethodEvent(GeneralAnimator.prototype, method, 'sa_keyframe_topology', { mode: 'after' });
+                    }
+                }
+            }
+            listen('sa_keyframe_topology', () => this.markPlanDirty());
+            listen('finish_edit', event => {
+                if (event?.aspects?.keyframes || event?.aspects?.animations) this.markPlanDirty();
+            });
             listen('display_animation_frame', event => this.flush(event));
             listen('timeline_play', () => {
                 this.active = true;
@@ -38322,6 +38346,7 @@ void main() {
         renderBatchNonInstancedDynamicElements: new Set(),
         renderBatchAnimatedGroupUUIDs: new Set(),
         renderBatchAnimationPlanRevision: -1,
+        pendingRenderBatchEditShapes: new Set(),
         renderBatchInteractiveTransformElements: new Set(),
         renderBatchInteractiveTransformSettleTimer: null,
         renderBatchInteractivePromotionStats: {
@@ -40205,6 +40230,7 @@ void main() {
         },
 
         releaseRenderBatches() {
+            this.pendingRenderBatchEditShapes.clear();
             const hadBatches = this.renderBatches.size || this.dynamicInstanceBatches.size;
             this.releaseDynamicInstanceBatches();
             this.renderBatchMembers.forEach(mesh => {
@@ -42173,6 +42199,20 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
             return true;
         },
 
+        flushPendingRenderBatchEditShapes() {
+            if (this.isUnloading) return false;
+            // Non-drag edits and bulk updates may rewrite many native buffers
+            // before the same draw. Retire stale baked shapes once, before beauty.
+            if (this.pendingRenderBatchEditShapes.size) {
+                const elements = [...this.pendingRenderBatchEditShapes];
+                this.pendingRenderBatchEditShapes.clear();
+                if (elements.some(element => this.dynamicInstanceMembers.has(this.getCubeMesh(element)))) {
+                    this.retireDynamicInstanceBatchesForSafety();
+                }
+                this.handleInteractiveTransform({ elements });
+            }
+        },
+
         validateRenderBatchesBeforeRender() {
             if (this.isUnloading) return false;
             const artKeys = window.LightManagerArtKeys;
@@ -42723,8 +42763,8 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
         },
 
         handleTransformViewUpdate(options = {}) {
-            const elements = options.element_aspects?.transform === true && Array.isArray(options.elements) ? options.elements : [];
-            const groups = options.group_aspects?.transform === true && Array.isArray(options.groups) ? options.groups : [];
+            const elements = (!options.element_aspects || options.element_aspects.transform === true) && Array.isArray(options.elements) ? options.elements : [];
+            const groups = (!options.group_aspects || options.group_aspects.transform === true) && Array.isArray(options.groups) ? options.groups : [];
             if (!elements.length && !groups.length) return false;
             // Skin presets update bones through Canvas.updateView, without a
             // global update_transform event. Retire their baked batch members
@@ -42737,7 +42777,11 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
             if (this.isUnloading || !Project?.parsed || Blockbench.hasFlag('switching_project')) return;
             const elements = this.getInteractiveTransformElements(event);
             let promoted = false;
+            const instanceIds = new Set();
             elements.forEach(element => {
+                const mesh = this.getCubeMesh(element);
+                if (this.dynamicInstanceMembers.has(mesh)) instanceIds.add(element.uuid);
+                if (this.renderBatchMembers.has(mesh)) promoted = true;
                 if (!this.renderBatchDynamicElements.has(element)) {
                     this.renderBatchDynamicElements.add(element);
                     this.renderBatchInteractiveTransformElements.add(element);
@@ -42745,6 +42789,7 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                 }
             });
 
+            if (instanceIds.size) this.updateDynamicInstanceBatches(instanceIds);
             // Editing and animation now share one rule: geometry that changes on every
             // interaction tick lives temporarily on the dynamic/native path. Only the
             // first tick needs to remove the edited source from its static proxy;
@@ -42763,7 +42808,7 @@ vec4 saBatchSampleMap(highp vec2 sourceUv) {
                     // Preserve the established correctness path for rare batch
                     // shapes that cannot be rewritten locally without ambiguity.
                     this.renderBatchValidationDirty = true;
-                    this.requestRenderBatchRebuild();
+                    this.rebuildRenderBatches();
                 }
             } else if (elements.length) {
                 // A source promoted by an earlier drag tick (or already dynamic for
@@ -66489,7 +66534,7 @@ ${stochasticAlpha
         author: 'MidFord327',
         description: 'Build advanced Blockbench materials with real-time Lightflow presets, editable GLSL, material instances, and deep Light Manager integration. Requires Light Manager for lights and shadows.',
         tags: ['Lightflow', 'Shaders', 'Materials'],
-        version: '3.4.1',
+        version: '3.4.2',
         min_version: '4.9.0',
         variant: 'both',
         dependencies: ['light_manager'],
@@ -70228,12 +70273,23 @@ ${stochasticAlpha
                                 (eventName === 'update_geometry' || eventName === 'update_uv') &&
                                 window.Transformer?.dragging === true
                             );
+                            if (!interactiveGeometry && eventName === 'update_geometry' && Modes.edit && changedElement) {
+                                const mesh = ShaderEngine.getCubeMesh(changedElement);
+                                if (ShaderEngine.renderBatchMembers.has(mesh) || ShaderEngine.dynamicInstanceMembers.has(mesh)) {
+                                    ShaderEngine.pendingRenderBatchEditShapes.add(changedElement);
+                                }
+                            }
                             if (interactiveGeometry && changedElements.length) {
                                 // Native Cube move/resize controllers can emit
                                 // update_geometry on every pointer sample. The native
                                 // preview mesh is already current; keep its resident
                                 // material during the drag and rebuild derived shader
                                 // attributes exactly once when interaction settles.
+                                if (eventName === 'update_geometry' &&
+                                    ShaderEngine.dynamicInstanceMembers.has(ShaderEngine.getCubeMesh(changedElement))) {
+                                    // Shape edits cannot be represented by an instance matrix.
+                                    ShaderEngine.retireDynamicInstanceBatchesForSafety();
+                                }
                                 ShaderEngine.handleInteractiveTransform({
                                     elements: changedElements,
                                     source: `preview_controller_${eventName}`
@@ -70257,6 +70313,25 @@ ${stochasticAlpha
                         });
                         if (previewEvent) deletables.push(previewEvent);
                     });
+                    // Blockbench sends pure cube rotations to the preview controller,
+                    // not necessarily to Blockbench's global update_transform event.
+                    // Only detach a baked source when its relative matrix really
+                    // changed; bulk controller refreshes commonly send no-op events.
+                    const transformEvent = controller.on('update_transform', event => {
+                        if (!Modes.edit || !Project?.parsed || Blockbench.hasFlag('switching_project')) return;
+                        const element = event?.element;
+                        const mesh = element && ShaderEngine.getCubeMesh(element);
+                        if (!mesh) return;
+                        const batches = ShaderEngine.renderBatchesByMember.get(mesh);
+                        const moved = batches && [...batches].some(batch =>
+                            batch.userData.saRenderBatchEntriesByMesh?.get(mesh)?.some(entry =>
+                                ShaderEngine.hasRenderBatchTransformChanged(entry)));
+                        if (moved) ShaderEngine.handleInteractiveTransform({ element });
+                        else if (ShaderEngine.dynamicInstanceMembers.has(mesh)) {
+                            ShaderEngine.updateDynamicInstanceBatches(new Set([element.uuid]));
+                        }
+                    });
+                    if (transformEvent) deletables.push(transformEvent);
                     const removePreviewEvent = controller.on('remove', event => {
                         ShaderEngine.handleRemovedShaderElement(event?.element || event?.object || null);
                     });

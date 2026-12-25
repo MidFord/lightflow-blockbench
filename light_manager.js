@@ -18079,7 +18079,7 @@ function initializeLightManagerPlugin() {
         author: 'MidFord327',
         description: 'Add production-ready point, spot, and directional lights to Blockbench with viewport gizmos, animation support, shadows, and Studio Render controls. Provides the Lightflow lighting foundation for Shader Architect and Studio Render.',
         tags: ['Lightflow', 'Lighting', 'Shadows'],
-        version: '3.4.1',
+        version: '3.4.2',
         min_version: '4.9.0',
         variant: 'both',
 

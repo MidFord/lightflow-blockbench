@@ -4,7 +4,7 @@
 
 ## Which version should I see?
 
-Reframed is suite **0.2.1**, with tag **v0.2.1**. Blockbench shows plugin set **3.4.1** for Lightflow Hub and each of its ten modules. The five essentials are enough for a still. Older catalogs keep their historical versions.
+Reframed is suite **0.2.2**, with tag **v0.2.2**. Blockbench shows plugin set **3.4.2** for Lightflow Hub and each of its ten modules. The five essentials are enough for a still. Older catalogs keep their historical versions.
 
 The rest of this page is a publishing reference, not an installation step.
 
@@ -12,7 +12,7 @@ The rest of this page is a publishing reference, not an installation step.
 
 For a new public set choose one shared `plugin_set_version`. Match all eleven registrations, Hub's fallback catalog and every manifest entry. Rebuild Terrain Render and verify the installed `dist/bedrock_structure_studio.js`. A suite tag alone does not update installed modules. Platform minimums and maturity labels still apply.
 
-Keep the tag, package and checksum tied to one immutable revision. New installable bytes after release require a new release. 0.2.1 is the first patch to Reframed. Never replace files under a published tag.
+Keep the tag, package and checksum tied to one immutable revision. New installable bytes after release require a new release. 0.2.1 was the first patch to Reframed. Never replace files under a published tag.
 
 ## Which build does Hub choose?
 
