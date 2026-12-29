@@ -5,6 +5,14 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/MidFord/lightflow-blockbench/releases/latest"><img alt="Latest stable release" src="https://img.shields.io/github/v/release/MidFord/lightflow-blockbench?style=flat-square&amp;label=Stable&amp;color=2ea6a6"></a>
+  <a href="#start-here"><img alt="Blockbench 4.9+" src="https://img.shields.io/badge/Blockbench-4.9%2B-3b82f6?style=flat-square"></a>
+  <a href="docs/INSTALLATION.md"><img alt="Install with Lightflow Hub" src="https://img.shields.io/badge/Install-with%20Lightflow%20Hub-3b82f6?style=flat-square"></a>
+  <a href="LICENSE"><img alt="Apache 2.0 license" src="https://img.shields.io/badge/License-Apache%202.0-6b7280?style=flat-square"></a>
+  <a href="https://ko-fi.com/midford327"><img alt="Support Lightflow on Ko-fi" src="https://img.shields.io/badge/Support%20Lightflow-Ko--fi-FF5E5B?style=flat-square&amp;logo=kofi&amp;logoColor=white"></a>
+</p>
+
+<p align="center">
   <a href="docs/GALLERY.md"><img src="assets/readme/0.2.0/hero/night-time-lightflow.webp" width="680" alt="Steve raises a sword over a crowd of zombies beside a yellow lantern under a starry sky."></a><br>
   <sub><b>Night Time: Fireworks</b> · Rendercraft in Blockbench · No external post-processing</sub>
 </p>
@@ -60,6 +68,14 @@ Hub installs **Light Manager, Shader Architect, Environment, Atmosphere** and **
 ## Show me what you're making
 
 If something looks wrong, try [Troubleshooting](docs/TROUBLESHOOTING.md) or [open an issue](https://github.com/MidFord/lightflow-blockbench/issues) with your versions, a screenshot and the smallest scene you can share. If something looks right, I want to see that too. I'm [@ford_mid_wells](https://x.com/ford_mid_wells). ♡
+
+## Support Lightflow
+
+If Lightflow improves your Blockbench workflow and you would like to help support continued development, testing, documentation, and future releases, you can support the project on Ko-fi:
+
+[![Support Lightflow on Ko-fi](https://img.shields.io/badge/Support%20Lightflow-Ko--fi-FF5E5B?style=flat-square&logo=kofi&logoColor=white)](https://ko-fi.com/midford327)
+
+Support is completely optional and does not affect access to Lightflow or its features.
 
 **Created by MidFord.** [Artwork and credits](assets/PROVENANCE.md) · [Apache 2.0](LICENSE) · [Notice](NOTICE) · [Third-party licenses](THIRD_PARTY_NOTICES.md)
 
