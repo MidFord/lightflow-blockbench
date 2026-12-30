@@ -2,6 +2,10 @@
   "schema": 1,
   "releases": [
     {
+      "tag": "v0.2.3",
+      "commit": "1015448530126f7f4fb0e1fb42ea6ce273a155b1"
+    },
+    {
       "tag": "v0.2.2",
       "commit": "bc2725449d04582091738b14a3859a8db2357b05"
     },
