@@ -4,7 +4,7 @@
 
 ## Which version should I see?
 
-Reframed is suite **0.2.2**, with tag **v0.2.2**. Blockbench shows plugin set **3.4.2** for Lightflow Hub and each of its ten modules. The five essentials are enough for a still. Older catalogs keep their historical versions.
+Reframed is suite **0.2.3**, with tag **v0.2.3**. Blockbench shows plugin set **3.4.3** for Lightflow Hub and each of its ten modules. The five essentials are enough for a still. Older catalogs keep their historical versions.
 
 The rest of this page is a publishing reference, not an installation step.
 

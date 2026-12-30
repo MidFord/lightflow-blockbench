@@ -40096,7 +40096,8 @@ void main() {
                 const mesh = this.getCubeMesh(element);
                 const material = this.getEffectiveMeshMaterial(mesh);
                 if (!mesh?.isMesh || !mesh.geometry?.isBufferGeometry || !material) return;
-                if (mesh.isSkinnedMesh || mesh.morphTargetInfluences) return;
+                if ((typeof element.getArmature === 'function' && element.getArmature()) ||
+                    mesh.isSkinnedMesh || mesh.morphTargetInfluences) return;
                 // A shared instance attribute cannot represent distinct native
                 // face selections. Keep highlighted members as native draws.
                 if (mesh.geometry.attributes.highlight?.array?.some(value => value !== 0)) return;
@@ -40360,6 +40361,7 @@ void main() {
                 return { eligible: false, reason: 'art_key_per_object', mesh, material };
             }
             if (
+                (typeof element.getArmature === 'function' && element.getArmature()) ||
                 mesh.isSkinnedMesh || mesh.morphTargetInfluences ||
                 mesh.geometry.morphAttributes && Object.keys(mesh.geometry.morphAttributes).length
             ) return { eligible: false, reason: 'dynamic', mesh, material };
@@ -66534,7 +66536,7 @@ ${stochasticAlpha
         author: 'MidFord327',
         description: 'Build advanced Blockbench materials with real-time Lightflow presets, editable GLSL, material instances, and deep Light Manager integration. Requires Light Manager for lights and shadows.',
         tags: ['Lightflow', 'Shaders', 'Materials'],
-        version: '3.4.2',
+        version: '3.4.3',
         min_version: '4.9.0',
         variant: 'both',
         dependencies: ['light_manager'],

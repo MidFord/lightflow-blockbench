@@ -1,5 +1,13 @@
 # <img src="assets/readme/0.2.0/brand/icons/main.png" width="26" alt=""> Lightflow changelog
 
+## 0.2.3 — Reframed Hotfix
+
+**Plugin versions:** Blockbench shows **3.4.3** for the Hub and its ten modules.
+
+### Shader Architect
+
+- Corrected stale rendered poses on meshes driven by Blockbench's Armature system. Weighted meshes now use their live native geometry during playback and timeline scrubbing, while ordinary rigid meshes retain batching. ([Issue #25](https://github.com/MidFord/lightflow-blockbench/issues/25))
+
 ## 0.2.2 · Reframed Hotfix
 
 **Plugin versions:** Blockbench shows **3.4.2** for the Hub and its ten modules.
